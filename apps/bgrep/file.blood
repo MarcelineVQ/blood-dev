@@ -912,7 +912,8 @@ pub fn search_binary_fd(path: [u8], opts: Options, e: Engine, color: bool, shape
 /// stay skipped.
 @inline
 pub fn reports_walked_binary_prefix(opts: Options, at: u64, peek_len: u64) -> bool {
-    peek_len > 0 && at >= peek_len && at < READ_BLOCK
+    // Local change: the installed ripgrep 16 skips such files, so never report a prefix.
+    false && peek_len > 0 && at >= peek_len && at < READ_BLOCK
         && !(opts.mmap is MmapMode.Always)
         && !opts.multiline
         && !opts.passthru
