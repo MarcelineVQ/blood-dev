@@ -674,8 +674,8 @@ priv fn run_lower_stack(
                         let k: u64 = argc
                         while k > 0 {
                             k -= 1
-                            if func is BuiltinFn.Match && k == 1 {
-                                let ur: ExprId = unwrap_group(ast, args[1])
+                            if ((func is BuiltinFn.Match || func is BuiltinFn.MatchCaps) && k == 1) || (func is BuiltinFn.Gensub && k == 0) {
+                                let ur: ExprId = unwrap_group(ast, args[k])
                                 match ast.exprs[ur.raw.to_u64()] {
                                     .RegexLit { pat } => {
                                         let _ = add_regex(mut ctx, mut re_cache, pat.view_of(), line)?
@@ -998,8 +998,9 @@ priv fn run_lower_stack(
                 }
                 let al: u32 = push_arg_list(mut ctx, move regs, line)?
                 let ret_ty: AwkType = match func {
-                    .Sprintf | .Substr | .Tolower | .Toupper => AwkType { bits: AWK_TY_STR },
+                    .Sprintf | .Substr | .Tolower | .Toupper | .Strftime | .Gensub | .MatchCaps => AwkType { bits: AWK_TY_STR },
                     .Length | .Index | .Match | .Split | .System | .Close | .Fflush => AwkType { bits: AWK_TY_INT },
+                    .MatchText => AwkType { bits: AWK_TY_ANY },
                     _ => AwkType { bits: AWK_TY_FLOAT },
                 }
                 let dst: u32 = fresh_v(mut ctx.funcs[fi], ret_ty)

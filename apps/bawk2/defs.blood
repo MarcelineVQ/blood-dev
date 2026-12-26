@@ -189,6 +189,18 @@ pub enum BuiltinFn {
     System,
     Close,
     Fflush,
+    // gawk's own; see `vm/gawk.blood`. The last two have no name: `match(s, re, arr)` is built from them.
+    Strtonum,
+    Strftime,
+    Gensub,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Lshift,
+    Rshift,
+    Compl,
+    MatchCaps,
+    MatchText,
 }
 
 @derive(Copy, std.Eq, std.Show, BytecodeTag)
@@ -421,7 +433,16 @@ pub fn classify_special_var(name: str) -> std.Option<SpecialVar> {
     .None
 }
 
-/// Checks whether `name` matches one of the 22 POSIX AWK builtin functions.
+/// gawk names that change what a program means. `bawk` doesn't implement them, so using one is an
+/// error: as ordinary empty variables they would quietly give wrong results.
+pub fn is_unsupported_gawk_name(name: [u8]) -> bool {
+    for n in ["IGNORECASE", "FPAT", "FIELDWIDTHS", "PROCINFO", "RT", "ERRNO", "BEGINFILE", "ENDFILE"] {
+        if std.bytes.eq(name, n) { return true }
+    }
+    false
+}
+
+/// Checks whether `name` matches a POSIX AWK builtin function or one of the gawk ones `bawk` supports.
 pub fn classify_builtin_name(name: str) -> std.Option<BuiltinFn> {
     if name == "atan2" { return .Some(BuiltinFn.Atan2) }
     if name == "cos" { return .Some(BuiltinFn.Cos) }
@@ -445,5 +466,14 @@ pub fn classify_builtin_name(name: str) -> std.Option<BuiltinFn> {
     if name == "system" { return .Some(BuiltinFn.System) }
     if name == "close" { return .Some(BuiltinFn.Close) }
     if name == "fflush" { return .Some(BuiltinFn.Fflush) }
+    if name == "strtonum" { return .Some(BuiltinFn.Strtonum) }
+    if name == "strftime" { return .Some(BuiltinFn.Strftime) }
+    if name == "gensub" { return .Some(BuiltinFn.Gensub) }
+    if name == "and" { return .Some(BuiltinFn.BitAnd) }
+    if name == "or" { return .Some(BuiltinFn.BitOr) }
+    if name == "xor" { return .Some(BuiltinFn.BitXor) }
+    if name == "lshift" { return .Some(BuiltinFn.Lshift) }
+    if name == "rshift" { return .Some(BuiltinFn.Rshift) }
+    if name == "compl" { return .Some(BuiltinFn.Compl) }
     .None
 }

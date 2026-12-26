@@ -92,6 +92,24 @@ priv fn num_signed_zero(neg: bool) -> f64 {
     if neg { std.f64.copysign(0.0, -1.0) } else { 0.0 }
 }
 
+/// Reads gawk's `0x1A` or `017` at the start of `s` as its value and length. `08`, `01.5` and
+/// `01e3` are decimal, so they (like anything not starting with `0`) give nothing.
+pub fn parse_nondecimal(s: [u8]) -> Option<(f64, u64)> {
+    if s.len < 2 || s[0] != '0' { return .None }
+    let hex: bool = s[1] == 'x' || s[1] == 'X'
+    let radix: u32 = if hex { 16 } else { 8 }
+    let first: u64 = if hex { 2 } else { 1 }
+    let i: u64 = first
+    let v: f64 = 0.0
+    while i < s.len && hex_val(s[i]) < radix {
+        v = v * radix.to_f64() + hex_val(s[i]).to_f64()
+        i += 1
+    }
+    if i == first { return .None }
+    if !hex && i < s.len && (s[i] == '8' || s[i] == '9' || s[i] == '.' || s[i] == 'e' || s[i] == 'E') { return .None }
+    .Some((v, i))
+}
+
 /// Parses an AWK numeric prefix and classifies `strnum` (full trimmed valid number).
 /// Rejects bare `inf`/`nan`, `±infinity`, and C99 hex `0x...` literals; accepts signed `±inf`/`±nan`
 /// delimited by end-of-slice or POSIX whitespace. Overflow yields `val: ±inf, is_strnum: false`;

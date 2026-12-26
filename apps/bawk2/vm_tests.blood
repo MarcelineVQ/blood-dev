@@ -177,7 +177,7 @@ test "vm: arithmetic, rhs assignment, out-of-range fields, and -0.0" {
     assert c2 == 0u8 && o2 == " 1\n"
 
     let (c3, o3, _) = vt_run_balanced("{ print ($9 == 0), ($9 == \"\") }", "a b\n", false, false)
-    assert c3 == 0u8 && o3 == "1 1\n"
+    assert c3 == 0u8 && o3 == "0 1\n"
 
     let (c4, o4, _) = vt_run_balanced("BEGIN { print 2 ^ 10, -0.0 + 0, 7 % 3, int(-2.9) }", "", false, false)
     assert c4 == 0u8 && o4 == "1024 0 1 -2\n"
@@ -1379,9 +1379,9 @@ test "vm: RecSpan-vs-RecSpan compare and borrowed concat" {
     )
     assert c5 == 0u8 && o5 == "1 1 0 1 1020\n"
 
-    // Past-NF $2 is uninitialized (not an empty string constant): $2 == $1 compares numerically.
+    // Past-NF $2 is the empty string: it isn't equal to a numeric $1.
     let (c6, o6, _) = vt_run_balanced("{ print ($2 == $1), ($2 == \"\") }", "0\n", false, false)
-    assert c6 == 0u8 && o6 == "1 1\n"
+    assert c6 == 0u8 && o6 == "0 1\n"
 
     // Rebuilt $0 after modifying $2 compares correctly against $1 (RecSpan-vs-RecSpan).
     let (c7, o7, _) = vt_run_balanced("BEGIN { OFS = \"\" } { $2 = \"\"; print ($0 == $1), ($0 == \"0\") }", "0 x\n", false, false)
@@ -2039,11 +2039,11 @@ test "field-stream and prefilter-count fast paths edge cases" {
     assert vt_mem_str("$1 > 500 { c++ } END { print c }", cmp_in) == "1\n"
     assert vt_mem_str("$1 >= 500 { c++ } END { print c }", cmp_in) == "5\n"
     assert vt_mem_str("BEGIN { c = 9007199254740992 } $1 == 1 { c++ } END { printf \"%.0f\\n\", c }", "1\n1\n") == "9007199254740992\n"
-    assert vt_mem_str("$1 == 0 { c++ } END { print c }", cmp_in) == "2\n"
+    assert vt_mem_str("$1 == 0 { c++ } END { print c }", cmp_in) == "1\n"
     assert vt_mem_str("$1 == 99999 { c++ } END { print (c == \"\") }", cmp_in) == "1\n"
-    assert vt_mem_str("$5 == 0 { c++ } END { print c }", "a b\nc d\n") == "2\n"
+    assert vt_mem_str("$5 == 0 { c++ } END { print (c == \"\") }", "a b\nc d\n") == "1\n"
     assert vt_mem_str("$5 == 1 { c++ } END { print (c == \"\") }", "a b\nc d\n") == "1\n"
-    assert vt_mem_str("$5 > -1 { c++ } END { print c }", "a b\nc d\n") == "2\n"
+    assert vt_mem_str("$5 > -1 { c++ } END { print (c == \"\") }", "a b\nc d\n") == "1\n"
 
     // 4. Print 2/3, filter+print, OFS/ORS, out-of-order, dup, >32B field, $0, missing fields.
     assert vt_mem_str("{ print $2, $3 }", "a b c\nd e\nf\n\n") == "b c\ne \n \n \n"
@@ -2215,30 +2215,30 @@ test "vm: adjacent prefix increments and decrements concatenate" {
     }
 }
 
-test "vm: nonexistent field comparisons match uninit across fast and slow paths" {
+test "vm: nonexistent field comparisons match gawk's empty string across fast and slow paths" {
     let pad64 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
     // Issue #2969: static-field fast path, numeric variable, dynamic index, NF, and string literals.
     for (src, inp, want) in [
         (
             "BEGIN { x = 0 } { print ($$2 == 0), ($$2 == x), ($$(1+1) == 0), (NF > $$1), ($$2 == $$1), ($$2 == \"\"), ($$2 == \"0\") }",
             "\n",
-            "1 1 1 0 1 1 0\n",
+            "0 0 0 1 1 1 0\n",
         ),
         (
             "BEGIN { y = 0; k = 3 } { print ($$3 == 0), ($$(1+2) == 0), ($$3 == y), ($$k == 0), ($$3 == 0.0), ($$3 == -0.0), ($$3 == 1-1) }",
             "a b\n",
-            "1 1 1 1 1 1 1\n",
+            "0 0 0 0 0 0 0\n",
         ),
         // All 6 relational operators in both operand orders, matching a numeric variable.
         (
             "{ print ($$2 == 0), ($$2 != 0), ($$2 < 0), ($$2 <= 0), ($$2 > 0), ($$2 >= 0) }",
             "\n",
-            "1 0 0 1 0 1\n",
+            "0 1 1 1 0 0\n",
         ),
         (
             "BEGIN { x = 0 } { print ($$2 == x), ($$2 != x), ($$2 < x), ($$2 <= x), ($$2 > x), ($$2 >= x) }",
             "\n",
-            "1 0 0 1 0 1\n",
+            "0 1 1 1 0 0\n",
         ),
         (
             "{ print ($$2 == 1), ($$2 != 1), ($$2 < 1), ($$2 <= 1), ($$2 > 1), ($$2 >= 1) }",
@@ -2248,39 +2248,39 @@ test "vm: nonexistent field comparisons match uninit across fast and slow paths"
         (
             "{ print ($$2 == -1), ($$2 != -1), ($$2 < -1), ($$2 <= -1), ($$2 > -1), ($$2 >= -1) }",
             "\n",
-            "0 1 0 0 1 1\n",
+            "0 1 1 1 0 0\n",
         ),
         (
             "{ print (0 == $$2), (0 != $$2), (0 < $$2), (0 <= $$2), (0 > $$2), (0 >= $$2), (-1 < $$2), (1 > $$2) }",
             "\n",
-            "1 0 0 1 0 1 1 1\n",
+            "0 1 0 0 1 1 0 1\n",
         ),
         // Single-field `only_k` fast path on short, empty, and whitespace-only lines.
-        ("{ print ($$2 == 0) }", "a\n\n   \na 0\na x\n", "1\n1\n1\n1\n0\n"),
-        ("{ print ($$2 > -1) }", "a\n\n   \na -2\n", "1\n1\n1\n0\n"),
-        ("{ print ($$2 < 0) }", "a\n\n   \na -1\n", "0\n0\n0\n1\n"),
-        // `$0` is an existing empty record on a blank line and in BEGIN; past-NF fields are uninit.
+        ("{ print ($$2 == 0) }", "a\n\n   \na 0\na x\n", "0\n0\n0\n1\n0\n"),
+        ("{ print ($$2 > -1) }", "a\n\n   \na -2\n", "0\n0\n0\n0\n"),
+        ("{ print ($$2 < 0) }", "a\n\n   \na -1\n", "1\n1\n1\n1\n"),
+        // `$0` is an existing empty record on a blank line and in BEGIN; so are past-NF fields.
         (
             "BEGIN { x = 0 } { print ($$0 == 0), ($$0 == x), ($$0 == \"\"), ($$0 == \"0\"), ($$1 == 0), ($$1 == x) }",
             "\n",
-            "0 0 1 0 1 1\n",
+            "0 0 1 0 0 0\n",
         ),
         (
             "BEGIN { x = 0; print ($$0 == 0), ($$0 == \"\"), ($$1 == 0), ($$1 == x), ($$2 == 0) }",
             "",
-            "0 1 1 1 1\n",
+            "0 1 0 0 0\n",
         ),
         // Past-NF vs strnum field, and scalar copy of a nonexistent field.
         (
             "{ x = $$2; print ($$2 == $$1), ($$1 == $$2), ($$2 == 0), (x == 0), (x == \"\"), (x == \"0\") }",
             "0\n",
-            "1 1 1 1 1 0\n",
+            "0 0 0 0 1 0\n",
         ),
         // Assigned empty string vs unset vs assigned uninit vs shrinking NF.
         (
             "BEGIN { x = 0 } { $$2 = \"\"; print ($$2 == 0), ($$2 == x), ($$2 == \"\"), ($$2 == \"0\"), ($$3 == 0), ($$3 == x) }",
             "a b\n",
-            "0 0 1 0 1 1\n",
+            "0 0 1 0 0 0\n",
         ),
         (
             "BEGIN { x = 0 } { $$2 = u; print ($$2 == 0), ($$2 == x), ($$2 == \"\"), ($$2 == \"0\") }",
@@ -2290,43 +2290,43 @@ test "vm: nonexistent field comparisons match uninit across fast and slow paths"
         (
             "BEGIN { x = 0 } { NF = 1; print ($$2 == 0), ($$2 == x), ($$2 == \"\"), ($$3 == 0) }",
             "a 0 c\n",
-            "1 1 1 1\n",
+            "0 0 1 0\n",
         ),
         // Same field before and after high-precision numeric assignment.
         (
             "BEGIN { z = 0; limit = 1000000 } { a = ($$2 == 0); b = ($$2 == z); $$2 = 999999.70; print a, b, ($$2 < 1000000), ($$2 < limit) }",
             "a\n",
-            "1 1 1 1\n",
+            "0 0 1 1\n",
         ),
         // Guarded constant array increment uses CmpFieldNum (not field-streamed: kind 4 requires !p.has_cmp).
-        ("$$3 > -1 { a[$$1] += 1 } END { print a[\"p\"] + 0, a[\"q\"] + 0 }", "p\nq x -5\np x 0\n", "2 0\n"),
+        ("$$3 > -1 { a[$$1] += 1 } END { print a[\"p\"] + 0, a[\"q\"] + 0 }", "p\nq x -5\np x 0\n", "1 0\n"),
         // Field-stream fast paths on missing fields: record 1 clears fs_dirty via vm_exec_rule,
         // record 2 is a short missing-$3 row with >= 64 bytes left (fs_scan_line fast = true),
         // and trailing missing-$3 rows cover fast = false (>= 64-byte line and < 64 bytes left).
         (
             "$$3 == 0 { s += $$1 } END { print s }",
             "1 x 0\n2 x\n3 x 0\n4 x 1\n5 ${pad64}\n8 x\n",
-            "19\n",
+            "4\n",
         ),
         (
             "$$3 == 0 { c++ } END { print c }",
             "w x 0\na b\nc d 1 ${pad64}\ne f 0\ng h\n",
-            "4\n",
+            "2\n",
         ),
         (
             "$$3 == 0 { print $$1, $$2 }",
             "w x 0\na b\nc d 1 ${pad64}\ne f 0\ng h\n",
-            "w x\na b\ne f\ng h\n",
+            "w x\ne f\n",
         ),
         (
             "$$3 == 0 { print $$1, $$2, $$3 }",
             "w x 0\na b\nc d 1 ${pad64}\ne f 0\ng h\n",
-            "w x 0\na b \ne f 0\ng h \n",
+            "w x 0\ne f 0\n",
         ),
         (
             "$$3 > -1 { a[$$1] += $$2 } END { print a[\"p\"] + 0, a[\"q\"] + 0 }",
             "p 1 0\np 7\nq 4 -5 ${pad64}\np 2 0\np 5\n",
-            "15 0\n",
+            "3 0\n",
         ),
     ] {
         let (c, o, e) = vt_run_balanced(src, inp, false, false)
@@ -2336,16 +2336,16 @@ test "vm: nonexistent field comparisons match uninit across fast and slow paths"
     }
 
     // Real empty fields with explicit `-F` (single-byte and regex) stay plain `""` (not uninit),
-    // including on the `only_k` fallback, while fields past NF compare as uninit.
+    // including on the `only_k` fallback, while fields past NF compare the same way.
     for (fs, src, inp, want) in [
-        (",", "BEGIN { x = 0 } { print ($$2 == 0), ($$2 == x), ($$(1+1) == 0), ($$2 == \"\"), ($$4 == 0), ($$4 == x) }", "a,,c\n", "0 0 0 1 1 1\n"),
+        (",", "BEGIN { x = 0 } { print ($$2 == 0), ($$2 == x), ($$(1+1) == 0), ($$2 == \"\"), ($$4 == 0), ($$4 == x) }", "a,,c\n", "0 0 0 1 0 0\n"),
         (",", "{ print ($$2 == 0) }", "a,,c\n", "0\n"),
         (",", "{ print ($$1 == 0) }", ",b\n", "0\n"),
         (",", "{ print ($$2 == 0) }", "a,\n", "0\n"),
-        (",", "{ print ($$4 == 0) }", "a,,c\n", "1\n"),
-        (",", "{ print ($$1 == 0) }", "\n", "1\n"),
+        (",", "{ print ($$4 == 0) }", "a,,c\n", "0\n"),
+        (",", "{ print ($$1 == 0) }", "\n", "0\n"),
         ("[:,]", "{ print ($$2 == 0) }", "a:,c\n", "0\n"),
-        ("[:,]", "{ print ($$4 == 0) }", "a:,c\n", "1\n"),
+        ("[:,]", "{ print ($$4 == 0) }", "a:,c\n", "0\n"),
     ] {
         let (c, o, e) = vt_cli(["-F", fs.clone(), src.clone()], inp)
         assert c == 0
@@ -2602,4 +2602,28 @@ test "StrPool.try_alloc_swap rejects oversized buffers and preserves empty buffe
     pool.release(sid2)
     let zeros: Vec<u32> = Vec.filled(pool.refs.len(), 0)
     assert_str_pool_balanced(pool, zeros.view_of(), false)?
+}
+
+/// Every expected output here is gawk 5.4.1's own.
+test "vm: gawk extensions match gawk" {
+    for (src, want) in [
+        ("BEGIN{print strtonum(\"0x1A\"),strtonum(\"017\"),strtonum(\"08\"),strtonum(\"-0x10\"),strtonum(17),0xff,017,08}", "26 15 8 0 17 255 15 8\n"),
+        ("BEGIN{print strftime(\"%Y-%m-%d %H:%M:%S %a %b %j %I %p\",1700000000,1)}", "2023-11-14 22:13:20 Tue Nov 318 10 PM\n"),
+        ("{print gensub(/([a-z]+) ([a-z]+)/,\"\\\\2 \\\\1 &\",1),gensub(/o/,\"0\",2),gensub(/o*/,\"-\",\"g\")}", "foo  foo bar bar foo bar fo0  bar foo bar -f- - -b-a-r- -f- -b-a-r-\n"),
+        ("BEGIN{print and(12,10),or(12,10),xor(12,10),lshift(1,40),rshift(256,4),compl(5)}", "8 14 6 1099511627776 16 18014398509481978\n"),
+        ("{r=match($$0,/([a-z]+) ([a-z]+)/,m);print r,RSTART,RLENGTH,m[0],m[1],m[2]}", "6 6 7 bar foo bar foo\n"),
+        ("{if(match($$0,/(x)|(o+)/,m))print \"[\" m[1] \"]\",m[2]}", "[] oo\n"),
+        ("{gsub(/\\s+/,\"_\");print;print ($$0~/\\S/),($$0~/\\yfoo/),($$0~/\\<foo_/),($$0~/\\W/),match($$0,/\\w\\>/)}", "foo_bar_foo_bar\n1 1 1 0 15\n"),
+        ("{print FILENAME,($$9==0),($$9==\"\")}", "- 0 1\n"),
+    ] {
+        let (c, o, e) = vt_cli([src.clone()], "foo  bar foo bar\n")
+        assert c == 0
+        assert o == want
+        assert e == ""
+    }
+    for src in ["BEGIN { IGNORECASE = 1 }", "{ print RT }", "BEGINFILE { print }", "BEGIN { printf \"%'d\", 1 }", "BEGIN { print strftime(\"%c\", 0) }", "BEGIN { print and(-1, 1) }"] {
+        let (c, _, e) = vt_cli([src.clone()], "a\n")
+        assert c == 2
+        assert e != ""
+    }
 }

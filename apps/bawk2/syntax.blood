@@ -435,6 +435,10 @@ pub fn Lexer.next_token(mut lx: Lexer) -> Token fails { ParseError } {
     }
 
     if (b >= '0' && b <= '9') || (b == '.' && start + 1 < n && lx.src.byte(start + 1) >= '0' && lx.src.byte(start + 1) <= '9') {
+        if !lx.posix_mode && parse_nondecimal(lx.src.view_range(start, n)) is .Some((val, used)) {
+            lx.pos = start + used
+            return Token { kind: TokKind.Number, start, end: start + used, line, num: val, text: "", raw: std.bytes.Bytes.new() }
+        }
         let i: u64 = start
         while i < n && lx.src.byte(i) >= '0' && lx.src.byte(i) <= '9' { i += 1 }
         if i < n && lx.src.byte(i) == '.' {
@@ -464,6 +468,10 @@ pub fn Lexer.next_token(mut lx: Lexer) -> Token fails { ParseError } {
         while i < n && is_ident_cont(lx.src.byte(i)) { i += 1 }
         let slice: [u8] = lx.src.view_range(start, i)
         lx.pos = i
+        if !lx.posix_mode && is_unsupported_gawk_name(slice) {
+            let shown: str = std.text.from_utf8_lossy(slice)
+            fail ParseError { line, msg: "$shown isn't supported by bawk; use gawk or write it another way" }
+        }
         if classify_keyword(slice, lx.posix_mode) is .Some(kw) { return simple_tok(kw, start, i, line) }
         let ident_str: str = std.text.from_utf8_lossy(slice)
         let is_call: bool = i < n && lx.src.byte(i) == '('

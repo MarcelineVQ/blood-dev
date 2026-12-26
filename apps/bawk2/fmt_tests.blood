@@ -73,7 +73,7 @@ test "fmt percent literals and length modifiers compile and render" {
     assert std.bytes.eq(o_pct_star.view_of(), "[%][7]")
 
     let o_mods: std.bytes.Bytes = ft_render(
-        "%hd|%hhd|%ld|%lld|%jd|%zd|%td|%ji|%'d",
+        "%hd|%hhd|%ld|%lld|%jd|%zd|%td|%ji",
         [
             FmtArg.Int { val: 1 },
             FmtArg.Int { val: 2 },
@@ -83,11 +83,10 @@ test "fmt percent literals and length modifiers compile and render" {
             FmtArg.Int { val: 6 },
             FmtArg.Int { val: 7 },
             FmtArg.Int { val: -8 },
-            FmtArg.Int { val: 1234 },
         ],
         Encoding.Utf8,
     )?
-    assert std.bytes.eq(o_mods.view_of(), "1|2|3|4|5|6|7|-8|1234")
+    assert std.bytes.eq(o_mods.view_of(), "1|2|3|4|5|6|7|-8")
 
     // `%Lf` and all float conversions compile cleanly.
     let p_lf: FmtPlan = fmt_compile("%Lf %f %F %e %E %g %G %a %A")?

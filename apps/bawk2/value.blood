@@ -788,6 +788,8 @@ pub fn eval_rel_vals_scratch(
     }
     if a.is_numeric_only() {
         let bb: [u8] = if b.is_uninit() { "" } else { val_str_slice(b, pool, consts, spans) }
+        // A number's text is never empty, so it needn't be written out to sort after `""`.
+        if bb.len == 0 { return eval_ord_rel(op, 1) }
         if a.is_int() {
             let ibuf: [u8; 24] = [0u8; 24]
             let st: u64 = fmt_i64_stack(a.as_i64(), mut ibuf)
@@ -798,6 +800,7 @@ pub fn eval_rel_vals_scratch(
         return eval_rel_bytes(op, scratch.view_of(), bb)
     }
     let ba: [u8] = if a.is_uninit() { "" } else { val_str_slice(a, pool, consts, spans) }
+    if ba.len == 0 { return eval_ord_rel(op, -1) }
     if b.is_int() {
         let ibuf: [u8; 24] = [0u8; 24]
         let st: u64 = fmt_i64_stack(b.as_i64(), mut ibuf)

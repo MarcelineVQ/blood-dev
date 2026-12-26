@@ -136,6 +136,8 @@ pub struct CallFrame {
 pub struct Vm {
     pub prog: CompiledProg,
     pub re_cache: RegexCache,
+    pub caps_res: Vec<CapsRegex> = [],
+    pub caps_text: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub fmt_cache: FmtCache,
     pub str_pool: StrPool,
     pub array_pool: ArrayPool,

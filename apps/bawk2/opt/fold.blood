@@ -43,7 +43,8 @@ priv fn inst_clobbers_mem(ins: IrInst) -> bool {
     match ins.kind {
         .CallFn | .SubOp | .Getline | .StG | .StL | .StSpec | .StFld | .IncFld
         | .ArrSt | .ArrAdd | .ArrDel | .ArrDelAll | .ForInBeg | .ForInNext | .ForInEnd => true,
-        .CallBuiltin => ins.flags == BuiltinFn.Split.bytecode_tag() || ins.flags == BuiltinFn.Match.bytecode_tag(),
+        .CallBuiltin => ins.flags == BuiltinFn.Split.bytecode_tag() || ins.flags == BuiltinFn.Match.bytecode_tag()
+            || ins.flags == BuiltinFn.MatchCaps.bytecode_tag(),
         _ => false,
     }
 }

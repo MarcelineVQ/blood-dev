@@ -321,10 +321,9 @@ priv fn vm_exec_loop(mut vm: Vm, code: [Instr], root_entry: u32, root_end: u32, 
                 let c: bool = if k > 0u32 && k == only_k && !vm.rec.is_owned && !vm.rec.split_done && vm.rec.fields.len() == 0 {
                     let r0: [u8] = vm.reader.buf.view_of()[vm.rec.borrow_lo..vm.rec.borrow_hi]
                     let (flo, fhi) = vm_find_only_field(vm.rec.saved_fs, r0, k)
-                    if flo < fhi {
-                        vm_cmp_field_bytes_vs_num(rel, fb, r0[flo..fhi], true, mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
-                    } else if vm.rec.saved_fs is .DefaultSpace {
-                        eval_float_rel(rel, 0.0, fb)
+                    if flo < fhi || vm.rec.saved_fs is .DefaultSpace {
+                        let field: [u8] = if flo < fhi { r0[flo..fhi] } else { "" }
+                        vm_cmp_field_bytes_vs_num(rel, fb, field, true, mut vm.scratch_a, vm.convfmt.view_of(), vm.enc)
                     } else {
                         vm_exec_cmp_field_num(mut vm, rel, k, fb)
                     }
@@ -500,7 +499,7 @@ priv fn vm_exec_loop(mut vm: Vm, code: [Instr], root_entry: u32, root_end: u32, 
                         let want_k: u32 = if vm.rec.fields.len() == 0 && eager_k > k { eager_k } else { k }
                         vm.rec.ensure_field(want_k, vm.reader.buf.view_of(), mut vm.re_cache, vm.enc)
                     }
-                    if k.to_u64() > vm.rec.fields.len() { vm_set_vreg_non_rec(mut vm, v_base + d, Val.uninit()) }
+                    if k.to_u64() > vm.rec.fields.len() { vm_set_vreg_non_rec(mut vm, v_base + d, Val.str_val(STR_EMPTY)) }
                     else { vm_set_vreg_rec_span(mut vm, v_base + d, Val.rec_span(k, vm.rec.gen)) }
                 }
             },

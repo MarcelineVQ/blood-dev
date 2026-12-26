@@ -166,7 +166,7 @@ priv fn compute_direct_effects(mut ctx: OptCtx, fi: u64) {
             },
             .CallBuiltin => {
                 match BuiltinFn.from_u8_tag(ins.flags) {
-                    .Some(BuiltinFn.Match) => {
+                    .Some(BuiltinFn.Match) | .Some(BuiltinFn.MatchCaps) => {
                         eff = eff | EFF_WRITES_RSTART | EFF_WRITES_SPECIAL | EFF_MAY_TRAP
                         wspec = wspec | special_bit(SpecialVar.Rstart) | special_bit(SpecialVar.Rlength)
                     },

@@ -189,13 +189,7 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
     for op in move pre_raw {
         match move op {
             .SetFs { val: raw_fs } => {
-                if !posix_mode && std.bytes.eq(raw_fs.view_of(), "t") {
-                    let tb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
-                    tb.push_byte('\t')
-                    pre_ops.push(CliPreOp.SetFs { val: move tb })
-                } else {
-                    pre_ops.push(CliPreOp.SetFs { val: unescape_awk_bytes(raw_fs.view_of(), true) })
-                }
+                pre_ops.push(CliPreOp.SetFs { val: unescape_awk_bytes(raw_fs.view_of(), true) })
             },
             .SetVar { name, val } => {
                 pre_ops.push(CliPreOp.SetVar { name: move name, val: move val })

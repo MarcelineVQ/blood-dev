@@ -174,7 +174,7 @@ priv fn parse_dim_digits(raw: [u8], mut i: u64, ignore_val: bool) -> u32 fails {
 }
 
 /// Compiles a POSIX `printf`/`sprintf` format string into a `FmtPlan`.
-/// Supports flags (`-`, `+`, ` `, `#`, `0`, no-op `'`), width/precision (incl. `*`, capped at
+/// Supports flags (`-`, `+`, ` `, `#`, `0`, `'` refused), width/precision (incl. `*`, capped at
 /// `FMT_MAX_WIDTH_OR_PREC`), C99 length modifiers (`h`, `hh`, `l`, `ll`, `j`, `z`, `t`, `L`),
 /// and all POSIX conversions (`c d i u o x X f F e E g G a A s %`).
 pub fn fmt_compile(raw_fmt: [u8]) -> FmtPlan fails { RuntimeError } {
@@ -207,7 +207,8 @@ pub fn fmt_compile(raw_fmt: [u8]) -> FmtPlan fails { RuntimeError } {
             else if fb == ' ' { flags = flags | FMT_FLAG_SPACE }
             else if fb == '#' { flags = flags | FMT_FLAG_ALT }
             else if fb == '0' { flags = flags | FMT_FLAG_ZERO }
-            else if fb != '\'' { break }
+            else if fb == '\'' { fail RuntimeError { msg: "printf %' (thousands separators) isn't supported by bawk" } }
+            else { break }
             i += 1u64
         }
 

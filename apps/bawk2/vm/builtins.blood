@@ -726,6 +726,12 @@ priv fn vm_exec_builtin(
             }
             Val.int(rc.to_i64())
         },
+        .Strtonum => Val.num(vm_strtonum(mut vm, base)?),
+        .Strftime => vm_strftime(mut vm, base, argc)?,
+        .Gensub => vm_gensub(mut vm, base)?,
+        .BitAnd | .BitOr | .BitXor | .Lshift | .Rshift | .Compl => Val.num(vm_bits(mut vm, bf, base, argc)?),
+        .MatchCaps => vm_match_caps(mut vm, base)?,
+        .MatchText => materialize_bytes(mut vm.str_pool, vm.caps_text.view_of(), true)?,
         .Sub | .Gsub => fail RuntimeError { msg: "unexpected sub/gsub in CallBuiltin" },
     }
 }

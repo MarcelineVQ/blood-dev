@@ -437,13 +437,14 @@ priv fn vm_op_concat_slow(
     } catch { e => vm_set_err(mut vm, move e) }
 }
 
-/// Pins a comparison operand, treating a past-NF `RecSpan` as `Uninit` (not empty `Str`).
+/// Pins a comparison operand. A field past `NF` is the empty string, as in gawk, so `$9 == 0` is
+/// false; POSIX would have it equal to both `""` and `0`.
 priv fn vm_pin_cmp_vreg(mut vm: Vm, abs: u64) fails { RuntimeError } {
     let v: Val = vm.v_regs[abs]
     if v.is_rec_span() && v.rec_gen() == vm.rec.gen && v.id > 0u32 {
         vm.rec.ensure_field(v.id, vm.reader.buf.view_of(), mut vm.re_cache, vm.enc)
         if vm_recspan_absent(v, vm.rec) {
-            vm.v_regs[abs] = Val.uninit()
+            vm.v_regs[abs] = Val.str_val(STR_EMPTY)
             if vm.live_rec_spans > 0 { vm.live_rec_spans -= 1 }
             if abs < 64 { vm.rec_span_mask = vm.rec_span_mask & (0xffff_ffff_ffff_ffffu64 ^ (1u64 << abs)) }
             return

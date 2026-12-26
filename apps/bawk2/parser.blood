@@ -341,10 +341,39 @@ priv fn Parser.normalize_call_arg(mut p: Parser, kind: CallKind, idx: u64, id: E
             let keep: bool = (idx == 0u64 && (func is BuiltinFn.Sub || func is BuiltinFn.Gsub))
                 || (idx == 1u64 && func is BuiltinFn.Match)
                 || (idx == 2u64 && func is BuiltinFn.Split)
+                || (idx == 0u64 && func is BuiltinFn.Gensub)
             if keep { id } else { p.promote_regex(id) }
         },
         .User { .. } => p.promote_regex(id),
     }
+}
+
+/// `match(s, re, arr)`, from pieces the compiler already knows: the groups are split into `arr`,
+/// the whole match goes into `arr[0]`, and the value is `RSTART`:
+/// `split(caps(s, re), arr, SEP) * 0 + (RSTART ? length(arr[0] = text()) * 0 : 0) + RSTART`.
+priv fn Parser.build_match_groups(mut p: Parser, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
+    let arr_name: str = match p.ast.exprs[args[2].raw.to_u64()] {
+        .Var { name } if !is_special_or_builtin_arr(name) => name.clone(),
+        _ => fail ParseError { line, msg: "syntax error: third argument of match must be an array name" },
+    }
+    let sep: std.bytes.Bytes = std.bytes.Bytes.new()
+    sep.push_str(CAPS_SEP)
+    let caps: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.MatchCaps, args: [args[0], args[1]] }, line, PREC_ATOM)
+    let sep_e: ExprId = p.ast.push_expr(ExprNode.StrLit { bytes: move sep }, line, PREC_ATOM)
+    let filled: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.Split, args: [caps, args[2], sep_e] }, line, PREC_ATOM)
+    let zero: ExprId = p.ast.push_expr(ExprNode.NumLit { val: 0.0 }, line, PREC_ATOM)
+    let first: ExprId = p.ast.push_expr(ExprNode.Index { arr_name, keys: [zero] }, line, PREC_ATOM)
+    let text: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.MatchText, args: [] }, line, PREC_ATOM)
+    let set: ExprId = p.ast.push_expr(ExprNode.Assign { op: AssignOp.Set, target: first, rhs: text }, line, PREC_ASSIGN)
+    let set_len: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.Length, args: [set] }, line, PREC_ATOM)
+    let found: ExprId = p.ast.push_expr(ExprNode.Var { name: "RSTART" }, line, PREC_ATOM)
+    let l0: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Mul, lhs: filled, rhs: zero }, line, PREC_ATOM)
+    let r0: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Mul, lhs: set_len, rhs: zero }, line, PREC_ATOM)
+    let pick: ExprId = p.ast.push_expr(ExprNode.Ternary { cond: found, then_e: r0, else_e: zero }, line, PREC_ATOM)
+    let sum: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Add, lhs: l0, rhs: pick }, line, PREC_ATOM)
+    let start: ExprId = p.ast.push_expr(ExprNode.Var { name: "RSTART" }, line, PREC_ATOM)
+    let total: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Add, lhs: sum, rhs: start }, line, PREC_ATOM)
+    p.ast.push_expr(ExprNode.Group { expr: total }, line, PREC_ATOM)
 }
 
 priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
@@ -359,7 +388,19 @@ priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec
         .Cos | .Sin | .Exp | .Log | .Sqrt | .Int | .Tolower | .Toupper | .System | .Close => {
             if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } }
         },
-        .Atan2 | .Index | .Match => {
+        .Strtonum | .Compl => if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } },
+        .Strftime => if n < 1u64 || n > 3u64 { fail ParseError { line, msg: "strftime needs a format, then optionally seconds and a UTC flag" } },
+        .BitAnd | .BitOr | .BitXor => if n < 2u64 { fail ParseError { line, msg: "bit function expects at least 2 arguments" } },
+        .Gensub => {
+            if n < 3u64 || n > 4u64 { fail ParseError { line, msg: "gensub expects 3 or 4 arguments" } }
+            if n == 3u64 {
+                let zero: ExprId = p.ast.push_expr(ExprNode.NumLit { val: 0.0 }, line, PREC_ATOM)
+                args.push(p.ast.push_expr(ExprNode.Field { expr: zero }, line, PREC_FIELD))
+            }
+        },
+        .MatchCaps | .MatchText => (),
+        .Match if n == 3u64 => return p.build_match_groups(move args, line)?,
+        .Atan2 | .Index | .Match | .Lshift | .Rshift => {
             if n != 2u64 { fail ParseError { line, msg: "builtin function expects 2 arguments" } }
         },
         .Substr => if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "substr expects 2 or 3 arguments" } },

@@ -750,7 +750,7 @@ pub fn StreamTable.fflush_named(
         }
         return if ok { 0 } else { -1 }
     }
-    if !st.posix_mode && std.bytes.eq(target, "/dev/stdout") {
+    if !st.posix_mode && (std.bytes.eq(target, "/dev/stdout") || std.bytes.eq(target, "-")) {
         let ok: bool = st_flush_stdout_ok(mut st, reader_buf)
         return if ok { 0 } else { -1 }
     }
@@ -821,7 +821,7 @@ pub fn StreamTable.write_redir(
         return
     }
     if !st.posix_mode {
-        if std.bytes.eq(target, "/dev/stdout") {
+        if std.bytes.eq(target, "/dev/stdout") || std.bytes.eq(target, "-") {
             st.write_stdout_bytes(bytes, "")?
             return
         }

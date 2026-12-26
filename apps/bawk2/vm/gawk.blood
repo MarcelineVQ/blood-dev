@@ -1,0 +1,238 @@
+/// The gawk builtins `bawk` supports: `strtonum`, `strftime`, `gensub`, the bit functions, and
+/// the capture half of `match(s, re, arr)` (the parser splits its groups into `arr`).
+namespace bawk2;
+
+/// Separates the groups `match(s, re, arr)` hands to `split`.
+/// ponytail: text holding these two control bytes in a row splits wrongly; fill `arr` directly if that ever matters.
+/// A group that took no part in the match is set to `""`; gawk leaves it out of `arr`.
+priv const CAPS_SEP: str = "\x1c\x1d"
+
+/// Compiled patterns kept for their groups; a program uses a handful, so a full list just starts over.
+priv const CAPS_KEEP: u64 = 32
+
+priv struct CapsRegex {
+    pat: std.bytes.Bytes,
+    m: regex.Matcher,
+}
+
+priv fn vm_arg_bytes(mut vm: Vm, reg: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    vm_val_to_bytes_into(mut vm, vm.v_regs[reg], mut out)
+    out
+}
+
+/// The groups of `pat` within `text`, which must be exactly one match of it.
+/// ponytail: matched on the slice alone, so a `\B` at either edge finds no groups.
+@cold
+priv fn vm_groups(mut vm: Vm, pat: [u8], text: [u8]) -> Vec<Option<(u64, u64)>> fails { RuntimeError } {
+    let at: u64 = vm.caps_res.len()
+    for i in 0..vm.caps_res.len() {
+        if std.bytes.eq(vm.caps_res[i].pat.view_of(), pat) { at = i; break }
+    }
+    if at == vm.caps_res.len() {
+        if at >= CAPS_KEEP { vm.caps_res.clear(); at = 0 }
+        let m: regex.Matcher = compile_caps(pat, vm.enc, vm.posix_mode) catch { e => fail vm_regex_err(e) }
+        let key: std.bytes.Bytes = std.bytes.Bytes.new()
+        key.push_bytes(pat)
+        vm.caps_res.push(CapsRegex { pat: move key, m: move m })
+    }
+    let out: Vec<Option<(u64, u64)>> = []
+    let found: buf<regex.Captures> = regex.pike_captures_all_bytes(vm.caps_res[at].m, text)
+    if found.len() > 0 {
+        for g in 1..found[0].len() { out.push(found[0].group(g)) }
+    }
+    out
+}
+
+/// `match` for the three-argument form: sets `RSTART`/`RLENGTH`, keeps the matched text for
+/// [[BuiltinFn.MatchText]], and returns the groups joined by [[CAPS_SEP]].
+@cold
+priv fn vm_match_caps(mut vm: Vm, base: u64) -> Val fails { RuntimeError } {
+    let hay: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let pat: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 1)
+    let h: RegexHandle = vm.re_cache.get_or_compile(pat.view_of(), vm.enc, vm.posix_mode, false) catch { e => fail vm_regex_err(e) }
+    let hit: Option<MatchSpan> = vm.re_cache.find_from(h, hay.view_of(), 0, 0)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.rstart_ov)
+    vm_drop_opt_val(mut vm.str_pool, mut vm.rlength_ov)
+    vm.caps_text.clear()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match hit {
+        .Some(sp) => {
+            let c0: u64 = byte_off_to_char_idx(hay.view_of(), sp.lo, vm.enc)
+            let c1: u64 = byte_off_to_char_idx(hay.view_of(), sp.hi, vm.enc)
+            vm.rstart = (c0 + 1).to_f64()
+            vm.rlength = (c1 - c0).to_f64()
+            let text: [u8] = hay.view_range(sp.lo, sp.hi)
+            vm.caps_text.push_bytes(text)
+            let groups: Vec<Option<(u64, u64)>> = vm_groups(mut vm, pat.view_of(), text)?
+            for g in 0..groups.len() {
+                if g > 0 { out.push_str(CAPS_SEP) }
+                if groups[g] is .Some((lo, hi)) { out.push_bytes(text[lo..hi]) }
+            }
+        },
+        .None => { vm.rstart = 0.0; vm.rlength = -1.0 },
+    }
+    Val.str_val(vm.str_pool.alloc_bytes(out.view_of())?)
+}
+
+/// Appends a `gensub` replacement: `\0`-`\9` and `&` insert text, any other `\q` is `q`.
+priv fn push_gensub_repl(mut out: std.bytes.Bytes, repl: [u8], text: [u8], groups: [Option<(u64, u64)>]) {
+    let i: u64 = 0
+    while i < repl.len {
+        let b: u8 = repl[i]
+        i += 1
+        if b == '&' { out.push_bytes(text); continue }
+        if b != '\\' || i >= repl.len { out.push_byte(b); continue }
+        let c: u8 = repl[i]
+        i += 1
+        if c == '0' { out.push_bytes(text) }
+        else if c >= '1' && c <= '9' {
+            let g: u64 = (c - '1').to_u64()
+            if g < groups.len && groups[g] is .Some((lo, hi)) { out.push_bytes(text[lo..hi]) }
+        } else { out.push_byte(c) }
+    }
+}
+
+/// `gensub(re, repl, how, target)`: `how` is `g`/`G` for every match, or which match to replace.
+@cold
+priv fn vm_gensub(mut vm: Vm, base: u64) -> Val fails { RuntimeError } {
+    let pat: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let repl: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 1)
+    let how: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 2)
+    let src_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 3)
+    let all: bool = how.len() > 0 && (how.view_of()[0] == 'g' || how.view_of()[0] == 'G')
+    let nth: i64 = if all { 0 } else { vm_f64_to_i64(vm_vreg_to_num(mut vm, base + 2)?) }
+    if !all && nth < 1 { nth = 1 }
+    let h: RegexHandle = vm.re_cache.get_or_compile(pat.view_of(), vm.enc, vm.posix_mode, false) catch { e => fail vm_regex_err(e) }
+    let src: [u8] = src_b.view_of()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len)
+    let done: u64 = 0
+    let at: u64 = 0
+    let prev_end: Option<u64> = .None
+    let seen: i64 = 0
+    while at <= src.len {
+        let .Some(sp) = vm.re_cache.find_from(h, src, at, 0) else { break }
+        let empty: bool = sp.lo == sp.hi
+        // An empty match right after a real one doesn't count, as in gsub.
+        if !(empty && prev_end is .Some(pe) && pe == sp.lo) {
+            seen += 1
+            if all || seen == nth {
+                let text: [u8] = src[sp.lo..sp.hi]
+                let groups: Vec<Option<(u64, u64)>> = vm_groups(mut vm, pat.view_of(), text)?
+                out.push_bytes(src[done..sp.lo])
+                push_gensub_repl(mut out, repl.view_of(), text, groups.view_of())
+                done = sp.hi
+                if out.len() > MAX_STR_BYTES { fail RuntimeError { msg: "gensub result is too long" } }
+                if !all { break }
+            }
+        }
+        if empty {
+            if sp.lo >= src.len { break }
+            at = sp.lo + decode_unit(src, sp.lo, vm.enc).byte_len
+        } else {
+            prev_end = .Some(sp.hi)
+            at = sp.hi
+        }
+    }
+    out.push_bytes(src[done..src.len])
+    Val.str_val(vm.str_pool.alloc_bytes(out.view_of())?)
+}
+
+/// `strtonum`: numbers pass through, `0x1A` is hexadecimal, `017` octal, anything else decimal.
+@cold
+priv fn vm_strtonum(mut vm: Vm, base: u64) -> f64 fails { RuntimeError } {
+    let num: f64 = vm_vreg_to_num(mut vm, base)?
+    if vm.v_regs[base].is_numeric_only() { return num }
+    let sb: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    if parse_nondecimal(sb.view_of()) is .Some((v, _)) { v } else { num + 0.0 }
+}
+
+/// A bit function's argument as a whole number.
+priv fn vm_bits_arg(mut vm: Vm, reg: u64) -> u64 fails { RuntimeError } {
+    let x: f64 = vm_vreg_to_num(mut vm, reg)?
+    if x.is_nan() || x < 0.0 { fail RuntimeError { msg: "bit functions don't take negative values" } }
+    if x >= 18_446_744_073_709_551_616.0 { fail RuntimeError { msg: "bit function argument is too large" } }
+    x.to_u64()
+}
+
+/// Keeps the lowest 53 significant bits, all a number can hold exactly.
+priv fn bits_result(n: u64) -> f64 {
+    let keep: u64 = 53 + n.trailing_zeros()
+    if n == 0 || keep >= 64 { return n.to_f64() }
+    (n & ((1u64 << keep) - 1)).to_f64()
+}
+
+@cold
+priv fn vm_bits(mut vm: Vm, bf: BuiltinFn, base: u64, argc: u64) -> f64 fails { RuntimeError } {
+    let acc: u64 = vm_bits_arg(mut vm, base)?
+    if bf is .Compl { return bits_result(acc ^ std.u64.MAX) }
+    for i in 1..argc {
+        let b: u64 = vm_bits_arg(mut vm, base + i)?
+        acc = match bf {
+            .BitAnd => acc & b,
+            .BitOr => acc | b,
+            .BitXor => acc ^ b,
+            .Lshift => if b < 64 { acc << b } else { 0 },
+            _ => if b < 64 { acc >> b } else { 0 },
+        }
+    }
+    bits_result(acc)
+}
+
+/// `strftime(format [, seconds [, utc]])`, in English, for the codes that don't depend on the
+/// system's language or time zone names; any other code is an error, not a wrong date.
+@cold
+priv fn vm_strftime(mut vm: Vm, base: u64, argc: u64) -> Val needs { std.sys.Clock } fails { RuntimeError } {
+    let fmt_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let fmt: [u8] = fmt_b.view_of()
+    let secs: i64 = if argc > 1 { vm_f64_to_i64(vm_vreg_to_num(mut vm, base + 1)?.floor()) } else { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000) }
+    if secs > 9_223_372_035 || secs < -9_223_372_035 {
+        fail RuntimeError { msg: "strftime: $secs seconds is out of range (is it in milliseconds?)" }
+    }
+    let utc: bool = argc > 2 && {
+        let u: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 2)
+        if vm.v_regs[base + 2].is_str() { u.len() > 0 } else { vm_vreg_to_num(mut vm, base + 2)? != 0.0 }
+    }
+    let t: std.time.Timestamp = std.time.Timestamp { ns: secs * 1_000_000_000 }
+    let off: i64 = if utc { 0 } else {
+        std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => fail RuntimeError { msg: "strftime: can't read the local time zone" } }
+    }
+    let dt: std.time.DateTime = std.time.at_offset(t, off)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < fmt.len {
+        if fmt[i] != '%' || i + 1 >= fmt.len { out.push_byte(fmt[i]); i += 1; continue }
+        let c: u8 = fmt[i + 1]
+        i += 2
+        let spec: str = match c {
+            'Y' => "%Y", 'y' => "%y", 'm' => "%m", 'd' => "%d", 'e' => "%e", 'H' => "%H", 'M' => "%M",
+            'S' => "%S", 'a' => "%a", 'A' => "%A", 'b' | 'h' => "%b", 'B' => "%B", 'F' => "%F", 'T' => "%T",
+            'R' => "%H:%M", 'D' => "%m/%d/%y", 'n' => "\n", 't' => "\t", '%' => "%%",
+            _ => "",
+        }
+        if spec.len() > 0 { out.push_str(std.time.format_civil(dt, spec)); continue }
+        if c == 's' { out.push_i64(secs); continue }
+        if c == 'p' { out.push_str(if dt.time.hour < 12 { "AM" } else { "PM" }); continue }
+        if c == 'I' {
+            let h12: u64 = (dt.time.hour.to_u64() + 11) % 12 + 1
+            if h12 < 10 { out.push_byte('0') }
+            out.push_u64(h12); continue
+        }
+        if c == 'j' {
+            let jan1: std.time.Date = std.time.Date { year: dt.date.year, month: std.time.Month(1), day: std.time.Day(1) }
+            let n: u64 = (std.time.days_from_civil(dt.date) - std.time.days_from_civil(jan1)).to_u64() + 1
+            if n < 100 { out.push_byte('0') }
+            if n < 10 { out.push_byte('0') }
+            out.push_u64(n); continue
+        }
+        if c == 'z' {
+            let mins: u64 = (if off < 0 { -off } else { off }).to_u64() / 60
+            out.push_byte(if off < 0 { '-' } else { '+' })
+            for d in [mins / 60 / 10, mins / 60 % 10, mins % 60 / 10, mins % 10] { out.push_u64(d) }
+            continue
+        }
+        let shown: str = std.text.from_utf8_lossy(fmt[i - 1..i])
+        fail RuntimeError { msg: "strftime: %$shown isn't supported by bawk; use gawk or another code" }
+    }
+    Val.str_val(vm.str_pool.alloc_bytes(out.view_of())?)
+}

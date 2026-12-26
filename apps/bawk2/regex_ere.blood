@@ -104,6 +104,9 @@ priv struct EreState {
     max_depth: u32,
     buf: std.bytes.Bytes,
     open_starts: Vec<u64>,
+    /// Keep every `(...)` as a numbered group; `cap_opens` indexes the `open_starts` that are groups.
+    caps: bool = false,
+    cap_opens: Vec<u64> = [],
 }
 
 priv fn clone_slice(s: [u8]) -> std.bytes.Bytes {
@@ -453,6 +456,10 @@ priv fn finalize_translated(buf: std.bytes.Bytes, open_starts: Vec<u64>, enc: En
 /// `pkg/regex`'s `PAT_DEPTH = 32` limit. Returns `RegexError.TooDeep` if non-redundant
 /// nesting still exceeds the limit.
 pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool) -> std.bytes.Bytes fails { RegexError } {
+    translate_ere_with(pat, enc, posix_mode, paragraph_wrap, false)?
+}
+
+priv fn translate_ere_with(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: bool, caps: bool) -> std.bytes.Bytes fails { RegexError } {
     let all_safe: bool = true
     for i in 0..pat.len { if !is_safe_ascii(pat[i]) { all_safe = false; break } }
     if all_safe {
@@ -465,7 +472,7 @@ pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap:
     let st: EreState = EreState {
         pos: 0, enc, posix_mode,
         max_depth: if paragraph_wrap { ERE_PAT_DEPTH_LIMIT - 1u32 } else { ERE_PAT_DEPTH_LIMIT },
-        buf: std.bytes.Bytes.with_capacity(pat.len), open_starts: [],
+        buf: std.bytes.Bytes.with_capacity(pat.len), open_starts: [], caps,
     }
     let stack: Vec<GroupFrame> = [empty_frame(0)]
     while st.pos < pat.len {
@@ -490,7 +497,7 @@ pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap:
                     iv is .Ok { .. }
                 } else { false }
             } else { false }
-            let need_wrap: bool = (!child.has_alt && child.atom_count == 0) || child.has_alt
+            let need_wrap: bool = st.caps || (!child.has_alt && child.atom_count == 0) || child.has_alt
                 || (next_q && (child.atom_count != 1 || child.last_is_anchor || child.last_has_quant))
             let ad: u32 = child.max_depth
             let aa: bool = !need_wrap && child.atom_count == 1 && child.last_is_anchor
@@ -500,6 +507,7 @@ pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap:
             if need_wrap {
                 ad += 1u32
                 if ad >= st.max_depth { fail RegexError.TooDeep }
+                if st.caps { st.cap_opens.push(st.open_starts.len()) }
                 st.open_starts.push(child.start_pos); st.buf.push_byte(')')
             }
             if next_q {
@@ -535,6 +543,20 @@ pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap:
             fail_interval_err(iv)?
             if st.posix_mode && (iv is .Ok { .. }) { fail RegexError.Invalid { msg: "quantifier without preceding atom" } }
             st.pos += 1; push_hex_byte(mut st.buf, '{')
+        } else if !st.posix_mode && gnu_op_at(pat, st.pos) is .Some(op) {
+            st.pos += 2
+            if op == 's' || op == 'S' || op == 'w' || op == 'W' {
+                let cls: [u8] = if op == 's' { "[:space:]]" } else if op == 'S' { "^[:space:]]" } else if op == 'w' { "[:alnum:]_]" } else { "^[:alnum:]_]" }
+                let resume: u64 = st.pos
+                st.pos = 0
+                translate_bracket(cls, mut st)?
+                st.pos = resume
+            } else {
+                // `\<` is a word's start and `\>` its end; next to the word they delimit, both are `\b`.
+                // ponytail: `\< ` (a word start before a space) should never match, but does.
+                st.buf.push_str(if op == 'B' { "\\B" } else if op == '`' { "\\A" } else if op == '\'' { "\\z" } else { "\\b" })
+                is_anc = true
+            }
         } else {
             let cp: u32 = read_unit_cp(pat, mut st)?
             let max_cp: u32 = if st.enc is Encoding.Single { 0xffu32 } else { 0x10ffffu32 }
@@ -547,7 +569,52 @@ pub fn translate_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap:
         stack[top].last_was_dollar = is_dol && !qq
     }
     if stack.len() != 1 { fail RegexError.Invalid { msg: "unmatched '(' in regular expression" } }
+    if st.caps { return finish_caps(st.buf.view_of(), st.open_starts, st.cap_opens, enc) }
     finalize_translated(st.buf, st.open_starts, enc, paragraph_wrap)?
+}
+
+/// The GNU operator at `pos` (`\s \S \w \W \y \B \< \> \` \'`), if there is one.
+priv fn gnu_op_at(pat: [u8], pos: u64) -> Option<u8> {
+    if pos + 1 >= pat.len || pat[pos] != '\\' { return .None }
+    let c: u8 = pat[pos + 1]
+    let ops: [u8] = "sSwWyB<>`'"
+    if std.bytes.find_byte(ops, 0, ops.len, c) < ops.len { .Some(c) } else { .None }
+}
+
+/// Whether `pat` may hold a GNU operator, which the literal and byte-set shortcuts can't read.
+/// One inside brackets counts too; that only costs the shortcut.
+priv fn has_gnu_op(pat: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 1 < pat.len {
+        if pat[i] != '\\' { i += 1; continue }
+        if gnu_op_at(pat, i) is .Some(_) { return true }
+        i += 2
+    }
+    false
+}
+
+/// Assembles a translation that keeps its groups, anchored to the whole text at both ends.
+/// Later entries of `opens` enclose earlier ones at the same place, so they are written first.
+priv fn finish_caps(body: [u8], opens: Vec<u64>, cap_opens: Vec<u64>, enc: Encoding) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(ere_prefix(enc, false))
+    out.push_str("\\A(?:")
+    for i in 0..body.len + 1 {
+        for back in 1..opens.len() + 1 {
+            let k: u64 = opens.len() - back
+            if opens[k] == i { out.push_str(if cap_opens.contains(k) { "(" } else { "(?:" }) }
+        }
+        if i < body.len { out.push_byte(body[i]) }
+    }
+    out.push_str(")\\z")
+    out
+}
+
+/// Compiles `pat` to find where its groups sit inside a text already known to match it.
+pub fn compile_caps(pat: [u8], enc: Encoding, posix_mode: bool) -> regex.Matcher fails { RegexError } {
+    let translated: std.bytes.Bytes = translate_ere_with(pat, enc, posix_mode, false, true)?
+    let parsed: regex.Parsed = parse_translated(translated, enc)?
+    try { regex.Matcher.from_parsed(parsed, budget: .Runtime)? } catch { regex.Refused { why, .. } => fail map_refused(why) }
 }
 
 /// Strips balanced outer `(...)` wrapping the entire slice in one O(N) pass.
@@ -813,7 +880,10 @@ pub fn compile_ere(pat: [u8], enc: Encoding, posix_mode: bool, paragraph_wrap: b
     let translated: std.bytes.Bytes = translate_ere(pat, enc, posix_mode, paragraph_wrap)?
     let raw: std.bytes.Bytes = clone_slice(pat)
     let base: u64 = raw.len() + translated.len() + 128
-    if !paragraph_wrap {
+    let gnu: bool = !posix_mode && has_gnu_op(pat)
+    if gnu {
+        // No shortcut can read this pattern.
+    } else if !paragraph_wrap {
         if pat.len == 0 { return make_awk_re(move raw, enc, posix_mode, false, base, .None, .Empty) }
         if parse_lit_alts(pat, enc, TEDDY_MAX_ARMS) is .Some(arms) {
             if arms.len() == 1 {
@@ -1937,7 +2007,7 @@ priv fn extract_top_req_lits(pat: [u8], enc: Encoding) -> Vec<std.bytes.Bytes> {
 }
 
 pub fn extract_regex_prefilter(pat: [u8], enc: Encoding, posix_mode: bool) -> Prefilter {
-    if pat.len == 0 { return .Any }
+    if pat.len == 0 || (!posix_mode && has_gnu_op(pat)) { return .Any }
     if parse_lit_alts(pat, enc, PREFILTER_MAX_ANYOF + 1) is .Some(raw_arms) {
         let arms: Vec<std.bytes.Bytes> = []
         for i in 0..raw_arms.len() {

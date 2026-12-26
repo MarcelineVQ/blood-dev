@@ -503,6 +503,8 @@ priv fn vm_append_field_into(mut vm: Vm, k: u32, fmt: [u8], mut out: std.bytes.B
 /// Appends a `Val` (including `RecSpan`) into `out` under `convfmt` (`use_ofmt == false`) or `ofmt`.
 /// Avoids swapping `vm.ofmt`/`vm.convfmt` on unmodified record spans.
 priv fn vm_append_val_into(mut vm: Vm, v: Val, use_ofmt: bool, mut out: std.bytes.Bytes) {
+    // A field past `NF`, the common case in wide prints.
+    if v.has_str_id() && v.str_id() == STR_EMPTY { return }
     if v.is_rec_span() {
         let k: u32 = v.id
         if k == 0u32 {

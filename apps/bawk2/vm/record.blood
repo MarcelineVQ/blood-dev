@@ -384,6 +384,9 @@ pub fn Vm.assign_named_var(mut vm: Vm, name_bytes: [u8], raw_val: [u8]) fails { 
         fail RuntimeError { msg: "newline in string" }
     }
     let name: str = std.text.from_utf8_lossy(name_bytes)
+    if !vm.posix_mode && is_unsupported_gawk_name(name_bytes) {
+        fail RuntimeError { msg: "$name isn't supported by bawk; use gawk or write it another way" }
+    }
     if name == "ARGV" || name == "ENVIRON" {
         fail RuntimeError { msg: "can't assign to $name; it's an array name" }
     }
@@ -515,7 +518,7 @@ priv fn vm_open_next_input_file(mut vm: Vm) -> bool needs { std.sys.Fs, std.sys.
         vm.any_file_opened = true
         vm.fnr = 0
         vm_drop_opt_val(mut vm.str_pool, mut vm.fnr_ov)
-        replace_slot(mut vm.str_pool, mut vm.filename, Val.str_val(STR_EMPTY))
+        replace_slot(mut vm.str_pool, mut vm.filename, Val.str_val(vm.str_pool.alloc_bytes("-")?))
         vm.reader.reset_source(ReaderSource.Stdin)
         return true
     }

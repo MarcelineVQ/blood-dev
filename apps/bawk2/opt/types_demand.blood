@@ -62,7 +62,9 @@ priv fn pass5_types_and_demand(mut ctx: OptCtx) {
                         def_v = ins.dst
                         add_bits = match BuiltinFn.from_u8_tag(ins.flags) {
                             .Some(BuiltinFn.Sprintf) | .Some(BuiltinFn.Substr)
-                            | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper) => AWK_TY_STR,
+                            | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper)
+                            | .Some(BuiltinFn.Strftime) | .Some(BuiltinFn.Gensub)
+                            | .Some(BuiltinFn.MatchCaps) => AWK_TY_STR,
                             .Some(BuiltinFn.Length) | .Some(BuiltinFn.Index)
                             | .Some(BuiltinFn.Match) | .Some(BuiltinFn.Split)
                             | .Some(BuiltinFn.Sub) | .Some(BuiltinFn.Gsub)
@@ -72,8 +74,11 @@ priv fn pass5_types_and_demand(mut ctx: OptCtx) {
                             | .Some(BuiltinFn.Sin) | .Some(BuiltinFn.Exp)
                             | .Some(BuiltinFn.Log) | .Some(BuiltinFn.Sqrt)
                             | .Some(BuiltinFn.Int) | .Some(BuiltinFn.Rand)
-                            | .Some(BuiltinFn.Srand) => AWK_TY_FLOAT,
-                            .None => AWK_TY_ANY,
+                            | .Some(BuiltinFn.Srand)
+                            | .Some(BuiltinFn.Strtonum) | .Some(BuiltinFn.Compl)
+                            | .Some(BuiltinFn.BitAnd) | .Some(BuiltinFn.BitOr) | .Some(BuiltinFn.BitXor)
+                            | .Some(BuiltinFn.Lshift) | .Some(BuiltinFn.Rshift) => AWK_TY_FLOAT,
+                            .Some(BuiltinFn.MatchText) | .None => AWK_TY_ANY,
                         }
                     },
                     .ForInNext => { def_v = ins.a; add_bits = AWK_TY_STR },
