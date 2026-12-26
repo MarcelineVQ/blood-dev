@@ -1,8 +1,10 @@
 > **This is a personal fork of [Blood](https://github.com/anomalyco/blood), not the official repository.** For the language itself, [go there](https://github.com/anomalyco/blood).
 >
-> The `local` branch is Blood as of 26 December 2026 (v0.0.23 plus 1,100 commits) with these changes. `dev` is an unmodified copy of upstream.
+> The `local` branch is Blood as of 26 December 2026 (v0.0.23 plus 1,100 commits) with our changes. `dev` is an unmodified copy of upstream.
 >
-> - **`bawk`** (`apps/bawk2`): closer to gawk, so it can stand in for `awk`. Adds `strtonum`, `strftime`, `gensub`, bit functions, `match` with an array, hex and octal numbers, and patterns like `\s` and `\<`. gawk features it doesn't support, such as `IGNORECASE` and `FPAT`, now stop with an error instead of being ignored. Missing columns behave as in gawk. [Details](apps/bawk2/README.md)
+> The aim of the changes is to make Blood's command-line tools drop-in replacements for the ones they're modelled on, so existing scripts run unchanged:
+>
+> - **`bawk`** (`apps/bawk2`), for gawk. Adds `strtonum`, `strftime`, `gensub`, bit functions, `match` with an array, hex and octal numbers, and patterns like `\s` and `\<`. gawk features it doesn't support, such as `IGNORECASE` and `FPAT`, now stop with an error instead of being ignored. Missing columns behave as in gawk. [Details](apps/bawk2/README.md)
 
 <div align="center">
 
