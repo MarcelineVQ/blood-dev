@@ -1,4 +1,4 @@
-> **This is a personal fork of [Blood](https://github.com/anomalyco/blood), not the official repository.** For the language itself, go there.
+> **This is a personal fork of [Blood](https://github.com/anomalyco/blood), not the official repository.** For the language itself, [go there](https://github.com/anomalyco/blood).
 >
 > The `local` branch is Blood v0.0.23 plus these changes. `dev` is an unmodified copy of upstream.
 >
