@@ -1,0 +1,26 @@
+/// Our fork's tests for `vm/gawk.blood`, in their own file so upstream changes don't clash with them.
+namespace bawk2;
+
+/// Every expected output here is gawk 5.4.1's own.
+test "vm: gawk extensions match gawk" {
+    for (src, want) in [
+        ("BEGIN{print strtonum(\"0x1A\"),strtonum(\"017\"),strtonum(\"08\"),strtonum(\"-0x10\"),strtonum(17),0xff,017,08}", "26 15 8 0 17 255 15 8\n"),
+        ("BEGIN{print strftime(\"%Y-%m-%d %H:%M:%S %a %b %j %I %p\",1700000000,1)}", "2023-11-14 22:13:20 Tue Nov 318 10 PM\n"),
+        ("{print gensub(/([a-z]+) ([a-z]+)/,\"\\\\2 \\\\1 &\",1),gensub(/o/,\"0\",2),gensub(/o*/,\"-\",\"g\")}", "foo  foo bar bar foo bar fo0  bar foo bar -f- - -b-a-r- -f- -b-a-r-\n"),
+        ("BEGIN{print and(12,10),or(12,10),xor(12,10),lshift(1,40),rshift(256,4),compl(5)}", "8 14 6 1099511627776 16 18014398509481978\n"),
+        ("{r=match($$0,/([a-z]+) ([a-z]+)/,m);print r,RSTART,RLENGTH,m[0],m[1],m[2]}", "6 6 7 bar foo bar foo\n"),
+        ("{if(match($$0,/(x)|(o+)/,m))print \"[\" m[1] \"]\",m[2]}", "[] oo\n"),
+        ("{gsub(/\\s+/,\"_\");print;print ($$0~/\\S/),($$0~/\\yfoo/),($$0~/\\<foo_/),($$0~/\\W/),match($$0,/\\w\\>/)}", "foo_bar_foo_bar\n1 1 1 0 15\n"),
+        ("{print FILENAME,($$9==0),($$9==\"\")}", "- 0 1\n"),
+    ] {
+        let (c, o, e) = vt_cli([src.clone()], "foo  bar foo bar\n")
+        assert c == 0
+        assert o == want
+        assert e == ""
+    }
+    for src in ["BEGIN { IGNORECASE = 1 }", "{ print RT }", "BEGINFILE { print }", "BEGIN { printf \"%'d\", 1 }", "BEGIN { print strftime(\"%c\", 0) }", "BEGIN { print and(-1, 1) }"] {
+        let (c, _, e) = vt_cli([src.clone()], "a\n")
+        assert c == 2
+        assert e != ""
+    }
+}

@@ -1,9 +1,8 @@
 > **This is a personal fork of [Blood](https://github.com/anomalyco/blood), not the official repository.** For the language itself, [go there](https://github.com/anomalyco/blood).
 >
-> The `local` branch is Blood v0.0.23 plus these changes. `dev` is an unmodified copy of upstream.
+> The `local` branch is Blood as of 26 December 2026 (v0.0.23 plus 1,100 commits) with these changes. `dev` is an unmodified copy of upstream.
 >
 > - **`bawk`** (`apps/bawk2`): closer to gawk, so it can stand in for `awk`. Adds `strtonum`, `strftime`, `gensub`, bit functions, `match` with an array, hex and octal numbers, and patterns like `\s` and `\<`. gawk features it doesn't support, such as `IGNORECASE` and `FPAT`, now stop with an error instead of being ignored. Missing columns behave as in gawk. [Details](apps/bawk2/README.md)
-> - **`bgrep`** (`apps/bgrep`): skips binary files during folder searches, as ripgrep does.
 
 <div align="center">
 
@@ -202,12 +201,12 @@ service Users {
     fn get(id: i64) -> User
 }
 
-layer UsersLive: Users {
+layer Users.Live: Users {
     fn get(id: i64) -> User { User { id, name: "Ada" } }
 }
 
 test "get a user" {
-    provide { UsersLive, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
