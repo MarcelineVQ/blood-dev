@@ -5,6 +5,7 @@
 > The aim of the changes is to make Blood's command-line tools drop-in replacements for the ones they're modelled on, so existing scripts run unchanged:
 >
 > - **`bawk`** (`apps/bawk2`), for gawk. Adds `strtonum`, `strftime`, `gensub`, bit functions, `match` with an array, hex and octal numbers, and patterns like `\s` and `\<`. gawk features it doesn't support, such as `IGNORECASE` and `FPAT`, now stop with an error instead of being ignored. Missing columns behave as in gawk. [Details](apps/bawk2/README.md)
+> - **`bsed`** (`apps/bsed`), for GNU sed. Handles accented and other non-English letters as whole characters. When installed as `sed`, it passes anything it doesn't support to the system's own `sed`. [Details](apps/bsed/README.md)
 
 <div align="center">
 
