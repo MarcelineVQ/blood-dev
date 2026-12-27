@@ -7,12 +7,18 @@ namespace bsed
 pub service SedHost {
     fn write_err(bytes: [u8]) fails { std.sys.IoError };
     fn chmod_temp(fd: std.os.Fd, mode: u32);
+    /// Moves standard input back over `n` bytes, if it is a file.
+    fn unread_stdin(n: u64);
+    /// Replaces this process with `/usr/bin/sed`. Returns only if that failed.
+    fn exec_original(argv: Vec<str>, env: std.sys.EnvMap);
 }
 
 /// Pure no-op [[SedHost]] for in-memory slice runners that never touch host descriptors.
 pub layer NullSedHost: SedHost {
     fn write_err(_bytes: [u8]) fails { std.sys.IoError } {}
     fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
+    fn unread_stdin(_n: u64) {}
+    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -655,7 +661,7 @@ priv fn LineReader.close_current(mut r: LineReader) needs { std.sys.Fs } {
 
 /// Opens `files[cur_file]`, skipping a file that cannot be opened the way an empty one is
 /// skipped. Answers `false` when no file is left.
-priv fn LineReader.open_current(mut r: LineReader) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn LineReader.open_current(mut r: LineReader) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     while r.cur_file < r.files.len() {
         let path: str = r.files[r.cur_file]
         if path == "-" {
@@ -680,6 +686,7 @@ priv fn LineReader.open_current(mut r: LineReader) -> bool needs { std.sys.Fs, s
                 return true
             },
             .Err(err) => {
+                if err.kind is .IsDir { fail make_error_code("read error on $path: ${err.kind.message()}", 4u8) }
                 r.had_error = true
                 std.sys.Stdio.eprintln("bsed: can't read $path: ${err.kind.message()}")
                 r.cur_file += 1u64
@@ -746,7 +753,7 @@ priv fn line_reader_at_end(mut r: LineReader) -> bool needs { std.sys.Fs, std.sy
     loop {
         if line_reader_known_end(r) is .Some(at_end) { return at_end }
         if r.source is .Closed {
-            if !r.open_current() { return true }
+            if !r.open_current()? { return true }
             continue
         }
         if r.fd_eof {
@@ -769,7 +776,7 @@ pub fn LineReader.next_line(
     let searched: u64 = r.pos
     loop {
         if r.source is .Closed {
-            if !r.open_current() { return LineReadResult { has_line: false } }
+            if !r.open_current()? { return LineReadResult { has_line: false } }
             searched = r.pos
         }
         let end: u64 = r.buf.len()

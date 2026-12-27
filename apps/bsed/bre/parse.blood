@@ -240,6 +240,9 @@ priv fn posix_fill(name: [u8], mut table: [u8]) -> bool {
     true
 }
 
+/// The item's code point (`cp` is only set for a non-ASCII character).
+priv fn atom_code(a: BreClassAtom) -> u32 { if a.cp != 0u32 { a.cp } else { a.val.to_u32() } }
+
 /// Read one bracket item at `i`: a single byte (literal, escape, collating element) or a POSIX
 /// class name. Under `flags.posix` every backslash is literal; otherwise it stays literal unless
 /// `gnu_escape` recognizes it.
@@ -264,6 +267,9 @@ priv fn read_class_atom(raw: [u8], i: u64, flags: RegexFlags) -> BreClassAtom fa
                 j = j + 1u64
             }
             if j + 1u64 >= raw.len { fail make_error("Unmatched [, [^, [:, [., or [=") }
+            if flags.wide && j == i + 2u64 + wide_len(raw, i + 2u64) {
+                return BreClassAtom { ok: true, is_byte: true, val: raw[i + 2u64], cp: wide_cp(raw[i + 2u64..j]), next: j + 2u64 }
+            }
             if j != i + 3u64 { fail make_error("Invalid collation character") }
             return BreClassAtom { ok: true, is_byte: true, val: raw[i + 2u64], next: j + 2u64 }
         }
@@ -276,6 +282,10 @@ priv fn read_class_atom(raw: [u8], i: u64, flags: RegexFlags) -> BreClassAtom fa
             return BreClassAtom { ok: true, is_byte: true, val: esc.val, next: esc.next }
         }
         return BreClassAtom { ok: true, is_byte: true, val: '\\', next: i + 1u64 }
+    }
+    if flags.wide && b >= 128u8 {
+        let n: u64 = wide_len(raw, i)
+        return BreClassAtom { ok: true, is_byte: true, val: b, cp: wide_cp(raw[i..i + n]), next: i + n }
     }
     BreClassAtom { ok: true, is_byte: true, val: b, next: i + 1u64 }
 }
@@ -313,11 +323,15 @@ priv fn parse_bracket(raw: [u8], start: u64, flags: RegexFlags) -> BreBracket fa
         if item.is_posix {
             let name: [u8] = raw[item.name_start..item.name_end]
             if !posix_fill(name, mut table) { fail make_error("Invalid character class name") }
-            text.push_byte('[')
-            text.push_byte(':')
-            text.push_bytes(name)
-            text.push_byte(':')
-            text.push_byte(']')
+            if flags.wide {
+                wide_posix(name, flags.icase, mut text)
+            } else {
+                text.push_byte('[')
+                text.push_byte(':')
+                text.push_bytes(name)
+                text.push_byte(':')
+                text.push_byte(']')
+            }
             if item.next < raw.len && raw[item.next] == '-' && item.next + 1u64 < raw.len
                 && raw[item.next + 1u64] != ']' {
                 fail make_error("Invalid range end")
@@ -333,6 +347,17 @@ priv fn parse_bracket(raw: [u8], start: u64, flags: RegexFlags) -> BreBracket fa
             let hi_item: BreClassAtom = read_class_atom(raw, next + 1u64, flags)?
             if !hi_item.is_byte { fail make_error("Invalid range end") }
             let hi: u8 = hi_item.val
+            if flags.wide {
+                let (from, to) = (atom_code(item), atom_code(hi_item))
+                if from > to { fail make_error("Invalid range end") }
+                push_class_cp(mut text, from)
+                text.push_byte('-')
+                push_class_cp(mut text, to)
+                if flags.collate { push_collated(mut text, from, to, flags.icase) }
+                i = hi_item.next
+                first = false
+                continue
+            }
             if lo > hi { fail make_error("Invalid range end") }
             fill_range(mut table, lo, hi)
             push_class_byte(mut text, lo)
@@ -343,7 +368,7 @@ priv fn parse_bracket(raw: [u8], start: u64, flags: RegexFlags) -> BreBracket fa
         }
         if !ranged {
             table[lo.to_u64()] = 1u8
-            push_class_byte(mut text, lo)
+            if flags.wide { push_class_cp(mut text, atom_code(item)) } else { push_class_byte(mut text, lo) }
         }
         i = next
         first = false

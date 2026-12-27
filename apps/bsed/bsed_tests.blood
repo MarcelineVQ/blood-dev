@@ -340,11 +340,15 @@ priv layer TestStdio: std.sys.Stdio needs { TestStdioTape } {
 priv layer TestSedHost: SedHost needs { TestStdioTape } {
     fn write_err(data: [u8]) fails { std.sys.IoError } { TestStdioTape.write_err(data)? }
     fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
+    fn unread_stdin(_n: u64) {}
+    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
 }
 
 priv layer FailErrSedHost: SedHost {
     fn write_err(_data: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "<stderr>") }
     fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
+    fn unread_stdin(_n: u64) {}
+    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
 }
 
 priv layer FailReadStdio: std.sys.Stdio {
@@ -507,6 +511,8 @@ priv layer BsedRecordChmodHost: SedHost, BsedChmodLog {
     let modes: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>([])
     fn write_err(_data: [u8]) fails { std.sys.IoError } {}
     fn chmod_temp(_fd: std.os.Fd, mode: u32) { modes.with_mutex { mut st => st.push(mode) } }
+    fn unread_stdin(_n: u64) {}
+    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
     fn take_modes() -> Vec<u32> { modes.with_mutex { mut st => std.mem.take(mut st) } }
 }
 
@@ -2813,17 +2819,17 @@ test "file routing, r/R cursors, w/W/s///w, and /dev/std* work hermetically" {
         assert std.sys.Fs.read_text("/first.txt")? == "L1\n"
 
         std.sys.Fs.create_dir("/adir")?
-        let (cef, oef, eef) = exec_in_fs(["s/one/ONE/g", "/missing.txt", "/adir", "/f1.txt"], "")?
-        assert cef == 2
+        let (cef, oef, eef) = exec_in_fs(["s/one/ONE/g", "/missing.txt", "/f1.txt", "/adir", "/f1.txt"], "")?
+        assert cef == 4
         assert oef == "ONE\n"
         assert eef.contains("can't read /missing.txt")
-        assert eef.contains("can't read /adir")
+        assert eef.contains("read error on /adir")
 
-        let (cev, oev, eev) = exec_in_fs(["F", "/missing.txt", "/adir", "/f1.txt"], "")?
-        assert cev == 2
+        let (cev, oev, eev) = exec_in_fs(["F", "/missing.txt", "/f1.txt", "/adir", "/f1.txt"], "")?
+        assert cev == 4
         assert oev == "/f1.txt\none\n"
         assert eev.contains("can't read /missing.txt")
-        assert eev.contains("can't read /adir")
+        assert eev.contains("read error on /adir")
 
         let (cfe, _, efe) = exec_in_fs(["-f", "/no_such_script.sed", "/f1.txt"], "")?
         assert cfe == 4

@@ -7,8 +7,17 @@ instruction VM (`0` `unsafe`, no C files).
 
 `bsed` targets GNU `sed 4.9` output for the options, commands and addresses listed below, in the
 C locale: regexes match bytes with ASCII classes and ASCII case folding, as `LC_ALL=C sed` does.
+In a UTF-8 locale (`LC_ALL`, `LC_CTYPE`, `LANG`) they match characters, as GNU `sed` does there; text
+that is all ASCII still takes the byte engines.
+
+Installed under the name `sed`, a command line this program refuses (`e`, `--debug`, a syntax error) is
+handed to `/usr/bin/sed`, and so are ranges like `[à-ü]`, whose order only the C library knows.
+
+Known differences in a UTF-8 locale: `\b`, `\<` and `\>` count a combining accent as part of the word, `I`
+does not match `ſ` for `s` when the pattern is plain ASCII, and an empty match never splits a character
+(GNU `sed` writes broken text for `s/x*/-/g` on `é`).
 Other GNU options, including `--debug`, `--follow-symlinks`, `--sandbox` and `-b`/`--binary`,
-are rejected as unrecognized.
+are rejected as unrecognized (see below for the name `sed`).
 
 ## Install
 

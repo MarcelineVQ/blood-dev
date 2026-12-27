@@ -1,0 +1,70 @@
+/// UTF-8 locales: characters, not bytes, checked against GNU sed 4.10 under `en_US.UTF-8`.
+namespace bsed
+
+priv fn in_locale(lang: str, words: [str], input: str) -> str fails { std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LC_ALL", lang)
+        let (_, out, _) = exec_in_fs(words, input)?
+        out
+    }
+}
+
+test "a UTF-8 locale matches, folds and maps whole characters" {
+    let rows: [(str, str, str); 22] = [
+        ("s/./X/g", "é日😀a\n", "XXXX\n"),
+        ("s/[éa]/X/g", "éaè\n", "XXè\n"),
+        ("s/[^a]/X/g", "éa日\n", "XaX\n"),
+        ("s/é*b/X/", "aééb\n", "aX\n"),
+        ("s/\\w\\+/<&>/g", "été là\n", "<été> <là>\n"),
+        ("s/\\s/_/g", "a\u{2003}b c\u{a0}d\n", "a_b_c\u{a0}d\n"),
+        ("s/[[:alpha:]]/X/g", "é1日\n", "X1X\n"),
+        ("s/[[:upper:]]/X/g", "Éé\n", "Xé\n"),
+        ("s/[[:punct:]]/X/g", "“a”—\n", "XaXX\n"),
+        ("s/[a-z]/X/g", "aéź\n", "XXź\n"),
+        ("s/[[:upper:]]/X/Ig", "é日1\n", "XX1\n"),
+        ("s/é/X/I", "É\n", "X\n"),
+        ("s/.*/\\U&/", "été\n", "ÉTÉ\n"),
+        ("s/.*/\\u&/", "été\n", "Été\n"),
+        ("s/.*/\\L&/", "ÉTÉ A\n", "été a\n"),
+        ("s/x*/-/g", "aé\n", "-a-é-\n"),
+        ("s/\\xc3\\xa9/e/", "é\n", "e\n"),
+        ("s/,[^,]*$$/!/", "a,é,è\n", "a,é!\n"),
+        ("y/éa/e日/", "aéb\n", "日eb\n"),
+        ("s/\\(.\\)\\1/<\\1>/", "aéé\n", "a<é>\n"),
+        ("/^.$$/d", "é\nab\n", "ab\n"),
+        ("s/[[.é.]]/X/", "é\n", "X\n"),
+    ]
+    for i in 0..rows.len {
+        let (script, input, want) = rows[i]
+        assert in_locale("en_US.UTF-8", [script.clone()], input)? == want
+    }
+    // Several lines in one chunk, only one of them with other characters.
+    assert in_locale("C.UTF-8", ["s/.$$//"], "ab\naé\n\ncd\n")? == "a\na\n\nc\n"
+}
+
+test "sort order and character set follow the locale" {
+    assert in_locale("C.UTF-8", ["s/[a-z]/X/g"], "aé\n")? == "Xé\n"
+    assert in_locale("C", ["s/./X/g"], "é\n")? == "XX\n"
+    assert in_locale("POSIX", ["s/[^a]/X/g"], "é\n")? == "XX\n"
+    assert in_locale("en_US.UTF-8", ["y/é/ab/"], "é\n")? == ""
+}
+
+test "bytes that are not UTF-8 are never matched by a dot and stay as they are" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("LANG", "en_US.UTF-8")
+        let no_chunks: [u64; 0] = []
+        let got = exec_bytes_full(raw_words(["s/./X/g"]), b"\xff\xc3a\xe2\x82 \n", no_chunks)
+        assert std.bytes.eq(got.out_buf.view_of(), b"\xff\xc3X\xe2\x82X\n")
+    }
+}
+
+test "q reports how much input was read ahead" {
+    let prog = parse_prog("1q", CliConfig {})?
+    provide { std.sys.MemFs, TestStdioTapeMem, TestStdio, TestSedHost } {
+        TestStdioTape.feed(b"one\ntwo\nthree\n")
+        let out: OutWriter = OutWriter.stdout(.Buffered)
+        let res: Result<StreamResult, SedError> = try { .Ok(run_single_stream(prog, CliConfig {}, [], mut out)?) } catch { e => .Err(e) }
+        out.close_quiet()
+        assert res is .Ok(done) && done.unread == 10
+    }
+}

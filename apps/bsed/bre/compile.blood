@@ -270,16 +270,48 @@ priv fn push_regex_flags(mut out: str, flags: RegexFlags, lf_multiline: bool, nu
         out.push("s")
     }
     if flags.icase { out.push("i") }
-    if nul_multiline { out.push("-msu)") } else { out.push("-u)") }
+    if flags.wide {
+        out.push(if nul_multiline { "-ms)" } else { ")" })
+    } else if nul_multiline { out.push("-msu)") } else { out.push("-u)") }
 }
 
-/// Compile a raw sed pattern into the cheapest exact engine.
+/// Compile a raw sed pattern for the locale in `flags`: the byte engines, marked with where they need
+/// their Unicode-mode twin, or that twin alone for a pattern that is not ASCII.
+priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlags) -> CompiledRegex fails { SedError } {
+    if !flags.utf8 { return compile_regex_as(raw_pat, dialect, flags)? }
+    if merge_high_escapes(raw_pat) is .Some(merged) {
+        if std.bytes.is_valid_utf8(merged) { return compile_sed_regex(merged, dialect, flags)? }
+        // Part of a character. As a plain string of bytes that is exact, in a class it is not.
+        let bytes: CompiledRegex = compile_regex_as(raw_pat, dialect, flags)?
+        bytes.foreign = !(bytes.engine is .Literal { .. })
+        return bytes
+    }
+    if !std.bytes.is_valid_utf8(raw_pat) { return compile_regex_as(raw_pat, dialect, flags)? }
+    if !std.bytes.is_ascii(raw_pat) {
+        let wide: RegexFlags = flags
+        wide.wide = true
+        let chars: CompiledRegex = compile_regex_as(raw_pat, dialect, wide)?
+        chars.foreign = has_foreign_class(raw_pat)
+        return chars
+    }
+    let re: CompiledRegex = compile_regex_as(raw_pat, dialect, flags)?
+    re.risk = byte_risk(raw_pat, flags, re)
+    re.foreign = has_foreign_class(raw_pat)
+    if re.risk != RISK_NONE {
+        re.src = [b for b in raw_pat]
+        re.src_dialect = dialect
+        re.src_flags = flags
+    }
+    re
+}
+
+/// Compile a raw sed pattern into the cheapest exact engine, over bytes or (`flags.wide`) characters.
 ///
 /// Non-multiline patterns carry `(?s-u)` (dot matches LF); LF-multiline carries `(?m-u)`;
 /// NUL-multiline (`-z` with `m`/`M`) carries `(?-msu)` because callers split on NUL so `^`/`$`
 /// anchor to NUL boundaries while `.` and `[^...]` still exclude LF (matching `LC_ALL=C gsed 4.9`).
 /// Backreferences force the PCRE engine; otherwise the pattern builds a `Matcher` (flat DFA) plus a `Pike` for captures.
-priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlags) -> CompiledRegex fails { SedError } {
+priv fn compile_regex_as(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlags) -> CompiledRegex fails { SedError } {
     let nul_multiline: bool = flags.multiline && flags.null_data
     let lf_multiline: bool = flags.multiline && !flags.null_data
     // A bare `^` or `$` outside multiline mode matches at exactly one offset of a line.
@@ -307,7 +339,9 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
             prefilter_lit: std.bytes.Bytes.new(),
         }
     }
-    if probe_literal(raw_pat, dialect) is .Some(needle) {
+    // A case-folded non-ASCII literal needs the engine: `É` and `é` are different bytes.
+    let probed: Option<std.bytes.Bytes> = if flags.wide && flags.icase { .None } else { probe_literal(raw_pat, dialect) }
+    if probed is .Some(needle) {
         // Under `-z` multiline, matching splits on NUL so a raw-NUL literal never matches;
         // skipping `.Literal` keeps literal fast paths (`PairJoin`, `LinearPipeline`) sound.
         if !nul_multiline || std.bytes.find_byte(needle.view_of(), 0u64, needle.len(), 0u8) == needle.len() {
@@ -334,8 +368,8 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
         first
     }
     if tr.has_backref {
-        let pat: str = "(?-u)"
-        let body: str = try { tr.ere.to_str_ascii()? } catch {
+        let pat: str = if flags.wide { "" } else { "(?-u)" }
+        let body: str = try { if flags.wide { tr.ere.to_str()? } else { tr.ere.to_str_ascii()? } } catch {
             std.Malformed { .. } => fail make_error("Invalid regular expression"),
         }
         pat.push(body)
@@ -359,11 +393,12 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
             anchored_start: false,
             anchored_end: tr.anchored_end,
             prefilter_lit: std.bytes.Bytes.new(),
+            wide: flags.wide,
         }
     }
     let pat: str = ""
     push_regex_flags(mut pat, flags, lf_multiline, nul_multiline)
-    let body: str = try { tr.ere.to_str_ascii()? } catch {
+    let body: str = try { if flags.wide { tr.ere.to_str()? } else { tr.ere.to_str_ascii()? } } catch {
         std.Malformed { .. } => fail make_error("Invalid regular expression"),
     }
     pat.push(body)
@@ -395,7 +430,8 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
             }
         }
     }
-    let plus: BreClassPlus = detect_class_plus(raw_pat, dialect, flags)
+    // The table engines below are about bytes.
+    let plus: BreClassPlus = if flags.wide { BreClassPlus {} } else { detect_class_plus(raw_pat, dialect, flags) }
     if plus.has && !flags.icase && tr.groups <= 1u8 {
         let (is_range, range_lo, range_hi) = detect_contiguous_range(plus.table)
         return CompiledRegex {
@@ -417,7 +453,7 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
             prefilter_lit: prefilter,
         }
     }
-    let pair: BrePivotPair = detect_pivot_pair(raw_pat, dialect, flags)
+    let pair: BrePivotPair = if flags.wide { BrePivotPair {} } else { detect_pivot_pair(raw_pat, dialect, flags) }
     let pair_groups: u8 = 0u8
     if pair.left_group > 0u8 { pair_groups = pair_groups + 1u8 }
     if pair.right_group > 0u8 { pair_groups = pair_groups + 1u8 }
@@ -459,9 +495,9 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
     } else {
         .None
     }
-    let (trim_mode, trim_table): (u8, Vec<u8>) = if !flags.icase && !flags.multiline { detect_anchored_class(raw_pat, dialect, flags) } else { (0u8, Vec.new<u8>()) }
+    let (trim_mode, trim_table): (u8, Vec<u8>) = if !flags.wide && !flags.icase && !flags.multiline { detect_anchored_class(raw_pat, dialect, flags) } else { (0u8, Vec.new<u8>()) }
     let pfx_class_lo: u8 = 1u8; let pfx_class_hi: u8 = 0u8; let plen: u64 = prefilter.len()
-    if !flags.icase && !flags.multiline && !anchored_start && !tr.anchored_end && tr.groups <= 1u8 && plen > 0u64 && raw_pat.len() > plen && std.bytes.eq(raw_pat[0..plen], prefilter.view_of()) {
+    if !flags.wide && !flags.icase && !flags.multiline && !anchored_start && !tr.anchored_end && tr.groups <= 1u8 && plen > 0u64 && raw_pat.len() > plen && std.bytes.eq(raw_pat[0..plen], prefilter.view_of()) {
         let plain_ok: bool = true; let pi: u64 = 0u64
         while pi < plen { if !is_plain_ascii_lit(raw_pat[pi]) { plain_ok = false; break }; pi += 1u64 }
         if plain_ok {
@@ -485,5 +521,6 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
         trim_table,
         pfx_class_lo,
         pfx_class_hi,
+        wide: flags.wide,
     }
 }

@@ -31,6 +31,12 @@ priv fn fast_chunk_single_subst(prog: Program, subst_id: SubstId, data: [u8], mu
     }
     fast_begin_all(mut stage, mut st, data)
     if rid < prog.regexes.len() {
+        if regex_goes_wide(prog.regexes[rid], data) {
+            // Line by line below: only the lines with other characters need the Unicode-mode regex.
+            let same: bool = fast_single_subst_general(prog, sid, rid, data, mut st, mut stage, mut line_out, mut scratch)?
+            fast_end_all(mut st, data)
+            return if same { .Passthrough } else { .Stage }
+        }
         if prog.substs[sid].is_plain_literal && prog.substs[sid].nth <= 1u64 {
             match prog.regexes[rid].engine {
                 .Literal { needle, icase } => {

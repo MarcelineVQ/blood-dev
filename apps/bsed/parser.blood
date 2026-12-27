@@ -32,6 +32,8 @@ priv struct ParState {
     priv blocks: Vec<u32>,
     priv posix: bool,
     priv null_data: bool,
+    priv utf8: bool,
+    priv collate: bool,
     priv breaks: Vec<SourceBreak>,
 }
 
@@ -327,7 +329,7 @@ priv fn par_regex_tail(src: [u8], mut st: ParState) -> RegexFlags {
             }
         }
     }
-    RegexFlags { icase, multiline, null_data: st.null_data, posix: st.posix }
+    RegexFlags { icase, multiline, null_data: st.null_data, posix: st.posix, utf8: st.utf8, collate: st.collate }
 }
 
 priv fn par_make_regex(mut st: ParState, pat: Vec<u8>, dialect: RegexDialect, flags: RegexFlags) -> Option<RegexId> fails { SedError } {
@@ -585,6 +587,7 @@ priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fail
         fail make_error("unterminated `s' command")
     }
     let delim: u8 = src[st.pos]
+    if st.utf8 && delim >= 128u8 { fail make_error("delimiter character is not a single-byte character") }
     st.pos += 1
     let pat: Vec<u8> = par_scan_regex_bytes(src, mut st, delim, true)?
     let .Some(raw) = par_scan_operand_bytes(src, mut st, delim) else {
@@ -706,7 +709,7 @@ priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fail
         fail make_error("cannot specify modifiers on empty regexp")
     }
     let re: Option<RegexId> = if pat.len() > 0 {
-        let flags: RegexFlags = RegexFlags { icase, multiline, null_data: st.null_data, posix: st.posix }
+        let flags: RegexFlags = RegexFlags { icase, multiline, null_data: st.null_data, posix: st.posix, utf8: st.utf8, collate: st.collate }
         let cre: CompiledRegex = compile_sed_regex(pat, dialect, flags)?
         if cre.num_groups < max_group {
             fail make_error("invalid reference on `s' command's RHS")
@@ -730,6 +733,7 @@ priv fn par_subst(src: [u8], mut st: ParState, dialect: RegexDialect) -> Op fail
         max_group,
         is_plain_literal: only_lit,
         plain_repl: move plain,
+        utf8: st.utf8,
     })
     Op.Subst { subst_id: sid }
 }
@@ -739,9 +743,16 @@ priv fn par_translit(src: [u8], mut st: ParState) -> Op fails { SedError } {
         fail make_error("unterminated `y' command")
     }
     let delim: u8 = src[st.pos]
+    if st.utf8 && delim >= 128u8 { fail make_error("delimiter character is not a single-byte character") }
     st.pos += 1
     let from: Vec<u8> = par_scan_y(src, mut st, delim)?
     let to: Vec<u8> = par_scan_y(src, mut st, delim)?
+    if st.utf8 && !(std.bytes.is_ascii(from) && std.bytes.is_ascii(to)) && std.bytes.is_valid_utf8(from) && std.bytes.is_valid_utf8(to) {
+        let map: WideMap = WideMap { from: wide_chars(from), to: wide_chars(to) }
+        if map.from.len() != map.to.len() { fail make_error("strings for `y' command are different lengths") }
+        st.prog.wide_maps.push(move map)
+        return Op.TranslitWide { map: (st.prog.wide_maps.len() - 1u64).to_u32() }
+    }
     if from.len() != to.len() {
         fail make_error("strings for `y' command are different lengths")
     }
@@ -1015,6 +1026,8 @@ priv fn parse_program(
         blocks: [],
         posix: cfg.posix,
         null_data: cfg.sep is .Nul,
+        utf8: cfg.utf8,
+        collate: cfg.collate,
         breaks: move breaks,
     }
     par_parse_script(script_bytes, mut st0, cfg.dialect, cfg.line_wrap)?

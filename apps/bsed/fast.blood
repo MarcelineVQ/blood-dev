@@ -31,6 +31,8 @@ priv struct FastRun {
     priv pend: bool,
     /// Set by `q`: the program is over, flush and report this code.
     priv quit: Option<u8>,
+    /// Input bytes after the line `q` stopped on, for the next reader of a shared standard input.
+    priv unread: u64,
     /// Set by a finished line range: nothing more is printed from this file.
     priv stop: bool,
     /// Lines already consumed on the current stream (reset per file under `-s`).
@@ -51,6 +53,7 @@ priv fn fast_run_new(sep: u8, posix: bool) -> FastRun {
         posix: posix,
         pend: false,
         quit: .None,
+        unread: 0u64,
         stop: false,
         line_no: 0u64,
         pair_first: false,
@@ -567,6 +570,19 @@ priv fn fast_process_stream(prog: Program, plan: FastPlan, mut src: ChunkSource,
             break
         }
     }
+    if src.fd_slot.is_empty_linear() {
+        if st.quit is .Some(_) {
+            st.unread += src.buf.len()
+        } else if st.stop {
+            // `producer | sed -n 1p` reads to the end, or the producer dies of a closed pipe.
+            while !eof {
+                src.buf.clear()
+                eof = src.read_more()? == 0u64
+            }
+        }
+    } else {
+        st.unread = 0u64
+    }
 }
 
 /// Streams one `ChunkSource` through the selected plan, closing its descriptor on every exit.
@@ -622,6 +638,11 @@ priv fn run_fast_plan(prog: Program, cfg: CliConfig, files: [str], mut out: OutW
                 .Ok(src) => fast_process_source(prog, plan, move src, mut st, mut stage, mut buf_a, mut buf_b, mut slab, mut scratch, mut out)?,
                 .Err(err) => {
                     let bad_path: str = files[k]
+                    if err.kind is .IsDir {
+                        let _ = fast_flush_stage(mut stage, mut out)?
+                        let _ = out.flush()?
+                        fail make_error_code("read error on $bad_path: ${err.kind.message()}", 4u8)
+                    }
                     std.sys.Stdio.eprintln("bsed: can't read $bad_path: ${err.kind.message()}")
                     had_open_err = true
                 },
@@ -641,7 +662,7 @@ priv fn run_fast_plan(prog: Program, cfg: CliConfig, files: [str], mut out: OutW
     match st.quit {
         .Some(code) => {
             let exit_code: u8 = if code == 0u8 && had_open_err { 2u8 } else { code }
-            .Some(StreamResult { code: exit_code, had_io_error: had_open_err, quit: true })
+            .Some(StreamResult { code: exit_code, had_io_error: had_open_err, quit: true, unread: st.unread })
         },
         .None => .Some(StreamResult { code: if had_open_err { 2u8 } else { 0u8 }, had_io_error: had_open_err, quit: false }),
     }

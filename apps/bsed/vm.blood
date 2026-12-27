@@ -335,6 +335,11 @@ priv fn vm_exec_cycle(prog: Program, mut st: VmState, mut out: OutWriter, mut wf
                     st.ps.set(i, mapped)
                 }
             },
+            .TranslitWide { map } => {
+                st.scratch.clear()
+                wide_translit(prog.wide_maps[map.to_u64()], vm_ps_view(st.ps, st.ps_start), mut st.scratch)
+                vm_swap_scratch_into_ps(mut st)
+            },
             .Delete => {
                 vm_ps_clear(mut st)
                 autoprint = false
@@ -674,16 +679,21 @@ priv fn run_vm_with(prog: Program, cfg: CliConfig, files: [str], mut out: OutWri
     }
     match loop_res {
         .Err(err) => {
+            if out.is_stdout() && err.msg.starts_with("read error") {
+                // Everything before the unreadable input still counts.
+                let _sent: bool = try { let _ = out.write_bytes(st.out.view_of())?; let _ = out.flush()?; true } catch { SedError { .. } => false }
+            }
             let (_, next_shared) = vm_finish(move st)
             shared = move next_shared
             fail err
         },
         .Ok((exit_code, did_quit, tail)) => {
+            let unread: u64 = if did_quit && st.reader.source is .Stdin { st.reader.buf.len() - st.reader.pos } else { 0u64 }
             let (had_io_error, next_shared) = vm_finish(move st)
             shared = move next_shared
             if tail is .BrokenPipe { return StreamResult { code: 0u8, had_io_error, quit: did_quit } }
             let code: u8 = if exit_code == 0u8 && had_io_error { 2u8 } else { exit_code }
-            StreamResult { code, had_io_error, quit: did_quit }
+            StreamResult { code, had_io_error, quit: did_quit, unread }
         },
     }
 }

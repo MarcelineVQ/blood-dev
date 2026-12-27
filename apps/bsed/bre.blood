@@ -4,7 +4,7 @@ namespace bsed
 //
 // A sed script hands this module a raw BRE or ERE pattern; `compile_sed_regex` rewrites it into
 // the equivalent `pkg/regex` pattern under `(?s-u)` (dot matches a line feed, ASCII byte classes
-// and ASCII case folding, matching `LC_ALL=C gsed 4.9`), picks the cheapest engine that answers
+// and ASCII case folding, matching `LC_ALL=C gsed 4.9`; `bre/wide.blood` adds UTF-8 locales), picks the cheapest engine that answers
 // it exactly, and returns a `CompiledRegex`. Five engines bypass the general DFA:
 //
 // - `Literal`: the whole pattern is literal bytes, so a byte search is the answer.
@@ -51,6 +51,10 @@ pub struct RegexScratch {
     matcher_scratch: regex.Scratch,
     pcre_scratch: Vec<regex.PcreScratch>,
     pcre_map: Vec<Option<u32>>,
+    /// Unicode-mode twins, compiled on demand: `wide_map[i]` is one past regex `i`'s slot, or 0.
+    wide_map: Vec<u64>,
+    wide_re: Vec<CompiledRegex>,
+    wide_sc: Vec<RegexScratch>,
 }
 
 /// One parsed bracket expression: the ERE text to splice into the pattern, its 256-byte
@@ -97,6 +101,8 @@ priv struct BreClassAtom {
     priv is_byte: bool = false,
     priv is_posix: bool = false,
     priv val: u8 = 0u8,
+    /// The character, in Unicode mode; elsewhere `val`.
+    priv cp: u32 = 0u32,
     priv name_start: u64 = 0u64,
     priv name_end: u64 = 0u64,
     priv next: u64 = 0u64,
@@ -137,17 +143,22 @@ priv fn regex_scratch_empty() -> RegexScratch {
         matcher_scratch: regex.Scratch.new(),
         pcre_scratch: [],
         pcre_map: [],
+        wide_map: [],
+        wide_re: [],
+        wide_sc: [],
     }
 }
 
-pub fn RegexScratch.for_program(prog: Program) -> RegexScratch {
-    let n: u64 = prog.regexes.len()
+pub fn RegexScratch.for_program(prog: Program) -> RegexScratch { scratch_for_regexes(prog.regexes.view_of()) }
+
+priv fn scratch_for_regexes(regexes: [CompiledRegex]) -> RegexScratch {
+    let n: u64 = regexes.len
     let pike_map: Vec<Option<u32>> = Vec.filled(n, Option<u32>.None)
     let pcre_map: Vec<Option<u32>> = Vec.filled(n, Option<u32>.None)
     let pike_work: Vec<regex.PikeWork> = []
     let pcre_scratch: Vec<regex.PcreScratch> = []
     for i in 0..n {
-        match prog.regexes[i].engine {
+        match regexes[i].engine {
             .Dfa { pike, .. } => {
                 pike_map[i] = .Some(pike_work.len().to_u32())
                 pike_work.push(pike.work())
@@ -175,6 +186,9 @@ pub fn RegexScratch.for_program(prog: Program) -> RegexScratch {
         matcher_scratch: regex.Scratch.new(),
         pcre_scratch,
         pcre_map,
+        wide_map: [],
+        wide_re: [],
+        wide_sc: [],
     }
 }
 

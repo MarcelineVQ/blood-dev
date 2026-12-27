@@ -199,6 +199,10 @@ priv fn regex_is_match_segment(re: CompiledRegex, re_idx: u64, hay: [u8], mut sc
 }
 
 priv fn regex_is_match(re: CompiledRegex, re_idx: u64, hay: [u8], mut sc: RegexScratch) -> bool fails { SedError } {
+    if regex_goes_wide(re, hay) {
+        let k: u64 = wide_slot(re, re_idx, mut sc)?
+        return regex_is_match(sc.wide_re[k], 0u64, hay, mut sc.wide_sc[k])?
+    }
     if !re.nul_multiline {
         return regex_is_match_segment(re, re_idx, hay, mut sc)?
     }
@@ -393,9 +397,13 @@ priv fn emit_case_byte(mut out: std.bytes.Bytes, b: u8, mut perm: u8, mut next: 
     }
 }
 
-priv fn emit_case_run(mut out: std.bytes.Bytes, bytes: [u8], mut perm: u8, mut next: u8) {
+priv fn emit_case_run(mut out: std.bytes.Bytes, bytes: [u8], utf8: bool, mut perm: u8, mut next: u8) {
     if perm == 0u8 && next == 0u8 {
         out.push_bytes(bytes)
+        return
+    }
+    if utf8 && !std.bytes.is_ascii(bytes) {
+        emit_case_wide(mut out, bytes, mut perm, mut next)
         return
     }
     let j: u64 = 0u64
@@ -405,21 +413,13 @@ priv fn emit_case_run(mut out: std.bytes.Bytes, bytes: [u8], mut perm: u8, mut n
     }
 }
 
-priv fn emit_caps_run(mut out: std.bytes.Bytes, hay: [u8], caps: MatchCaps, g: u64, mut perm: u8, mut next: u8) {
+priv fn emit_caps_run(mut out: std.bytes.Bytes, hay: [u8], caps: MatchCaps, g: u64, utf8: bool, mut perm: u8, mut next: u8) {
     if g >= CAP_SLOTS { return }
     if !caps.present[g] { return }
     let lo: u64 = caps.starts[g]
     let hi: u64 = caps.ends[g]
     if lo > hi || hi > hay.len { return }
-    if perm == 0u8 && next == 0u8 {
-        out.push_bytes(hay[lo..hi])
-        return
-    }
-    let i: u64 = lo
-    while i < hi {
-        emit_case_byte(mut out, hay[i], mut perm, mut next)
-        i = i + 1u64
-    }
+    emit_case_run(mut out, hay[lo..hi], utf8, mut perm, mut next)
 }
 
 /// Expand `sub.repl` for one match, replaying `\U`, `\L`, `\u`, `\l`, `\E` exactly as GNU sed.
@@ -431,14 +431,14 @@ priv fn expand_replacement(sub: SubstCmd, hay: [u8], caps: MatchCaps, mut out: s
     let total: u64 = sub.repl.len()
     while p < total {
         match sub.repl[p] {
-            .Literal { bytes } => emit_case_run(mut out, bytes.view_of(), mut perm, mut next),
+            .Literal { bytes } => emit_case_run(mut out, bytes.view_of(), sub.utf8, mut perm, mut next),
             .WholeMatch => {
-                if caps.present[0] { emit_caps_run(mut out, hay, caps, 0u64, mut perm, mut next) }
+                if caps.present[0] { emit_caps_run(mut out, hay, caps, 0u64, sub.utf8, mut perm, mut next) }
             },
             .Group { idx } => {
                 let g: u64 = idx.to_u64()
                 if g < CAP_SLOTS && caps.present[g] {
-                    emit_caps_run(mut out, hay, caps, g, mut perm, mut next)
+                    emit_caps_run(mut out, hay, caps, g, sub.utf8, mut perm, mut next)
                 }
             },
             .Case { kind } => {
@@ -467,6 +467,10 @@ priv fn expand_replacement(sub: SubstCmd, hay: [u8], caps: MatchCaps, mut out: s
 // ---------------------------------------------------------------------------------------------
 // Substitution
 // ---------------------------------------------------------------------------------------------
+
+/// How far to step past an empty match at `at`: one byte, or one character for a Unicode-mode regex.
+@inline
+priv fn step_len(re: CompiledRegex, seg: [u8], at: u64) -> u64 { if re.wide { wide_len(seg, at) } else { 1u64 } }
 
 /// Apply `sub` across one segment `hay[seg_start..seg_end]`, carrying `copy_from`, `seen`, and
 /// `replaced` across NUL-delimited segments when `re.nul_multiline` is set. Returns true once a
@@ -502,7 +506,7 @@ priv fn apply_subst_segment(
         if abs_lo < copy_from { break }
         if sp.lo == sp.hi && sp.hi == last_nonempty {
             if sp.lo >= seg_len { break }
-            search = sp.lo + 1u64
+            search = sp.lo + step_len(re, seg, sp.lo)
             last_nonempty = seg_len + 1u64
             continue
         }
@@ -511,7 +515,7 @@ priv fn apply_subst_segment(
         if !target {
             if sp.lo == sp.hi {
                 if sp.hi >= seg_len { break }
-                search = sp.hi + 1u64
+                search = sp.hi + step_len(re, seg, sp.hi)
                 last_nonempty = seg_len + 1u64
             } else {
                 search = sp.hi
@@ -538,7 +542,7 @@ priv fn apply_subst_segment(
         if !global { return true }
         if sp.lo == sp.hi {
             if sp.hi >= seg_len { break }
-            search = sp.hi + 1u64
+            search = sp.hi + step_len(re, seg, sp.hi)
             last_nonempty = seg_len + 1u64
         } else {
             search = sp.hi
@@ -559,6 +563,10 @@ priv fn apply_subst_segment(
 /// Every other engine is asked for captures at most once per match: a replacement that names no
 /// group uses the search's own span, and one that does skips the separate search.
 priv fn apply_subst_on_slice(sub: SubstCmd, re: CompiledRegex, re_idx: u64, hay: [u8], mut sc: RegexScratch, mut out: std.bytes.Bytes) -> bool fails { SedError } {
+    if regex_goes_wide(re, hay) {
+        let k: u64 = wide_slot(re, re_idx, mut sc)?
+        return apply_subst_on_slice(sub, sc.wide_re[k], 0u64, hay, mut sc.wide_sc[k], mut out)?
+    }
     let len: u64 = hay.len
     if sub.is_plain_literal && sub.nth <= 1u64 && re.engine is .AnchorStart {
         out.push_bytes(sub.plain_repl.view_of())
