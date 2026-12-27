@@ -1358,3 +1358,43 @@ test "port_of and Net.local_port reject AF_UNIX sockets and keep zero when unbou
         }
     }
 }
+
+test "send_queue_len counts what the peer has not acknowledged, and TCP_INFO reads the connection's state" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc, std.sys.Clock.Live } {
+        let listener: std.os.Fd = std.os.tcp_listen(0x7f00_0001u32, 0, 16)?
+        defer std.os.close_quiet(move listener)
+        let port: u16 = std.os.port_of(listener)?
+        let client: std.os.Fd = std.os.tcp_connect(0x7f00_0001u32, port, .None)?
+        defer std.os.close_quiet(move client)
+        let accepted: std.os.Fd = std.os.accept_nonblocking(listener)?
+        defer std.os.close_quiet(move accepted)
+        // tcpi_state, the first byte of struct tcp_info: 1 is TCP_ESTABLISHED
+        let info: std.os.SockValue = std.os.get_option_value(client.borrow(), std.os.IPPROTO_TCP, std.os.TCP_INFO)?
+        assert (std.os.SockValue.load_u32_le(info, 0) & 0xff) == 1u32
+        let one: [u8; 1] = [7]
+        let _ = std.os.send(client, one)?
+        let drained: bool = loop (tries: u64 = 0) {
+            if std.os.send_queue_len(client.borrow())? == 0 { break true }
+            if tries == 1000 { break false }
+            std.time.sleep(std.time.millis(1))
+            continue(tries + 1)
+        }
+        assert drained
+        // the peer never reads: once its window is full, what is left waits unacknowledged
+        std.os.set_nonblocking(client)?
+        let block: [u8; 65536] = [0; 65536]
+        loop (sent: u64 = 0) {
+            if sent > 64_000_000 { break }
+            let n: u64 = try { std.os.send(client, block)? } catch { std.os.Errno { .. } => 0 }
+            if n == 0 { break }
+            continue(sent + n)
+        }
+        assert std.os.send_queue_len(client.borrow())? > 0
+        provide { std.sys.Net.Live } {
+            assert std.sys.Net.send_queue_len(client.borrow())? > 0
+            let through: std.os.SockValue = std.sys.Net.option_value(client.borrow(), std.os.IPPROTO_TCP, std.os.TCP_INFO)?
+            assert (std.os.SockValue.load_u32_le(through, 0) & 0xff) == 1u32
+        }
+    }
+}

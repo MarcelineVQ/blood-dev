@@ -666,6 +666,24 @@ pub fn Socket.handshake(move hs: tls.io.Handshake, deadline: u64) -> Socket
     }
 }
 
+/// The whole answer of socket option `name` at `level` on the connection under `s`, plain or TLS,
+/// such as Linux's `TCP_INFO` ([[std.sys.Net.option_value]]).
+pub fn Socket.option_value(s: Socket, level: i32, name: i32) -> std.os.SockValue needs { std.sys.Net } fails { std.sys.IoError } {
+    match s.io.transport {
+        .Clear { fd } => std.sys.Net.option_value(fd.borrow(), level, name)?,
+        .Tls { stream } => std.sys.Net.option_value(stream.borrow_fd(), level, name)?,
+    }
+}
+
+/// Bytes written on the connection under `s` that its peer has not acknowledged yet, TLS records
+/// included ([[std.sys.Net.send_queue_len]], Linux only).
+pub fn Socket.send_queue_len(s: Socket) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    match s.io.transport {
+        .Clear { fd } => std.sys.Net.send_queue_len(fd.borrow())?,
+        .Tls { stream } => std.sys.Net.send_queue_len(stream.borrow_fd())?,
+    }
+}
+
 /// True when `s` is backed by TLS 1.3 rather than cleartext TCP.
 pub fn Socket.is_tls(s: Socket) -> bool {
     s.io.transport is .Tls { .. }

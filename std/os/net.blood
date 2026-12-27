@@ -2068,6 +2068,40 @@ pub fn std.os.get_option(fd: std.os.Fd, level: i32, name: i32) -> i32 needs { st
     get_option_raw(fd.raw, level, name)?
 }
 
+/// The whole answer of socket option `name` at `level` when it is a struct, such as Linux's
+/// `struct tcp_info` (`IPPROTO_TCP`, `TCP_INFO`): up to 128 bytes, read back in the layout the option
+/// defines with [[std.os.SockValue.load_u32_le]] and [[std.os.SockValue.load_u64_le]]. Bytes the
+/// kernel did not fill stay zero. POSIX only; Windows fails `ENOSYS`.
+pub fn std.os.get_option_value(fd: std.os.BorrowedFd, level: i32, name: i32) -> std.os.SockValue needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    let raw: i32 = fd.raw
+    loop {
+        let got: std.os.Attempt<std.os.SockValue> = {
+            let value: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+            let len: std.os.SockLen = std.os.SockLen { len: 128 }
+            try {
+                std.os.Libc.getsockopt(raw, level, name, mut value, mut len)?
+                std.os.Attempt.Done { value }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code)
+            }
+        }
+        if std.os.settle(got)? is .Some(value) { break value } else { continue }
+    }
+}
+
+/// Bytes written to stream socket `fd` that its peer has not acknowledged yet (Linux
+/// `ioctl(TIOCOUTQ)`, also known as `SIOCOUTQ`): `0` once everything sent has reached the peer's
+/// kernel. Linux only; elsewhere fails `ENOSYS`.
+pub fn std.os.send_queue_len(fd: std.os.BorrowedFd) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if !std.os.linux() {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    ioctl_int(fd.raw, std.os.TIOCOUTQ)?
+}
+
 /// `getsockopt` for one `int` option on raw descriptor `raw`; the owner already holds the `Fd`.
 priv fn get_option_raw(raw: i32, level: i32, name: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {

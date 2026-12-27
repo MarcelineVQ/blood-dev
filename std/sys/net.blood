@@ -120,6 +120,19 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError };
     /// How many bytes `fd` holds that a `recv` would return without waiting.
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    /// The whole answer of socket option `name` at `level` on `fd` when it is a struct, such as
+    /// Linux's `struct tcp_info` (`IPPROTO_TCP`, `TCP_INFO`), read back with
+    /// [[std.os.SockValue.load_u32_le]] ([[std.os.get_option_value]]). Layers that do not override
+    /// this op fail `std.os.ENOTSUP`.
+    fn option_value(_fd: std.os.BorrowedFd, _level: i32, _name: i32) -> std.os.SockValue fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    /// Bytes written to stream socket `fd` that its peer has not acknowledged yet
+    /// ([[std.os.send_queue_len]], Linux only). Layers that do not override this op fail
+    /// `std.os.ENOTSUP`.
+    fn send_queue_len(_fd: std.os.BorrowedFd) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
     /// Ends our side of `fd`: the peer reads every queued byte, then a clean EOF.
     fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError };
     /// Binds `fd` to `addr` (port `0` lets the kernel pick an ephemeral port, read via
@@ -985,6 +998,20 @@ pub layer std.sys.Net.Live: std.sys.Net {
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
         try {
             provide { std.os.Libc } { std.os.bytes_readable(fd)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn option_value(fd: std.os.BorrowedFd, level: i32, name: i32) -> std.os.SockValue fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.get_option_value(fd, level, name)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+    fn send_queue_len(fd: std.os.BorrowedFd) -> u64 fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.send_queue_len(fd)? }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }
