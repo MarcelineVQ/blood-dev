@@ -14,11 +14,13 @@ pub struct AppOpts {
     raw_export_file: Option<std.path.OsPath> = .None,
     raw_import_file: Option<std.path.OsPath> = .None,
     read_only: bool, no_tui: bool, scan: ScanOpts, report: ReportOpts,
+    as_du: bool = false,
 }
 
 @derive(cli.Command)
 priv struct Cli {
     @cli.Command(value_name: "N", help: "show top N entries (default 20; unlimited for --tree/--paths-only/-0)") priv top: Option<u64>,
+    @cli.Command(hidden: true) priv as_du: bool,
     @cli.Command(help: "emit compact structured JSON summary") priv json: bool,
     @cli.Command(help: "include breakdown by file extension") priv by_ext: bool,
     @cli.Command(help: "single ranked list of dirs and files") priv flat: bool,
@@ -88,7 +90,7 @@ pub fn usage_text() -> str {
 priv fn resolve_output_mode(c: view Cli, is_tty: bool, n_paths: u64) -> OutputMode {
     if c.export_json is .Some(_) { OutputMode.ExportNcdu }
     else if c.json { OutputMode.Json } else if c.paths_only || c.print0 { OutputMode.Paths }
-    else if c.summarize || c.total || c.block_bytes || c.block_k || c.block_m || (c.block_size is .Some(_)) || c.separate_dirs || c.inodes || c.time { OutputMode.Du }
+    else if c.as_du || c.summarize || c.total || c.block_bytes || c.block_k || c.block_m || (c.block_size is .Some(_)) || c.separate_dirs || c.inodes || c.time { OutputMode.Du }
     else if (c.top is .Some(_)) || c.by_ext || c.flat || c.tree || c.no_tui || c.human
         || (c.max_depth is .Some(_)) || (c.min_bytes is .Some(_)) || (c.threshold is .Some(_)) { OutputMode.Human }
     else if is_tty && n_paths <= 1u64 { OutputMode.Auto } else { OutputMode.Human }
@@ -283,7 +285,7 @@ pub fn parse_raw_args(raw_args: [std.bytes.Bytes]) -> AppOpts fails { Fault, Bad
         path, raw_path, paths, raw_paths, mode,
         export_file, import_file,
         raw_export_file: c.export_json, raw_import_file: c.import_file,
-        read_only: c.read_only, no_tui: c.no_tui, scan, report,
+        read_only: c.read_only, no_tui: c.no_tui, scan, report, as_du: c.as_du,
     }
 }
 
@@ -506,6 +508,12 @@ pub fn can_use_streaming_summary(opts: AppOpts, want_tui: bool) -> bool {
     match eff { .Some(k) => k <= TOP_K_FAST_CAP, .None => false }
 }
 
+/// Whether a stand-in run prints per-directory sizes that hinge on which name of a hard-linked file
+/// is read first. GNU `du` and this scanner read in different orders, so only `du` can answer.
+priv fn du_order_matters(opts: AppOpts, has_links: bool) -> bool {
+    opts.as_du && has_links && !opts.report.summarize && !(opts.report.max_depth == .Some(0u64))
+}
+
 /// Multi-operand run: each root is a full Tree (shared hardlink set), then the active view is
 /// rendered over the whole forest. `-o` has no single root to export, so it is refused by name.
 priv fn run_forest_opts(opts: AppOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { std.sys.IoError } {
@@ -527,6 +535,7 @@ priv fn run_forest_opts(opts: AppOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, 
         emit_scan_diags(forest.trees[i].diag_errors)
         errs += forest.trees[i].error_count
     }
+    for i in 0..forest.trees.len() { if du_order_matters(opts, forest.trees[i].hl.recs.len() > 0u64) { return 3u8 } }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
     match opts.mode {
         OutputMode.Json => render_forest_json(forest, opts.report, mut out),
@@ -590,6 +599,7 @@ pub fn run_with_raw_args(raw_args: view Vec<std.bytes.Bytes>) -> u8 needs { std.
         let json_root_err: bool = (opts.mode is OutputMode.Json) && rep.root_open_errno != 0
         if !json_root_err { emit_scan_diags(rep.diag_errors) }
         opts.report.scan_ms = rep.scan_ms
+        if du_order_matters(opts, rep.has_links) { return 3u8 }
         match opts.mode {
             OutputMode.ExportNcdu => (),
             OutputMode.Json => if json_root_err {
@@ -627,6 +637,7 @@ pub fn run_with_raw_args(raw_args: view Vec<std.bytes.Bytes>) -> u8 needs { std.
     }
     if sc.is_active() { sc.scan_all(mut tree) }
     tree.finalize_hardlinks()
+    if du_order_matters(opts, tree.hl.recs.len() > 0u64) { return 3u8 }
     let json_root_err: bool = (opts.mode is OutputMode.Json) && sc.root_open_only
     if !json_root_err { emit_scan_diags(tree.diag_errors) }
     opts.report.scan_ms = if imported { import_ms } else { sc.elapsed_ms }
@@ -675,20 +686,98 @@ priv fn emit_fast_du_sum(res: FastSumResult, report: ReportOpts) -> u8 needs { s
     if res.errors > 0u64 { 1u8 } else { 0u8 }
 }
 
+/// A `du` command line as this program's own, or `None` when only the system's `du` is sure to
+/// answer it exactly: `-a`, `--exclude`, two units, a trailing `/`, and every option not listed here.
+priv fn du_args(raw: [std.bytes.Bytes]) -> Option<Vec<std.bytes.Bytes>> {
+    let out: Vec<std.bytes.Bytes> = [word(b"--as-du")]
+    let units: std.bytes.Bytes = std.bytes.Bytes.new()
+    let value: bool = false
+    for item in raw {
+        let w: [u8] = item.view_of()
+        out.push(item.clone())
+        if value { value = false; continue }
+        if w.len < 2u64 || w[0] != '-' {
+            if w.len == 0u64 || w[w.len - 1u64] == '/' { return .None }
+            continue
+        }
+        if w[1] == '-' {
+            if std.bytes.eq(w, b"--apparent-size") { out[out.len() - 1u64] = word(b"--apparent") }
+            else if std.bytes.eq(w, b"--human-readable") { units.push_byte('h') }
+            else if std.bytes.eq(w, b"--max-depth") { value = true }
+            else if !(std.bytes.starts_with(w, b"--max-depth=") || std.bytes.eq(w, b"--summarize")
+                || std.bytes.eq(w, b"--total") || std.bytes.eq(w, b"--one-file-system")) { return .None }
+            continue
+        }
+        for i in 1..w.len {
+            match w[i] {
+                'h' | 'k' | 'm' | 'b' => units.push_byte(w[i]),
+                's' | 'c' | 'x' | 'l' | 'L' => (),
+                'd' => { value = i + 1u64 == w.len; break },
+                _ => return .None,
+            }
+        }
+    }
+    for i in 1..units.len() { if units.byte(i) != units.byte(0u64) { return .None } }
+    if value { .None } else { .Some(out) }
+}
+
+priv fn word(b: [u8]) -> std.bytes.Bytes {
+    let w: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    w.push_bytes(b)
+    w
+}
+
+/// Keeps a stand-in run's report back until it is known to be complete; its messages are dropped,
+/// because a run that has any is answered again by the system's `du`.
+priv service HeldOut { fn take() -> std.bytes.Bytes; }
+priv layer HeldStdio: std.sys.Stdio, HeldOut {
+    let held: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let copy: std.bytes.Bytes = word(bytes)
+        std.sync.Shared.with_mutex<std.bytes.Bytes, ()>(held, |mut h: std.bytes.Bytes| { h.push_bytes(copy.view_of()) })
+    }
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn take() -> std.bytes.Bytes {
+        std.sync.Shared.with_mutex<std.bytes.Bytes, std.bytes.Bytes>(held, |mut h: std.bytes.Bytes| -> std.bytes.Bytes { std.mem.take(mut h) })
+    }
+}
+
+/// The whole output of a `du` command line this program answers exactly as GNU `du` does.
+priv fn stand_in(raw: [std.bytes.Bytes]) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.os.ExitCleanup } {
+    for name in ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE", "POSIXLY_CORRECT"] {
+        if std.sys.Env.var(name) is .Some(_) { return .None }
+    }
+    let numeric: str = standin.locale("LC_NUMERIC")
+    if !standin.is_c(numeric) && !standin.is_en(numeric) { return .None }
+    let .Some(args) = du_args(raw) else { return .None }
+    provide { HeldStdio } {
+        let code: u8 = try { run_with_raw_args(args)? } catch { _ => 1u8 }
+        if code == 0u8 { .Some(HeldOut.take()) } else { .None }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
         std.sys.Clock.Live, terminal.HostSys, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.os.ExitCleanup,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
+        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        let as_du: Option<std.bytes.Bytes> = .None
+        if standin.called("du") {
+            as_du = stand_in(raw_args.view_of())
+            if as_du is .None { provide { std.sys.ProcSys } { standin.hand_over("du", raw_args.view_of()) } }
+        }
         let guard: Option<std.sys.SigpipeGuard> = try {
             .Some(std.sys.ignore_sigpipe_scoped()?)
         } catch {
             std.os.Errno { .. } => .None,
         }
-        let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         let outcome: MainExit = try {
-            MainExit.Code { code: run_with_raw_args(raw_args)? }
+            MainExit.Code { code: if as_du is .Some(text) { write_stdout_or_fail(text.view_of())? ?? 0u8 } else { run_with_raw_args(raw_args)? } }
         } catch {
             Fault.Help => write_info_out(usage_text()),
             Fault.Version => write_info_out("$VERSION\n"),

@@ -521,10 +521,21 @@ priv fn exec_raw_words_with(
     }
 }
 
+/// Whether a `wc` command line is one this program answers exactly as GNU `wc` does.
+priv fn stands_in(raw_words: Vec<std.bytes.Bytes>) -> bool needs { std.sys.Env } {
+    let ctype: str = standin.locale("LC_CTYPE")
+    if !standin.is_c(ctype) && !standin.is_en(ctype) { return false }
+    // What `-m` and `-L` make of unusual characters changes with the glibc version.
+    try { let o = parse_raw_words(raw_words)?; standin.is_c(ctype) || !(o.want.chars || o.want.max_line) } catch { _ => false }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.sys.Process.ignore_sigpipe()
         let raw_args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
+        let as_wc: bool = standin.called("wc")
+        if as_wc && !stands_in(raw_args) { provide { std.sys.ProcSys } { standin.hand_over("wc", raw_args.view_of()) } }
+        std.sys.Process.ignore_sigpipe()
+        if as_wc { return provide { standin.Named } { exec_raw_words_with(raw_args, .NativeFd) } }
         exec_raw_words_with(raw_args, .NativeFd)
     }
 }

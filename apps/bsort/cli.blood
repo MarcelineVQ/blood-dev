@@ -633,7 +633,7 @@ priv fn cli_mode_bit(m: SortMode) -> u16 {
         .Month => CLI_BIT_M,
         .Random => CLI_BIT_R,
         .Version => CLI_BIT_V,
-        .Byte => 0,
+        .Byte | .Collate => 0,
     }
 }
 

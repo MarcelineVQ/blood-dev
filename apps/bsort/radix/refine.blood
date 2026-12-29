@@ -190,6 +190,12 @@ priv fn rdx_refine_after_key(data: [u8], mut rows: [LineRec], mut tmp: [LineRec]
         return
     }
     if opts.stable || opts.unique || plan.plain { return }
+    if opts.collate {
+        std.slice.sort_unstable_by(mut rows, |a: LineRec, b: LineRec| -> Ordering {
+            cmp_lines_last(rdx_line(data, a), rdx_line(data, b), opts)
+        })
+        return
+    }
     let lr_skip: u64 = if plan.tie_month && plan.no_nul { 7u64 } else { 0u64 }
     rdx_refine_plain(data, mut rows, mut tmp, lr_skip, PlainRefineCfg { reverse: opts.global.reverse, no_nul: plan.no_nul, check_eq: true })
 }

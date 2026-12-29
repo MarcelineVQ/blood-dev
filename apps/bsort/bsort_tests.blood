@@ -2912,7 +2912,7 @@ priv fn pick_valid_flags(mut t: std.Tape) -> KeyFlags {
 priv fn push_rand_line(mode: SortMode, delim: u8, alpha: CheckAlphabet, mut t: std.Tape, mut out: std.bytes.Bytes) {
     if t.pick(4) == 0 { for _ in 0..(1 + t.pick(3)) { out.push_byte(if t.bool() { ' ' } else { '\t' }) } }
     match mode {
-        .Byte | .Random => {
+        .Byte | .Random | .Collate => {
             if t.pick(3) == 0 { out.push_str("shared_pfx_") }
             let tier = t.pick(4)
             let ln = if tier == 0 { t.pick(8) } else if tier == 1 { 8 + t.pick(8) } else if tier == 2 { 16 + t.pick(16) } else { 32 + t.pick(16) }

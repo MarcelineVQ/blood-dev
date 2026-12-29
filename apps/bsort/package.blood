@@ -3,5 +3,6 @@ Package {
     name: "bsort"
     src: "."
     entry: "bsort.main"
-    ffi: Ffi { symbols: ["sysctl"] }
+    deps: [Dep { name: "standin", caps: [.Env], allow_ffi: true }]
+    ffi: Ffi { symbols: ["sysctl", "memfd_create", "dup2"] }
 }

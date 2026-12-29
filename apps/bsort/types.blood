@@ -10,6 +10,8 @@ priv enum SortMode {
     Version,
     Month,
     Random,
+    /// Text in the language order of [[cmp_collate]] instead of byte order.
+    Collate,
 }
 
 /// Ordering flags for global defaults or an individual `-k` key.
@@ -79,6 +81,8 @@ priv struct Options {
     priv random_seed: u64,
     priv files: Vec<std.path.OsPath>,
     priv action: CliAction,
+    /// Lines whose keys are equal are ordered by [[cmp_collate]] too.
+    priv collate: bool = false,
 }
 
 /// Byte span `[lo, hi)` inside a buffer.

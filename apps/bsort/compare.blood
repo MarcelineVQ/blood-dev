@@ -545,6 +545,8 @@ priv fn cmp_single_key_slices(a: [u8], b: [u8], flags: KeyFlags, seed: u64) -> s
         } else {
             cmp_version(a, b)
         }
+    } else if flags.mode is SortMode.Collate {
+        cmp_collate(a, b)
     } else if flags.mode is SortMode.Month {
         cmp_month(a, b)
     } else if flags.mode is SortMode.Random {
@@ -600,9 +602,12 @@ priv fn cmp_lines_from(data: [u8], a: LineRec, b: LineRec, opts: Options, start_
         if !(r is std.Ordering.Equal) { return r }
     }
     if opts.stable || opts.unique { return a.off.cmp(b.off) }
-    let la: [u8] = data[oa..oa + la_n]
-    let lb: [u8] = data[ob..ob + lb_n]
-    let lr: std.Ordering = cmp_bytes_fast(la, lb)
+    cmp_lines_last(data[oa..oa + la_n], data[ob..ob + lb_n], opts)
+}
+
+/// GNU's last resort for lines whose keys are all equal: the whole line, in text order.
+priv fn cmp_lines_last(a: [u8], b: [u8], opts: Options) -> std.Ordering {
+    let lr: std.Ordering = if opts.collate { cmp_collate(a, b) } else { cmp_bytes_fast(a, b) }
     if opts.global.reverse { lr.reverse() } else { lr }
 }
 
@@ -631,6 +636,5 @@ priv fn cmp_slices_full(a: [u8], b: [u8], opts: Options) -> std.Ordering {
     let kr: std.Ordering = cmp_slices_keys_only(a, b, opts)
     if !(kr is std.Ordering.Equal) { return kr }
     if opts.stable || opts.unique || (opts.keys.len() == 0 && types_is_plain_byte(opts.global)) { return kr }
-    let lr: std.Ordering = cmp_bytes_fast(a, b)
-    if opts.global.reverse { lr.reverse() } else { lr }
+    cmp_lines_last(a, b, opts)
 }
