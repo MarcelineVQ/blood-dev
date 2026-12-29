@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's own packages. With a released compiler, `blood pkg add csv` fetches the matching version, and `blood map 'csv.*' --docs` then lists what it offers. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
+Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -25,7 +25,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 
 ## Compression and archives
 
-- `brotli`: decodes Brotli
+- `brotli`: Brotli codec
 - `lz4` (early): LZ4 blocks and frames
 - `snappy` (early): Snappy blocks and frames
 - `tar`: tar archives (USTAR, PAX and GNU)
@@ -47,12 +47,13 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `grpc`: gRPC clients and servers
 - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
-- `http.tls`: HTTPS for `http` clients
+- `http.tls`: HTTPS for `http` clients (unaudited; not for production)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.stdio` (early): MCP server and stdio
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
-- `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
+- `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
+- `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
 
 ## Text and search
 
@@ -62,11 +63,12 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
+- `text.font` (early): TrueType/OpenType parser
 - `tree_sitter`: runs Tree-sitter grammars, with incremental edits
 
 ## Collections and numbers
 
-- `bitmap` (early): dense and Roaring bitmaps
+- `bitmap` (early): Roaring bitmaps
 - `blas`, `blas.cblas` (early): vector and matrix routines, in Blood or on Accelerate and OpenBLAS
 - `cache` (early): bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading
 - `decimal` (early): exact decimal arithmetic for money
@@ -85,6 +87,8 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Cryptography
 
 - `bls` (early): BLS12-381 signatures, through the native `blst` library
+- `crypto` (early): swappable `Crypto` service
+- `crypto.openssl` (early): Linux OpenSSL 3 `crypto.Crypto`
 - `kzg` (early): KZG polynomial commitments, through `blst`
 - `merkle` (early): Merkle trees and inclusion proofs
 - `secp256k1` (early): ECDSA verification and key recovery, through `libsecp256k1`
@@ -127,11 +131,12 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `git.config` (early): lexes Git config bytes
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
-- `log.otlp`: sends `std.Log` output to an OpenTelemetry collector
 - `lua` (early): sandboxed Lua 5.1 interpreter
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
-- `otel` (early): OpenTelemetry tracing
+- `otel` (early): OpenTelemetry tracing and codecs
+- `otel.grpc` (early): OTLP/gRPC export for traces, metrics and logs
+- `otel.http` (early): OTLP/HTTP export and `std.Log` sink
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C

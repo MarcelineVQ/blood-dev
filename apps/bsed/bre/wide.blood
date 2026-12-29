@@ -126,18 +126,18 @@ priv fn wide_slot(re: CompiledRegex, re_idx: u64, mut sc: RegexScratch) -> u64 f
 /// The bracket items for `[:name:]` in Unicode mode (`name` is already known to be valid). With the `I`
 /// flag glibc reads `[:upper:]` and `[:lower:]` as `[:alpha:]`, caseless letters included.
 priv fn wide_posix(name: [u8], icase: bool, mut text: std.bytes.Bytes) {
-    let letter: bool = name_is(name, b"alpha") || (icase && (name_is(name, b"upper") || name_is(name, b"lower")))
-    if name_is(name, b"alnum") { text.push_str(WIDE_ALNUM) }
+    let letter: bool = std.bytes.eq(name, b"alpha") || (icase && (std.bytes.eq(name, b"upper") || std.bytes.eq(name, b"lower")))
+    if std.bytes.eq(name, b"alnum") { text.push_str(WIDE_ALNUM) }
     else if letter { text.push_str(r"\p{Alphabetic}[\p{Nd}&&[^0-9]]") }
-    else if name_is(name, b"upper") { text.push_str(r"\p{Uppercase}\p{Lt}") }
-    else if name_is(name, b"lower") { text.push_str(r"\p{Lowercase}\p{Lt}") }
-    else if name_is(name, b"space") { text.push_str(WIDE_SPACE) }
-    else if name_is(name, b"blank") { text.push_str(r"\x09\x20\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200a}\x{205f}\x{3000}") }
-    else if name_is(name, b"cntrl") { text.push_str(WIDE_CNTRL) }
-    else if name_is(name, b"print") { text.push_str("[^${WIDE_CNTRL}]") }
-    else if name_is(name, b"graph") { text.push_str("[^${WIDE_CNTRL}${WIDE_SPACE}]") }
-    else if name_is(name, b"punct") { text.push_str("[^${WIDE_CNTRL}${WIDE_SPACE}${WIDE_ALNUM}]") }
-    else if name_is(name, b"digit") { text.push_str("0-9") }
+    else if std.bytes.eq(name, b"upper") { text.push_str(r"\p{Uppercase}\p{Lt}") }
+    else if std.bytes.eq(name, b"lower") { text.push_str(r"\p{Lowercase}\p{Lt}") }
+    else if std.bytes.eq(name, b"space") { text.push_str(WIDE_SPACE) }
+    else if std.bytes.eq(name, b"blank") { text.push_str(r"\x09\x20\x{1680}\x{2000}-\x{2006}\x{2008}-\x{200a}\x{205f}\x{3000}") }
+    else if std.bytes.eq(name, b"cntrl") { text.push_str(WIDE_CNTRL) }
+    else if std.bytes.eq(name, b"print") { text.push_str("[^${WIDE_CNTRL}]") }
+    else if std.bytes.eq(name, b"graph") { text.push_str("[^${WIDE_CNTRL}${WIDE_SPACE}]") }
+    else if std.bytes.eq(name, b"punct") { text.push_str("[^${WIDE_CNTRL}${WIDE_SPACE}${WIDE_ALNUM}]") }
+    else if std.bytes.eq(name, b"digit") { text.push_str("0-9") }
     else { text.push_str("0-9A-Fa-f") }
 }
 

@@ -177,13 +177,22 @@ priv fn profile_decode_receipt_jsonl(
     match matched { .Some(rec) => .Ok(rec), .None => .Err((kind, why)) }
 }
 
-priv fn profile_resolve_receipt_in(root: str, raw: str) -> str {
-    let resolved = profile_resolve_receipt_path(raw)
+/// Anchor a resolved bare-tag tail onto `root` via [[blood.drive_core.join_root_rel_for]],
+/// leaving explicit paths (`resolved == raw`) and empty or `.` roots unchanged.
+priv fn anchor_resolved_tag(root: str, raw: str, move resolved: str, style: blood.drive_core.PathStyle) -> str {
     if resolved == raw || root == "" || root == "." {
         resolved
     } else {
-        cli_join_rel_in(std.path.host_flavor(), root, resolved)
+        blood.drive_core.join_root_rel_for(root, resolved, style)
     }
+}
+
+priv fn profile_resolve_receipt_for(root: str, raw: str, style: blood.drive_core.PathStyle) -> str {
+    anchor_resolved_tag(root, raw, profile_resolve_receipt_path(raw), style)
+}
+
+priv fn profile_resolve_receipt_in(root: str, raw: str) -> str {
+    profile_resolve_receipt_for(root, raw, blood.drive_core.host_path_style())
 }
 
 /// Pin before running any child. Even a workload writing its own receipt path cannot move the baseline.
@@ -262,12 +271,6 @@ fn prof_compare_failure_with(tag: str, base: ProfileReceipt, cur: ProfileReceipt
 
 priv fn prof_det_grew(cur: Option<u64>, prev: Option<u64>, pct_gate: f64) -> bool {
     match (cur, prev) { (Option.Some(c), Option.Some(p)) => if p == 0 { c > 0 } else { c > p && (c - p).to_f64() * 100.0 / p.to_f64() > pct_gate }, _ => false }
-}
-
-/// Compares `cur` against `base` via [[profile_judge_compare_with]] (Decision #124 & M2) with
-/// checksum enforcement enabled (use [[profile_judge_compare_with]] to opt into `--no-checksum`).
-priv fn profile_judge_compare(base_tag: str, base: ProfileReceipt, cur: ProfileReceipt) -> (ProfileCompare, u8) {
-    profile_judge_compare_with(base_tag, base, cur, false)
 }
 
 priv fn prof_mark_evicted(ch: str, prefix: str, cb: blood.emit.ShardBucket, bucket_of: Map<str, blood.emit.ShardBucket>, memo_of: Map<str, blood.Hash>, mirrored: Map<blood.emit.ShardBucket, Set<blood.Hash>>, facts: Map<str, ProfBirFacts>, mut ev: Map<str, str>) {

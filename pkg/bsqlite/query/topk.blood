@@ -401,11 +401,7 @@ priv fn scalar_slot(term: FastTerm, tag: u8, prefix: u64, ord: u64) -> IntSortSl
 }
 
 priv fn fast_col_safe(t: TableRef, ci: u32) -> bool {
-    if ci == ROWID_COL || is_rowid_col(t, ci) { return true }
-    let idx: u64 = ci.to_u64()
-    if idx >= t.cols.len { return false }
-    let col: ColSpec = t.cols[idx]
-    !col.generated_virtual && col.slot >= 0 && !dflt_short_unsupported(col.dflt)
+    is_rowid_col(t, ci) || !col_index_may_fail(t.cols, ci)
 }
 
 /// Accepts only projection expressions guaranteed not to raise a runtime
@@ -615,7 +611,7 @@ priv fn own_order_cell(f: LocalFields, payload: [u8], rowid: i64, col: LocalCol,
         .Null => vals.push(OrderCell { tag: KEY_NULL, len: 0, data: 0 })
         .Int(iv) => vals.push(OrderCell { tag: KEY_INT, len: 0, data: iv.to_u64() })
         .Real(rv) => vals.push(OrderCell { tag: KEY_REAL, len: 0, data: rv.to_bits() })
-        .Text | .LitText | .AggText | .JsonText => {
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => {
             let aoff = arena.len()
             if n > 0 { arena.push_bytes(s) }
             vals.push(OrderCell { tag: KEY_TEXT, len: n.to_u32(), data: aoff })

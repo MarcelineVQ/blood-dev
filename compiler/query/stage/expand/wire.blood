@@ -69,20 +69,6 @@ pub fn const_fault_to_fault(err: ExpandFault) -> blood.drive_core.Fault {
     blood.drive_core.Fault { stage: .Expand, ..inst_conduct_fault(err.item, expand_conduct_fault(err.why, .InvalidConstExpression)) }
 }
 
-/// Remove leading `/// ` or `///` delimiters from a doc block, matching reflected item docs.
-pub fn strip_doc_delimiters(doc: str) -> str {
-    if doc.len == 0 { return "" }
-    let lines: Vec<str> = []
-    for raw in doc.split("\n") {
-        let end = if raw.len > 0 && raw.byte(raw.len - 1) == '\r' { raw.len - 1 } else { raw.len }
-        if !std.text.is_char_boundary(raw, end) { lines.push(raw.clone()); continue }
-        let line = raw[0..end]
-        let at: u64 = if line.starts_with("/// ") { 4 } else if line.starts_with("///") { 3 } else { 0 }
-        lines.push(line[at..line.len].clone())
-    }
-    std.text.join(lines, "\n")
-}
-
 priv fn deriver_sort_units(units: Vec<blood.link.LinkUnit>) -> Vec<blood.link.LinkUnit> {
     let n = units.len()
     if n < 2 { return units.clone() }
@@ -290,11 +276,12 @@ priv fn const_alias_hash(def: blood.Hash, thunk: blood.Hash, name: str, ordinal:
 }
 
 /// Link `thunks[k]` (the thunk compiled for `reqs[k]`) as that const's initializer, named by
-/// `reqs[k].name` in the module's `m.names`, with every other reachable const baked, then run
-/// each initializer in that one module, found by that name. When distinct lineages share a `def`
-/// hash, secondary initializers receive synthetic sig-table aliases so `link_bir_named` keeps every
-/// thunk and `m.names` entry separate without `DuplicateDef`.
-priv fn eval_const_inits(ew: blood.eval.World, units: Vec<blood.link.LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, thunks: Vec<blood.Hash>, rt: Vec<blood.link.RtBinding>, target: str, reqs: Vec<ConstEvalRequest>, runtime_policy: blood.link.RuntimePolicy = .Require) -> Vec<blood.Baked> fails { ExpandFault } {
+/// `reqs[k].name` in the module's `m.names`, with every other reachable const baked, returning the
+/// linked module for [[eval_staged_consts]] so callers can separate link refusals from post-link
+/// VM or purity refusals. When distinct lineages share a `def` hash, secondary initializers receive
+/// synthetic sig-table aliases so `link_bir_named` keeps every thunk and `m.names` entry separate
+/// without `DuplicateDef`.
+priv fn link_const_inits(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, consts: Vec<blood.Baked>, thunks: Vec<blood.Hash>, rt: Vec<blood.link.RtBinding>, target: str, reqs: Vec<ConstEvalRequest>, runtime_policy: blood.link.RuntimePolicy = .Require) -> compiler.BirModule fails { ExpandFault } {
     let item = "const initializers"
     if thunks.len() != reqs.len() { fail ExpandFault { item: item, why: ExpandWhy.EvalGap { what: "${thunks.len()} thunks for ${reqs.len()} const requests" } } }
     const_reject_linear_thunks(all, thunks, reqs)?
@@ -337,7 +324,7 @@ priv fn eval_const_inits(ew: blood.eval.World, units: Vec<blood.link.LinkUnit>, 
         }
         deriver_link_stub(units, link_all, link_consts, inits, rt, target, .None, item, runtime_policy)?.wire.module
     }
-    eval_staged_consts(ew, m, reqs)?
+    m
 }
 
 /// Reject the first requested staged `const` whose reachable cone contains a non-deterministic
