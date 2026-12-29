@@ -9,6 +9,7 @@ Store-backed `.blood` language (user cache; `--db DIR` / `$BLOOD_DB`). Verdicts 
 
 - **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace only; preview with `blood pkg add <name> --dry-run`.
 - **Inner loop:** edit, run `blood test` (checks reached code; may skip untested `main()`).
+- **Property tests first:** for a parser, matcher, encoder, sort, or anything with a reference to compare against, write a `verify.property` test (`pkg/verify`) before hand-picked cases or outside scripts. It shrinks each failure to its smallest input. See `blood guide testing`.
 - **Finish gate:** `blood check` + `blood lint`; `blood build` for binaries.
 - **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 
@@ -39,6 +40,7 @@ The `v0.0.26` snapshot matches the syntax below.
 | `std.u64.MAX`, `fail .BadInput`, `Malformed { at: 0 }` | `u64::MAX`, `fail MyError.BadInput` |
 | `'\n'`, `x + 1`, `[]`, `Vec.filled(n, 0)`, `Map.new()` | `10u8`, `[0; n]` for `Vec`, `Vec.new<T>()` |
 | `x.to_u64()`, `"hi $name (${u.age + 1})"`, `s.push(t)` | `as`, `"$u.age"`, `+` on `str` |
+| `verify.property(seed: 1, trials: 10000) { mut t => let x = t.draw<u64>(); fast(x) == reference(x) }` (its body may call C; `verify.compare`'s functions must be pure) | a script that runs the program thousands of times |
 | `for i in 0..n`, `1..=n`; guard `x if ...` | typed binder / range pat |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 

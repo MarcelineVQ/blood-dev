@@ -7,6 +7,8 @@
 > - **`bawk`** (`apps/bawk2`), for gawk. Adds `strtonum`, `strftime`, `gensub`, bit functions, `match` with an array, hex and octal numbers, and patterns like `\s` and `\<`. gawk features it doesn't support, such as `IGNORECASE` and `FPAT`, now stop with an error instead of being ignored. Missing columns behave as in gawk. [Details](apps/bawk2/README.md)
 > - **`bsed`** (`apps/bsed`), for GNU sed. Handles accented and other non-English letters as whole characters. When installed as `sed`, it passes anything it doesn't support to the system's own `sed`. [Details](apps/bsed/README.md)
 >
+> We also changed the [Blood skill](skills/blood/SKILL.md) for coding agents: it now tells them to write property tests first for parsers, matchers, encoders, sorts and anything that can be compared with a reference.
+>
 > There is also one addition to the standard library:
 >
 > - **Socket information** (`std.os`, `std.sys.Net` and `pkg/http`). `send_queue_len` tells a program how much of what it sent the other side hasn't confirmed receiving yet (Linux only). `option_value` reads detailed socket information such as `TCP_INFO` (not on Windows).
