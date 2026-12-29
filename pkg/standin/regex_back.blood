@@ -101,6 +101,7 @@ fn Regex.char_at(r: Regex, l: Letters, s: [u8], mut t: ReText2, i: u64) -> ReCha
         if r.bytes { let b: u8 = s[t.from + t.c.len()]; t.c.push(ReChar { len: 1, code: b.to_u32(), good: true, word: false, byte: b }); continue }
         let p: u64 = t.from + t.c.len()
         let c: ReChar = r.read_whole(l, s, p)
+        if c.len == 1 && !r.opt.ignore_case { c.byte = s[p]; t.c.push(c); continue }
         let own: std.bytes.Bytes = std.bytes.Bytes.new()
         if r.opt.ignore_case { push_folded(l, s, p, l.read(s, p), mut own) } else { own.push_bytes(s[p..p + c.len]) }
         c.byte = own.byte(0)
@@ -212,6 +213,71 @@ fn Regex.follow(r: Regex, l: Letters, s: [u8], p: u64, mut at: Vec<i64>) -> u8 n
         x = n.next
     }
     2
+}
+
+/// A way not taken yet: from `node` at `i`, with as many groups marked as `marks` says.
+@derive(Copy)
+struct ReTry { priv node: u32, priv i: u64, priv marks: u64 }
+/// What group `val` was before, to go back to.
+@derive(Copy)
+struct ReMark { priv val: u32, priv open: u64, priv close: u64 }
+
+/// False when surely no match starts at `p`: every way through the pattern was tried and fails. Anything out of
+/// the ordinary, or that takes long, is a maybe, for [[Regex.back_match]] to settle.
+fn Regex.may_match(mut r: Regex, l: Letters, s: [u8], p: u64) -> bool needs { Chars } {
+    if r.opt.ignore_case || (l.set is .System) { return true }
+    // Places are kept one too high: 0 is not set.
+    let open: [u64; 32] = [0; 32]
+    let close: [u64; 32] = [0; 32]
+    r.tries.clear()
+    r.marks.clear()
+    let x: u32 = r.g.start
+    let i: u64 = p
+    for _ in 0..100 + 10 * (s.len - p) {
+        let n: ReNode = r.g.n[x]
+        let on: bool = true
+        if n.need & (NEXT_END | NEXT_NEWLINE) != 0 && i < s.len && (n.need & NEXT_END != 0 || s[i] != '\n') { on = false }
+        else if n.kind == RE_END { return true }
+        else if re_goes(n.kind) {
+            if n.one == RE_NONE { return true }
+            if n.kind == RE_OPEN || n.kind == RE_CLOSE {
+                if n.val >= 32 { return true }
+                let g: u64 = n.val.to_u64()
+                // A group met twice: glibc may take `\1` for what it held before.
+                if n.kind == RE_OPEN && open[g] != 0 { return true }
+                r.marks.push(ReMark { val: n.val, open: open[g], close: close[g] })
+                if n.kind == RE_OPEN { open[g] = i + 1 } else { close[g] = i + 1 }
+            }
+            if n.two != RE_NONE { r.tries.push(ReTry { node: n.two, i, marks: r.marks.len() }) }
+            x = n.one
+        } else if n.kind == RE_BACK {
+            if n.val >= 32 || close[n.val.to_u64()] == 0 { return true }
+            let (from, to): (u64, u64) = (open[n.val.to_u64()] - 1, close[n.val.to_u64()] - 1)
+            if from == to { x = n.one }
+            else if i + to - from <= s.len && std.bytes.eq(s[from..to], s[i..i + to - from]) { i += to - from; x = n.next }
+            else { on = false }
+            if on && x == RE_NONE { return true }
+        } else if i == s.len { on = false }
+        else {
+            if r.pair_at(s, i) { return true }
+            let c: ReChar = r.read(l, s, i)
+            // Part of a longer letter, or a broken one.
+            if !r.bytes && l.wide && (!c.good || (n.kind == RE_CHAR && n.val >= 128)) { return true }
+            let k: u64 = r.takes(l, n, s, i, c)
+            if k == 0 { on = false } else { i += k; x = n.next }
+        }
+        if !on {
+            let t: ReTry = try { r.tries.pop()? } catch { NotFound { .. } => return false }
+            while r.marks.len() > t.marks {
+                let m: ReMark = try { r.marks.pop()? } catch { NotFound { .. } => return true }
+                open[m.val.to_u64()] = m.open
+                close[m.val.to_u64()] = m.close
+            }
+            x = t.node
+            i = t.i
+        }
+    }
+    true
 }
 
 /// The longest match that starts at `start`: 0 none, 1 found, 2 none and no use trying further on.

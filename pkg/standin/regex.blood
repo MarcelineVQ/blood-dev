@@ -33,6 +33,9 @@ pub struct Regex {
     /// For patterns with `\1`.
     priv pool: RePool,
     priv inverse: Vec<Vec<u32>>,
+    /// Room for [[Regex.may_match]], kept so that a search need not ask for it.
+    priv tries: Vec<ReTry>,
+    priv marks: Vec<ReMark>,
 }
 
 /// The states met so far. State 0 is the dead end.
@@ -79,7 +82,7 @@ pub fn Regex.new(pattern: [u8], opt: RegexOptions, l: Letters) -> Regex needs { 
     for n in g.n { if n.kind == RE_BACK { backs = true }; if n.kind == RE_COMPLEX { complex = true }; if n.kind == RE_CHAR && n.val >= 128 && l.wide && !bytes { fine = true } }
     let r: Regex = Regex {
         groups: t.groups, opt, g, sets: std.mem.take(mut t.sets), backs, bytes, words: t.word_ops, pairs: complex && l.collate.word(0) != 0 && l.order.reach > 1, pair_bytes: [],
-        fine: fine || backs, pinned: false, heads: [], lead: std.bytes.Bytes.new(), plain: false, firsts: [], at_end: false, dfa: re_dfa(), pool: re_pool(), inverse: [],
+        fine: fine || backs, pinned: false, heads: [], lead: std.bytes.Bytes.new(), plain: false, firsts: [], at_end: false, dfa: re_dfa(), pool: re_pool(), inverse: [], tries: [], marks: [],
     }
     if r.pairs { r.pair_bytes = long_letters(l); r.pairs = r.pair_bytes.len() > 0 }
     if backs { r.inverse = r.sources() }
@@ -249,6 +252,7 @@ fn Regex.read_char(r: Regex, l: Letters, s: [u8], i: u64) -> ReChar needs { Char
     if !r.fine { return r.read_whole(l, s, i) }
     let at: u64 = char_start(l, s, i)
     let out: ReChar = r.read_whole(l, s, at)
+    if out.len == 1 && !r.opt.ignore_case { out.byte = s[i]; return out }
     let own: std.bytes.Bytes = std.bytes.Bytes.new()
     if r.opt.ignore_case { push_folded(l, s, at, l.read(s, at), mut own) } else { own.push_bytes(s[at..at + out.len]) }
     out.byte = if i - at < own.len() { own.byte(i - at) } else { s[i] }
@@ -587,7 +591,7 @@ fn Regex.search_as_is(mut r: Regex, l: Letters, s: [u8], from: u64, mut at: Vec<
             let quick: u8 = r.follow(l, s, p, mut at)
             if quick == 1 { return true }
             // Up to the first `\1` the state machine can tell.
-            if quick == 2 && r.run(l, s, p, inside, open, false, true) is .Some(_) {
+            if quick == 2 && r.run(l, s, p, inside, open, false, true) is .Some(_) && r.may_match(l, s, p) {
                 let pool: RePool = std.mem.replace(mut r.pool, re_no_pool())
                 let got: u8 = r.back_match(l, s, p, inside, open, mut text, mut pool, r.inverse, mut at)
                 r.pool = move pool
