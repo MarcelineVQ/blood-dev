@@ -35,8 +35,8 @@ pub struct SummaryReport {
     file_rows: u64 = 0u64,
     /// Non-zero when the root directory existed and was statted, but could not be opened for reading.
     root_open_errno: i32 = 0,
-    /// Whether any file was counted once for several names, which makes per-directory sizes depend on order.
-    has_links: bool = false,
+    /// The most entries any one directory holds; plain `du`'s fast scan leaves out those without subdirectories.
+    widest: u64 = 0u64,
 }
 
 @inline pub fn sum_file_sz(f: SumTopFile, apparent: bool) -> u64 { if apparent { f.asize } else { f.dsize } }
@@ -423,7 +423,7 @@ priv fn apply_summary_hardlinks(
     for r in 0..recs.len() {
         let rec: SumHlRec = recs[r]
         if !rec.best.has_val { continue }
-        let tk: u64 = rec.lca.to_u64()
+        let tk: u64 = if rep_opts.first_name_pays { rec.best.parent_ticket.to_u64() } else { rec.lca.to_u64() }
         if tk >= dirs.len() || !dirs[tk].present { continue }
         let cur: u64 = tk
         loop {
@@ -592,6 +592,8 @@ priv fn finalize_summary_report(
         }
         outs[w].dirs = []
     }
+    let widest: u64 = 0u64
+    for d in dirs { widest = std.num.max(widest, d.items) }
     let tk: u64 = dirs.len()
     while tk > 1u64 {
         tk -= 1u64
@@ -627,8 +629,6 @@ priv fn finalize_summary_report(
         }
     }
     let merged_exts: ExtTable = ExtTable.new()
-    let has_links: bool = false
-    for w in 0..outs.len() { if outs[w].hl_hits.len() > 0u64 { has_links = true } }
     apply_summary_hardlinks(mut dirs, names, outs, rep_opts, top_limit, keep_all_files, mut top_files, mut hl_dup_files, mut tmp_fnames, mut merged_exts, mut file_rows)
     let fbase: u32 = names.bytes.len().to_u32()
     if tmp_fnames.bytes.len() > 0u64 { names.bytes.push_bytes(tmp_fnames.bytes.view_of()) }
@@ -645,7 +645,7 @@ priv fn finalize_summary_report(
         root_dsize: if dirs.len() > 0u64 { dirs[0].dsize } else { own_d },
         root_asize: if dirs.len() > 0u64 { dirs[0].asize } else { own_a },
         dirs, names, top_files, hl_dup_files, exts: finalize_ext_table(move merged_exts), diag_errors: diags,
-        file_count, symlink_count, dir_count, error_count, excluded_count, scan_ms: (std.perf.now_ns() - start_ns) / 1_000_000u64, file_rows, has_links,
+        file_count, symlink_count, dir_count, error_count, excluded_count, scan_ms: (std.perf.now_ns() - start_ns) / 1_000_000u64, file_rows, widest,
     }
 }
 

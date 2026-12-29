@@ -18,7 +18,7 @@ priv const DU_NO_CHILD: u32 = 0xFFFF_FFFFu32
 pub fn du_unit(block: BlockUnit) -> u64 {
     match block {
         BlockUnit.Bytes => 1u64, BlockUnit.KiB => 1024u64, BlockUnit.MiB => 1_048_576u64,
-        .Human => 1,
+        .Human | .Gnu { .. } => 1,
         .Blocks { size } => size,
         .Suffixed(suffix) => block_suffix_bytes(suffix),
     }
@@ -29,6 +29,7 @@ pub fn du_unit(block: BlockUnit) -> u64 {
 pub fn push_du_size(mut out: std.bytes.Bytes, bytes: u64, block: BlockUnit, si: bool) {
     match block {
         BlockUnit.Human => push_du_human(mut out, bytes, si),
+        .Gnu { human, commas } => standin.push_human(mut out, bytes, human, commas),
         .Suffixed(suffix) => {
             out.push_u64(du_qty(bytes, block_suffix_bytes(suffix)))
             match suffix {

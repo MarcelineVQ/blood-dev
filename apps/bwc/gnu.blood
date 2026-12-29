@@ -1,0 +1,105 @@
+/// `wc` when this program is started under that name: GNU's command line, `--total`,
+/// `--files0-from` and messages. The counting is `bwc`'s own.
+// ponytail: `POSIXLY_CORRECT` also stops GNU from splitting words at no-break spaces; here it only
+// ends the options at the first file. Give `is_word_space` a second form if that is ever needed.
+namespace bwc
+
+priv const FILES0: u32 = 256
+priv const TOTAL: u32 = 257
+priv const DEBUG: u32 = 258
+priv const HELP_OPT: u32 = 259
+priv const VERSION_OPT: u32 = 260
+
+pub const WC_HELP: str = """
+Usage: wc [OPTION]... [FILE]...
+  or:  wc [OPTION]... --files0-from=F
+Print newline, word and byte counts for each FILE, and a total line for more than one.
+With no FILE, or when FILE is -, read standard input.
+
+  -c, --bytes            print the byte counts
+  -m, --chars            print the character counts
+  -l, --lines            print the newline counts
+      --files0-from=F    read NUL-terminated names from file F, or - for standard input
+  -L, --max-line-length  print the widest line's display width
+  -w, --words            print the word counts
+      --total=WHEN       when to print the total: auto, always, only, never
+      --help, --version
+"""
+
+/// Runs a whole `wc` command line and returns its exit status.
+pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+    let ctype: str = standin.locale("LC_CTYPE")
+    let talk: Talk = Talk { prog: standin.bytes_of(prog), gnu: true, utf8: standin.is_utf8(ctype) }
+    if !standin.is_c(ctype) && !standin.is_en(ctype) { talk.say("LC_CTYPE=$ctype is not supported; use en_US.UTF-8 or C"); return 1u8 }
+    let line: standin.Line = standin.getopt(prog, raw, "clLmw", [
+        standin.long("bytes", .Nothing, 'c'), standin.long("chars", .Nothing, 'm'), standin.long("lines", .Nothing, 'l'),
+        standin.long("words", .Nothing, 'w'), standin.long("debug", .Nothing, DEBUG), standin.long("files0-from", .Value, FILES0),
+        standin.long("max-line-length", .Nothing, 'L'), standin.long("total", .Value, TOTAL),
+        standin.long("help", .Nothing, HELP_OPT), standin.long("version", .Nothing, VERSION_OPT),
+    ], std.sys.Env.var("POSIXLY_CORRECT") is .Some(_))
+    let o: Options = Options { want: Wants { lines: false, words: false, bytes: false, chars: false, max_line: false }, inputs: [], talk }
+    let from: Option<std.bytes.Bytes> = .None
+    for item in line.items {
+        match item {
+            .Bad { message } => { o.talk.raw(message.view_of()); return o.talk.usage() },
+            .Opt { code, long: _, value } => match code {
+                'c' => { o.want.bytes = true }, 'm' => { o.want.chars = true }, 'l' => { o.want.lines = true },
+                'w' => { o.want.words = true }, 'L' => { o.want.max_line = true }, DEBUG => (),
+                FILES0 => { from = value.clone() },
+                TOTAL => match standin.choice("--total", (value ?? std.bytes.Bytes.new()).view_of(), ["auto", "always", "only", "never"], [0u8, 1u8, 2u8, 3u8], o.talk.utf8) {
+                    .Ok(g) => { o.total = if g == 0u8 { TotalMode.Auto } else if g == 1u8 { TotalMode.Always } else if g == 2u8 { TotalMode.Only } else { TotalMode.Never } },
+                    .Err(m) => { o.talk.say(m.view_of()); return o.talk.usage() },
+                },
+                HELP_OPT => return write_info(WC_HELP),
+                _ => return write_info("wc ($VERSION)\n"),
+            },
+        }
+    }
+    if column_count(o.want) == 0 { o.want = Wants.standard() }
+    let early: bool = false
+    match from {
+        .None => for name in line.operands { o.inputs.push(wc_input(name.view_of(), "invalid zero-length file name")) },
+        .Some(f) => {
+            let list: [u8] = f.view_of()
+            if line.operands.len() > 0 {
+                let m: std.bytes.Bytes = standin.bytes_of("extra operand ")
+                m.push_bytes(standin.quoteaf(line.operands[0].view_of(), o.talk.utf8).view_of())
+                m.push_str("\nfile operands cannot be combined with --files0-from")
+                o.talk.say(m.view_of())
+                return o.talk.usage()
+            }
+            let of_stdin: bool = std.bytes.eq(list, b"-")
+            // GNU knows the names beforehand, and so how wide the columns are, only from a regular file.
+            o.unaligned = !(if of_stdin { probe_stdin() } else { probe_path(list) }).regular
+            o.listed = true
+            let shown: str = std.text.from_utf8_lossy(standin.quotef(list, o.talk.utf8).view_of())
+            match standin.read_all(list) {
+                .Ok(text) => {
+                    let names: Vec<std.bytes.Bytes> = standin.names0(text)
+                    for i in 0..names.len() {
+                        let name: [u8] = names[i].view_of()
+                        let inp: Input = wc_input(name, "$shown:${i + 1}: invalid zero-length file name")
+                        if of_stdin && inp.stdin { inp.refused = "when reading file names from standard input, no file name of '-' allowed" }
+                        o.inputs.push(move inp)
+                    }
+                },
+                .Err(why) => {
+                    if stat_follow(list) is .Some(st) && (st.kind is std.sys.FileKind.Dir) { o.talk.say("$shown: read error: $why"); early = true }
+                    else {
+                        let m: std.bytes.Bytes = standin.bytes_of("cannot open ")
+                        m.push_bytes(standin.quoteaf(list, o.talk.utf8).view_of()); m.push_str(" for reading: "); m.push_str(why)
+                        o.talk.say(m.view_of())
+                        return 1u8
+                    }
+                },
+            }
+        },
+    }
+    let code: u8 = count_all_with(o, stdin_mode)
+    if early { 1u8 } else { code }
+}
+
+priv fn wc_input(name: [u8], empty: str) -> Input {
+    let stdin: bool = std.bytes.eq(name, b"-")
+    Input { path: std.path.OsPath.from_bytes(name), stdin, refused: if name.len == 0 { empty.clone() } else { "" } }
+}

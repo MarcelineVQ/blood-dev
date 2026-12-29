@@ -373,7 +373,7 @@ test "parse_raw_args steps over spec-derived value options and ends at --" {
 
 test "resolve_output_mode keeps -d and --min-bytes out of the interactive TUI (fail-first)" {
     let c: Cli = Cli {
-        top: .None, as_du: false, json: false, by_ext: false, flat: false, tree: false,
+        top: .None, json: false, by_ext: false, flat: false, tree: false,
         max_depth: .None, min_bytes: .None, apparent: false, print0: false, paths_only: false,
         threads: .None, exclude: [], exclude_caches: false, exclude_kernfs: false, one_file_system: false,
         export_json: .None, import_file: .None, read_only: false, no_tui: false, si: false, summarize: false,
@@ -1337,15 +1337,4 @@ test "threshold keeps binary K under --si and bare -B keeps its output suffix" {
         assert run_words(["--inodes", "-s", "-BK", f4096.clone()])? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "1\t$f4096\n"
     }
-}
-
-priv fn du_line_ok(line: str) -> bool {
-    let raw: Vec<std.bytes.Bytes> = []
-    for w in line.split(" ") { raw.push(word(w)) }
-    du_args(raw.view_of()) is .Some(_)
-}
-
-test "du command lines map onto bdu's own options or are refused" {
-    for line in ["-sh a", "-h -d1 a", "-hd 1", "--max-depth=1 a", "-sk --apparent-size a", "-hh a"] { assert du_line_ok(line) }
-    for line in ["-ah a", "-hk a", "-sh a/", "--exclude=x a", "-d", "--time a", "-t1K a"] { assert !du_line_ok(line) }
 }

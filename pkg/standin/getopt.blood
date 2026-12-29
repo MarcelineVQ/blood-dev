@@ -1,0 +1,104 @@
+/// GNU command lines: `getopt_long`'s option order, shortened long options and messages.
+namespace standin
+
+@derive(std.Eq, Copy) pub enum Takes { Nothing, Value, MaybeValue }
+
+/// One long option and the short option (or private code above 255) it stands for.
+pub struct Long { name: str, takes: Takes, code: u32 }
+
+pub fn long(name: str, takes: Takes, code: u32) -> Long { Long { name: name.clone(), takes, code } }
+
+/// The command line in the order GNU reads it. `Bad` carries `getopt`'s own message.
+pub enum Item {
+    Opt { code: u32, long: Option<str>, value: Option<std.bytes.Bytes> },
+    Bad { message: std.bytes.Bytes },
+}
+pub struct Line { items: Vec<Item>, operands: Vec<std.bytes.Bytes> }
+
+/// Reads `raw` against `short` (`getopt`'s letters, `:` after one that takes a value) and `longs`.
+/// `in_order` stops at the first operand, as `POSIXLY_CORRECT` asks.
+pub fn getopt(prog: [u8], raw: [std.bytes.Bytes], short: str, longs: view Vec<Long>, in_order: bool = false) -> Line {
+    let items: Vec<Item> = []
+    let operands: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0
+    while i < raw.len {
+        let w: [u8] = raw[i].view_of()
+        i += 1
+        if std.bytes.eq(w, b"--") {
+            while i < raw.len { operands.push(raw[i].clone()); i += 1 }
+            break
+        }
+        if w.len < 2 || w[0] != '-' {
+            operands.push(raw[i - 1].clone())
+            if in_order { while i < raw.len { operands.push(raw[i].clone()); i += 1 } }
+            continue
+        }
+        if w[1] == '-' {
+            let eq: u64 = std.bytes.find_byte(w, 2, w.len, '=')
+            let name: [u8] = w[2..eq]
+            let hits: Vec<u64> = long_hits(longs, name)
+            if hits.len() == 0 { items.push(bad(prog, b"unrecognized option '", w, b"'")); continue }
+            if hits.len() > 1 {
+                let m: std.bytes.Bytes = std.bytes.Bytes.new()
+                m.push_bytes(b"' is ambiguous; possibilities:")
+                for h in hits { m.push_str(" '--"); m.push_str(longs[h].name); m.push_byte('\'') }
+                items.push(bad(prog, b"option '", w, m.view_of()))
+                continue
+            }
+            let l: view Long = longs[hits[0]]
+            let value: Option<std.bytes.Bytes> = .None
+            if eq < w.len {
+                if l.takes is .Nothing { items.push(bad_long(prog, l.name, b"' doesn't allow an argument")); continue }
+                value = .Some(bytes_of(w[eq + 1..w.len]))
+            } else if l.takes is .Value {
+                if i == raw.len { items.push(bad_long(prog, l.name, b"' requires an argument")); continue }
+                value = .Some(raw[i].clone())
+                i += 1
+            }
+            items.push(Item.Opt { code: l.code, long: .Some(l.name.clone()), value })
+            continue
+        }
+        let k: u64 = 1
+        while k < w.len {
+            let c: u8 = w[k]
+            k += 1
+            let at: u64 = std.bytes.find_byte(short, 0, short.len, c)
+            if at == short.len || c == ':' || c == ';' { items.push(bad(prog, b"invalid option -- '", w[k - 1..k], b"'")); continue }
+            if at + 1 == short.len || short.byte(at + 1) != ':' { items.push(Item.Opt { code: c.to_u32(), long: .None, value: .None }); continue }
+            if k < w.len { items.push(Item.Opt { code: c.to_u32(), long: .None, value: .Some(bytes_of(w[k..w.len])) }) }
+            else if i < raw.len { items.push(Item.Opt { code: c.to_u32(), long: .None, value: .Some(raw[i].clone()) }); i += 1 }
+            else { items.push(bad(prog, b"option requires an argument -- '", w[k - 1..k], b"'")) }
+            break
+        }
+    }
+    Line { items, operands }
+}
+
+/// The options `name` may mean: the one it spells out, or every one it starts that differs from the first.
+priv fn long_hits(longs: view Vec<Long>, name: [u8]) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in 0..longs.len() {
+        if !std.bytes.starts_with(longs[i].name, name) { continue }
+        if longs[i].name.len == name.len { return [i] }
+        if hits.len() == 0 || longs[i].code != longs[hits[0]].code || longs[i].takes != longs[hits[0]].takes { hits.push(i) }
+    }
+    hits
+}
+
+priv fn bad(prog: [u8], a: [u8], b: [u8], c: [u8]) -> Item {
+    let m: std.bytes.Bytes = bytes_of(prog)
+    m.push_bytes(b": "); m.push_bytes(a); m.push_bytes(b); m.push_bytes(c)
+    Item.Bad { message: m }
+}
+
+priv fn bad_long(prog: [u8], name: str, tail: [u8]) -> Item {
+    let n: std.bytes.Bytes = bytes_of(b"--")
+    n.push_str(name)
+    bad(prog, b"option '", n.view_of(), tail)
+}
+
+pub fn bytes_of(b: [u8]) -> std.bytes.Bytes {
+    let w: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    w.push_bytes(b)
+    w
+}

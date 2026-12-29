@@ -1,0 +1,154 @@
+/// GNU's numbers with a size suffix (`lib/xstrtol.c`) and sizes for people (`lib/human.c`).
+namespace standin
+
+@derive(std.Eq, std.Show, Copy) pub enum NumberFault { Invalid, Suffix, TooLarge }
+
+/// A magnitude, its sign, and how many bytes of the text were read before its suffix.
+@derive(Copy) pub struct Number { value: u64, negative: bool, digits_end: u64 }
+
+/// Reads `s` as GNU does: an optional sign, decimal, `0x` or leading-`0` octal digits, then one of
+/// `suffixes`. With `'0'` among them a second suffix (`iB`, `B`) picks the base. `max` bounds the value.
+pub fn number(s: [u8], suffixes: str, max: u64, signed: bool) -> Result<Number, NumberFault> {
+    let i: u64 = 0
+    while i < s.len && (s[i] == ' ' || (s[i] >= 9u8 && s[i] <= 13u8)) { i += 1 }
+    let negative: bool = i < s.len && s[i] == '-'
+    if negative && !signed { return .Err(.Invalid) }
+    if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let base: u64 = 10
+    if i < s.len && s[i] == '0' {
+        base = 8
+        if i + 2 < s.len && (s[i + 1] == 'x' || s[i + 1] == 'X') && digit(s[i + 2]) < 16 { base = 16; i += 2 }
+    }
+    let from: u64 = i
+    let v: u64 = 0
+    let over: bool = false
+    let top: u64 = if negative { max + 1 } else { max }
+    while i < s.len && digit(s[i]) < base {
+        let d: u64 = digit(s[i])
+        if v > (top - d) / base { over = true; v = top } else if !over { v = v * base + d }
+        i += 1
+    }
+    if i == from {
+        if s.len == 0 || !has(suffixes, s[0]) { return .Err(.Invalid) }
+        i = 0
+        v = 1
+        negative = false
+    }
+    let end: u64 = i
+    if i < s.len {
+        if !has(suffixes, s[i]) { return .Err(.Suffix) }
+        let power: u64 = match s[i] {
+            'k' | 'K' => 1, 'm' | 'M' => 2, 'g' | 'G' => 3, 't' | 'T' => 4, 'P' => 5, 'E' => 6,
+            'Z' => 7, 'Y' => 8, 'R' => 9, 'Q' => 10, _ => return .Err(.Suffix),
+        }
+        let scale: u64 = 1024
+        i += 1
+        if has(suffixes, '0') && i < s.len {
+            if s[i] == 'i' && i + 1 < s.len && s[i + 1] == 'B' { i += 2 }
+            else if s[i] == 'B' || s[i] == 'D' { scale = 1000; i += 1 }
+        }
+        for _ in 0..power { if v > top / scale { over = true; v = top } else if !over { v *= scale } }
+        if i < s.len { return .Err(.Suffix) }
+    }
+    if over { .Err(.TooLarge) } else { .Ok(Number { value: v, negative, digits_end: end }) }
+}
+
+priv fn has(set: str, c: u8) -> bool { std.bytes.find_byte(set, 0, set.len, c) < set.len }
+
+priv fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+}
+
+/// `xstrtol_fatal`'s message, without the program name.
+pub fn number_message(e: NumberFault, option: str, arg: [u8], utf8: bool) -> std.bytes.Bytes {
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    match e {
+        .Invalid => { m.push_str("invalid "); m.push_str(option); m.push_str(" argument ") },
+        .Suffix => { m.push_str("invalid suffix in "); m.push_str(option); m.push_str(" argument ") },
+        .TooLarge => { m.push_str(option); m.push_str(" argument ") },
+    }
+    m.push_bytes(quote(arg, utf8).view_of())
+    if e is .TooLarge { m.push_str(" too large") }
+    m
+}
+
+/// How sizes print: `human_readable`'s options with `human_ceiling`.
+@derive(std.Eq, Show, Copy) pub struct Human { block: u64 = 1024, auto: bool = false, si: bool = false, base1024: bool = false, b: bool = false, group: bool = false }
+
+/// A `--block-size` or `BLOCK_SIZE` value.
+pub fn block_size(spec: [u8]) -> Result<Human, NumberFault> {
+    let h: Human = Human { block: 1 }
+    let s: [u8] = spec
+    if s.len > 0 && s[0] == '\'' { h.group = true; s = s[1..s.len] }
+    if s.len > 0 && std.bytes.starts_with(b"human-readable", s) { h.auto = true; h.si = true; h.base1024 = true; return .Ok(h) }
+    if s.len > 0 && std.bytes.starts_with(b"si", s) { h.auto = true; h.si = true; return .Ok(h) }
+    let n: Number = match number(s, "eEgGkKmMpPtTyYzZ0", std.u64.MAX, false) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if n.value == 0 { return .Err(.Invalid) }
+    h.block = n.value
+    let digits: bool = false
+    for c in s { if c >= '0' && c <= '9' { digits = true } }
+    if !digits {
+        h.si = true
+        h.b = s[s.len - 1] == 'B'
+        h.base1024 = !h.b || s[s.len - 2] == 'i'
+    }
+    .Ok(h)
+}
+
+/// The size in an environment variable. GNU does not complain about a bad one: it uses what it
+/// could read of it, or `fallback` when that is nothing.
+pub fn env_block_size(spec: [u8], fallback: Human) -> Human {
+    match block_size(spec) {
+        .Ok(h) => return h,
+        .Err(.Invalid) => return fallback,
+        .Err(.TooLarge) => return Human { block: std.u64.MAX },
+        .Err(.Suffix) => (),
+    }
+    let s: [u8] = if spec.len > 0 && spec[0] == '\'' { spec[1..spec.len] } else { spec }
+    for cut in 1..s.len {
+        if number(s[0..s.len - cut], "eEgGkKmMpPtTyYzZ0", std.u64.MAX, false) is .Ok(v) { return if v.value == 0 { fallback } else { Human { block: v.value } } }
+    }
+    Human { block: 1 }
+}
+
+/// Appends `n` bytes in the units of `h`, rounded up.
+pub fn push_human(mut out: std.bytes.Bytes, n: u64, h: Human, commas: bool) {
+    let base: u64 = if h.base1024 { 1024 } else { 1000 }
+    let amt: u64 = n / h.block
+    let rest: bool = n % h.block != 0
+    let exp: u64 = 0
+    let tenth: Option<u64> = .None
+    if h.auto {
+        let tenths: u64 = 0
+        while base <= amt && exp < 10 {
+            let r10: u64 = (amt % base) * 10 + tenths
+            rest = rest || r10 % base != 0
+            amt /= base
+            tenths = r10 / base
+            exp += 1
+        }
+        if exp > 0 && amt < 10 {
+            if rest { tenths += 1; rest = false; if tenths == 10 { amt += 1; tenths = 0 } }
+            if amt < 10 { tenth = .Some(tenths); tenths = 0 }
+        }
+        rest = rest || tenths > 0
+    }
+    if rest {
+        amt += 1
+        if h.auto && amt == base && exp < 10 { exp += 1; amt = 1; tenth = .Some(0) }
+    }
+    if h.group && commas {
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        d.push_u64(amt)
+        for i in 0..d.len() { if i > 0 && (d.len() - i) % 3 == 0 { out.push_byte(',') }; out.push_byte(d.byte(i)) }
+    } else { out.push_u64(amt) }
+    if tenth is .Some(t) { out.push_byte('.'); out.push_u64(t) }
+    if !h.si { return }
+    if !h.auto {
+        let p: u64 = 1
+        while p < h.block && exp < 10 { exp += 1; if p > std.u64.MAX / base { break }; p *= base }
+    }
+    if exp > 0 { out.push_byte(if !h.base1024 && exp == 1 { 'k' } else { b"0KMGTPEZYRQ"[exp] }) }
+    if h.b { if h.base1024 && exp > 0 { out.push_byte('i') }; out.push_byte('B') }
+}

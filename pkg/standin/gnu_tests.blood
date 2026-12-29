@@ -1,0 +1,68 @@
+namespace standin
+
+priv fn words(line: str) -> Vec<std.bytes.Bytes> {
+    let v: Vec<std.bytes.Bytes> = []
+    for w in line.split(" ") { v.push(bytes_of(w)) }
+    v
+}
+
+priv fn shown(line: str) -> str {
+    let longs: Vec<Long> = [
+        long("all", .Nothing, 'a'), long("max-depth", .Value, 'd'),
+        long("time", .MaybeValue, 300), long("time-style", .Value, 301),
+        long("total", .Nothing, 'c'),
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let l: Line = getopt("du", words(line).view_of(), "acd:", longs)
+    for i in l.items {
+        match i {
+            .Opt { code, value, .. } => { out.push_u64(code.to_u64()); if value is .Some(v) { out.push_byte('='); out.push_bytes(v.view_of()) } },
+            .Bad { message } => out.push_bytes(message.view_of()),
+        }
+        out.push_byte(' ')
+    }
+    for o in l.operands { out.push_byte('|'); out.push_bytes(o.view_of()) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "options are read as getopt_long reads them" {
+    assert shown("x -ad3 y --max=2 -- -a") == "97 100=3 100=2 |x|y|-a"
+    assert shown("--time --time=atime --to") == "300 300=atime 99 "
+    assert shown("--ti") == "du: option '--ti' is ambiguous; possibilities: '--time' '--time-style' "
+    assert shown("-q") == "du: invalid option -- 'q' "
+    assert shown("-d") == "du: option requires an argument -- 'd' "
+    assert shown("--foo=1") == "du: unrecognized option '--foo=1' "
+    assert shown("--all=1") == "du: option '--all' doesn't allow an argument "
+}
+
+priv fn text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+test "names are quoted as GNU quotes them" {
+    assert text(quote("a b", true)) == "‘a b’" && text(quote("a'b", false)) == "'a\\'b'"
+    assert text(quoteaf("a b", true)) == "'a b'" && text(quoteaf("it's", true)) == "\"it's\""
+    assert text(quoteaf("a\nb", true)) == "'a'$'\\n''b'"
+    assert text(quotef("plain", true)) == "plain" && text(quotef("a:b", true)) == "'a:b'"
+}
+
+priv fn human(n: u64, spec: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match block_size(spec) { .Ok(h) => push_human(mut out, n, h, true), .Err(e) => out.push_str("$e") }
+    text(out)
+}
+
+test "sizes print as GNU prints them" {
+    assert human(8500, "human") == "8.4K" && human(8500, "si") == "8.5k" && human(1023, "human") == "1023"
+    assert human(10240000, "1") == "10240000" && human(10240000, "'1") == "10,240,000"
+    assert human(1500, "K") == "2K" && human(1500, "KB") == "2kB" && human(1500, "KiB") == "2KiB" && human(1500, "2K") == "1"
+    assert human(1048575, "human") == "1.0M" && human(1, "0") == "NumberFault.Invalid" && human(1, "5x") == "NumberFault.Suffix"
+}
+
+test "patterns match as fnmatch matches them" {
+    for (p, s) in [("*.py", "a/b.py"), ("c*", "cat/x"), ("a?c", "a/c"), ("[a-c]x", "bx"), ("[!a-c]x", "dx"), ("\\*", "*"), ("[", "["), ("é?", "éß"), ("[[:digit:]]*", "9z"), ("a*b*c", "aXbXbYc"), ("[]x]", "]"), ("{a,b}", "{a,b}"), ("a\\", "a\\"), ("[à-ü]x", "bx"), ("[[:alpha:]]", "é"), ("b", "a/b"), ("[[.a.]-c]", "b"), ("[a-[.c.]x]", "b"), ("[a", "[a")] {
+        assert Pattern.new(p, true, true).hits(s)
+    }
+    for (p, s) in [("*.py", "a.pyc"), ("[a-c]x", "dx"), ("", "a"), ("[[:digit:]]", "a"), ("?", ""), ("{a,b}", "a"), ("?\\", "a\\"), ("[a-c]", "B"), ("[[:foo:]]", "a"), ("b", "ab")] { assert !Pattern.new(p, true, true).hits(s) }
+    assert !Pattern.new("[à-ü]x", true, false).hits("bx")
+    assert Pattern.new("??", false, false).hits("é")
+    assert Pattern.new("??\u{e9}", true, true).hits("abé") && Pattern.new(b"?\xff", true, true).hits(b"a\xff")
+}

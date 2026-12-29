@@ -465,6 +465,7 @@ priv fn fast_process_sum_chunk(cfg: FastSumCfg, dir: std.os.DirFd, filled: u64, 
             if by_ext { record_ext_bytes(mut sc.sink.ext_tab, leaf, sz) }
         }
     }
+    if !is_full { acc_items = ord.to_u64() }
     sc.cur_ord = ord; sc.sink.cur_acc_d = acc_d; sc.sink.cur_acc_a = acc_a; sc.sink.cur_acc_items = acc_items; sc.sink.cur_direct_non_dirs = ndirs
     ok
 }
@@ -476,7 +477,9 @@ priv fn fast_reset_sum_dir(mut sc: FastScratch) {
 priv fn fast_finish_sum_dir(mut sc: FastScratch, sub_base: u64, sub_end: u64, base_tk: u32) {
     let nsub: u64 = sub_end - sub_base
     for k in 0..nsub { sc.subs[sub_base + k].ticket = base_tk + k.to_u32() }
-    let ad: u64 = sc.sink.cur_acc_d; let aa: u64 = sc.sink.cur_acc_a; let ai: u64 = sc.sink.cur_acc_items
+    let ad: u64 = sc.sink.cur_acc_d; let aa: u64 = sc.sink.cur_acc_a
+    // Plain `du` prints no item counts, but has to know a folder with subfolders that GNU would sort.
+    let ai: u64 = if sc.sum_mode == 1u8 && nsub == 0u64 { 0u64 } else { sc.sink.cur_acc_items }
     fast_push_sum_dir_rec(mut sc, if nsub == 1u64 && sc.sink.cur_direct_non_dirs == 0u32 { base_tk } else { 0u32 }, ad, aa, ai)
 }
 
@@ -1339,6 +1342,7 @@ priv fn try_scan_summary_linux(
         for dg in move diags { sink.diags.push(dg) }
         sinks.push(move sink)
     }
+    if scan.first_name_pays { clean_raw = standin.bytes_of(du_root_name(raw_root)) }
     let root_path: str = bytes_to_str_lossy(clean_raw, 0u64, clean_raw.len())
     .Some(finalize_summary_report(move root_path, move clean_raw, own_d, 0u64, rep_opts, start_ns, final_tk, move sinks))
 }

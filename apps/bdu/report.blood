@@ -39,6 +39,7 @@ pub enum BlockUnit {
     MiB,
     Human,
     Blocks { size: u64 },
+    Gnu { human: standin.Human, commas: bool },
     priv Suffixed(BlockSuffix),
 }
 
@@ -49,6 +50,9 @@ pub struct ReportOpts {
     paths_only: bool, nul_delim: bool, si: bool, scan_ms: u64,
     sort: SortKey = SortKey.Size, summarize: bool = false, total: bool = false, skip_hl_dups: bool = false, block: BlockUnit = BlockUnit.KiB,
     separate_dirs: bool = false, inodes: bool = false, show_time: bool = false,
+    /// Charge a hard-linked file to the directory of the name a serial walk meets first, as GNU
+    /// `du` does, instead of to the directory holding all its names.
+    first_name_pays: bool = false,
 }
 pub fn ReportOpts.default() -> ReportOpts {
     ReportOpts { top: .None, max_depth: .None, min_bytes: 0u64, max_bytes: .None, apparent: false, by_ext: false, flat: false, tree_view: false, paths_only: false, nul_delim: false, si: false, scan_ms: 0u64, sort: SortKey.Size, summarize: false, total: false, block: BlockUnit.KiB, separate_dirs: false, inodes: false, show_time: false }

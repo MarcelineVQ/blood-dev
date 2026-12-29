@@ -3,6 +3,7 @@
 Package {
     name: "standin"
     src: "."
-    caps: [.Env]
+    caps: [.Env, .Clock, .Fs]
+    deps: [Dep { name: "time", caps: [.Fs] }]
     ffi: Ffi {}
 }

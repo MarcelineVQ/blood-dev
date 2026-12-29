@@ -34,6 +34,9 @@ pub fn is_c(locale: str) -> bool { locale == "C" || locale == "POSIX" || locale.
 /// Whether `locale` is US English in UTF-8, the only other one the tools were checked against.
 pub fn is_en(locale: str) -> bool { locale == "en_US.UTF-8" || locale == "en_US.utf8" }
 
+/// Whether text is UTF-8 in `locale`.
+pub fn is_utf8(locale: str) -> bool { locale.ends_with(".UTF-8") || locale.ends_with(".utf8") }
+
 /// Drops the `b` from a tool's own name at the start of each message: `bwc: x` becomes `wc: x`.
 pub layer Named: std.sys.Stdio needs { std.sys.Stdio } {
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(renamed(bytes))? }

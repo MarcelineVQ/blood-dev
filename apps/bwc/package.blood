@@ -3,6 +3,6 @@ Package {
     name: "bwc"
     src: "."
     entry: "bwc.main"
-    deps: [Dep { name: "standin", caps: [.Env], allow_ffi: true }]
+    deps: [Dep { name: "standin", caps: [.Env, .Clock, .Fs], allow_ffi: true }]
     ffi: Ffi {}
 }

@@ -34,6 +34,9 @@ pub struct ScanOpts {
     count_links: bool = false, deref: bool = false, deref_args: bool = false,
     /// Record every non-directory entry's `(dev, ino, node)` for cross-operand dedup.
     track_inodes: bool = false,
+    /// GNU `du`'s rules: the folder of a hard-linked file's first name pays for it, and a root
+    /// keeps the `/` it was given.
+    first_name_pays: bool = false,
     /// Stat helpers one directory may fan out to while no sibling worker runs. The root-chain peel
     /// sets it to the plan's worker count and every forked worker sets it back to `1`, so one huge
     /// flat directory is statted on every core without oversubscribing a wide tree.
@@ -47,7 +50,7 @@ pub fn ScanOpts.default() -> ScanOpts {
 /// the whole walk; the CLI plan and the TUI plan both resolve through this one rule.
 pub fn scan_threads(opts: ScanOpts) -> u64 { if opts.deref { 1u64 } else { opts.threads } }
 pub fn ScanOpts.clone_opts(s: ScanOpts) -> ScanOpts {
-    ScanOpts { one_file_system: s.one_file_system, exclude_caches: s.exclude_caches, exclude_kernfs: s.exclude_kernfs, threads: s.threads, excludes: s.excludes.clone(), force_dt_unknown: s.force_dt_unknown, show_progress: s.show_progress, kern_dev: s.kern_dev, count_links: s.count_links, deref: s.deref, deref_args: s.deref_args, track_inodes: s.track_inodes, stat_workers: s.stat_workers }
+    ScanOpts { one_file_system: s.one_file_system, exclude_caches: s.exclude_caches, exclude_kernfs: s.exclude_kernfs, threads: s.threads, excludes: s.excludes.clone(), force_dt_unknown: s.force_dt_unknown, show_progress: s.show_progress, kern_dev: s.kern_dev, count_links: s.count_links, deref: s.deref, deref_args: s.deref_args, track_inodes: s.track_inodes, first_name_pays: s.first_name_pays, stat_workers: s.stat_workers }
 }
 
 @derive(Copy)
@@ -396,6 +399,10 @@ pub fn probe_root_bytes_with_hook<H: OpenHook + ?Discard>(raw_root: [u8], opts: 
     let root_errno: i32 = if root_err { if stat_errno != 0 { stat_errno } else { std.os.ENOENT } }
         else if (root_kind is EntryKind.Dir) && !skipped_root && !can_open_dir { if open_errno != 0 { open_errno } else { std.os.EACCES } }
         else { 0 }
+    if opts.first_name_pays {
+        clean_raw = standin.bytes_of(du_root_name(raw_root))
+        clean = bytes_to_str_lossy(clean_raw, 0u64, clean_raw.len())
+    }
     RootProbe { clean, clean_raw, kern_dev, follow_root, can_open_dir, root_is_kernfs, root_is_cache, root_err, root_errno, root_kind, own_d, own_a, mtime, root_dev, extra, root_ino }
 }
 

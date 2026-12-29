@@ -35,11 +35,50 @@ priv enum WriteRes {
 pub struct Input {
     path: std.path.OsPath,
     stdin: bool,
+    /// Why this name is not counted at all, or nothing.
+    refused: str = "",
+}
+
+/// `wc --total=WHEN`.
+@derive(std.Eq, Copy) pub enum TotalMode { Auto, Always, Only, Never }
+
+/// How messages look: `bwc`'s own way, or GNU's under the name the program was started with.
+pub struct Talk { prog: std.bytes.Bytes = standin.bytes_of("bwc"), gnu: bool = false, utf8: bool = true }
+
+pub fn Talk.raw(t: Talk, line: [u8]) needs { std.sys.Stdio } {
+    let _ = t
+    let l: std.bytes.Bytes = standin.bytes_of(line)
+    l.push_byte('\n')
+    let _ = (try std.sys.Stdio.write_err_bytes(l.view_of())).ok()
+}
+
+pub fn Talk.say(t: Talk, message: [u8]) needs { std.sys.Stdio } {
+    let l: std.bytes.Bytes = t.prog.clone()
+    l.push_str(": "); l.push_bytes(message)
+    t.raw(l.view_of())
+}
+
+pub fn Talk.usage(t: Talk) -> u8 needs { std.sys.Stdio } {
+    let l: std.bytes.Bytes = standin.bytes_of("Try '")
+    l.push_bytes(t.prog.view_of()); l.push_str(" --help' for more information.")
+    t.raw(l.view_of())
+    1u8
+}
+
+pub fn Talk.file(t: Talk, path: [u8], kind: std.sys.IoKind) needs { std.sys.Stdio } {
+    let m: std.bytes.Bytes = if t.gnu { standin.quotef(path, t.utf8) } else { standin.bytes_of(path) }
+    m.push_str(": $kind")
+    t.say(m.view_of())
 }
 
 pub struct Options {
     want: Wants,
     inputs: Vec<Input>,
+    total: TotalMode = TotalMode.Auto,
+    /// The names came from a list, so an empty one does not mean standard input.
+    listed: bool = false,
+    unaligned: bool = false,
+    talk: Talk = Talk {},
 }
 
 @derive(cli.Command, Copy)
@@ -193,17 +232,17 @@ priv fn render_bytes(w: Wants, c: Counts, width: u64, name: [u8]) -> std.bytes.B
 }
 
 /// One `wc` line as UTF-8 `str`: the requested columns in GNU's order, then the name.
-pub fn render(w: Wants, c: Counts, width: u64, name: str) -> str {
+priv fn render(w: Wants, c: Counts, width: u64, name: str) -> str {
     let out: std.bytes.Bytes = render_bytes(w, c, width, name)
     try { (out).to_str()? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of()) }
 }
 
-priv fn write_stdout_bytes(data: [u8]) -> WriteRes needs { std.sys.Stdio } {
+priv fn write_stdout_bytes(data: [u8], talk: Talk = Talk {}) -> WriteRes needs { std.sys.Stdio } {
     try {
         if std.sys.Stdio.write_out_or_broken_pipe(data)? { WriteRes.Ok } else { WriteRes.BrokenPipe }
     } catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("bwc: <stdout>: $kind")
+            if talk.gnu { talk.say("write error: $kind") } else { talk.say("<stdout>: $kind") }
             WriteRes.Err
         },
     }
@@ -215,15 +254,6 @@ priv fn write_stdout(text: str) -> WriteRes needs { std.sys.Stdio } {
 
 priv fn write_info(text: str) -> u8 needs { std.sys.Stdio } {
     if write_stdout(text) is WriteRes.Err { 1u8 } else { 0u8 }
-}
-
-/// Writes `bwc: <path>: <kind>\n` to stderr preserving raw non-UTF-8 `path` bytes; a failed write is dropped.
-priv fn write_stderr_path_err(path: [u8], kind: std.sys.IoKind) needs { std.sys.Stdio } {
-    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + 32u64)
-    line.push_str("bwc: ")
-    line.push_bytes(path)
-    line.push_str(": $kind\n")
-    let _ = (try std.sys.Stdio.write_err_bytes(line.view_of())).ok()
 }
 
 priv const OUT_BUF_BYTES: u64 = 65_536u64
@@ -239,9 +269,9 @@ priv enum FlushMode {
     Now,
 }
 
-priv fn flush_out(mut out: std.bytes.Bytes) -> WriteRes needs { std.sys.Stdio } {
+priv fn flush_out(mut out: std.bytes.Bytes, talk: Talk) -> WriteRes needs { std.sys.Stdio } {
     if out.len() == 0u64 { return WriteRes.Ok }
-    let res: WriteRes = write_stdout_bytes(out.view_of())
+    let res: WriteRes = write_stdout_bytes(out.view_of(), talk)
     out.clear()
     res
 }
@@ -273,7 +303,7 @@ priv fn plan_file_batch(inputs: [Input], sizeds: [Sized], start: u64) -> (u64, u
     let j: u64 = start
     let bytes: u64 = 0u64
     while j < inputs.len() && j - start < BATCH_MAX_FILES {
-        if inputs[j].stdin || is_fd_alias(inputs[j].path.view_of()) { break }
+        if inputs[j].stdin || inputs[j].refused.len() > 0 || is_fd_alias(inputs[j].path.view_of()) { break }
         let s: Sized = sizeds[j]
         if !s.statted || !s.regular || s.len >= STRIPE_MIN { break }
         if j > start && sat_add(bytes, s.len) > BATCH_MAX_BYTES { break }
@@ -287,32 +317,32 @@ priv fn plan_file_batch(inputs: [Input], sizeds: [Sized], start: u64) -> (u64, u
 priv fn emit_outcome(
     mut out_buf: std.bytes.Bytes, mut total: Counts, mut bad: bool,
     inp: Input, move outcome: Result<Counts, std.sys.IoKind>, err_path: str,
-    want: Wants, enc: Encoding, width: u64, flush_mode: FlushMode,
+    o: Options, enc: Encoding, width: u64, flush_mode: FlushMode,
 ) -> (WriteRes, bool) needs { std.sys.Stdio } {
     let pushed: bool = match move outcome {
         .Ok(counts) => {
             add(mut total, counts)
-            push_row(mut out_buf, want, counts, width, inp.path.view_of())
+            if o.total != .Only { push_row(mut out_buf, o.want, counts, width, inp.path.view_of()) }
             true
         },
         .Err(kind) => {
-            let fr: WriteRes = flush_out(mut out_buf)
+            let fr: WriteRes = flush_out(mut out_buf, o.talk)
             if !(fr is .Ok) { return (fr, false) }
             if inp.stdin {
-                let label: str = if err_path.len() > 0u64 {
+                let label: str = if err_path.len() > 0u64 && !o.talk.gnu {
                     err_path
                 } else {
                     inp.path.to_str_lossy()
                 }
-                std.sys.Stdio.eprintln("bwc: $label: $kind")
+                o.talk.file(label, kind)
             } else {
-                write_stderr_path_err(inp.path.view_of(), kind)
+                o.talk.file(inp.path.view_of(), kind)
             }
             bad = true
             // GNU prints a zero row when stdin or an opened directory fails at read time; a
             // missing, unreadable, or unopened path (including mode-000 dirs) prints none.
             if inp.stdin || (kind is std.sys.IoKind.IsDir) {
-                push_row(mut out_buf, want, Counts.new(enc), width, inp.path.view_of())
+                if o.total != .Only { push_row(mut out_buf, o.want, Counts.new(enc), width, inp.path.view_of()) }
                 true
             } else {
                 false
@@ -320,7 +350,7 @@ priv fn emit_outcome(
         },
     }
     if pushed && ((flush_mode is .Now) || out_buf.len() >= OUT_BUF_BYTES) {
-        return (flush_out(mut out_buf), true)
+        return (flush_out(mut out_buf, o.talk), true)
     }
     (WriteRes.Ok, pushed)
 }
@@ -336,7 +366,7 @@ priv fn count_all_with(
     let want_stats: bool = !(operands == 1u64 && column_count(o.want) == 1u64)
     let stat_files: bool = want_stats || stat_sized(o.want, enc)
     let bad: bool = false
-    if n_inputs == 0u64 {
+    if n_inputs == 0u64 && !o.listed {
         let stdin_size: Sized = if stat_files { stdin_sized(stdin_mode) } else { Sized.missing() }
         let sizeds: Vec<Sized> = Vec.with_capacity<Sized>(1u64)
         sizeds.push(stdin_size)
@@ -348,14 +378,16 @@ priv fn count_all_with(
             }
         } catch {
             std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("bwc: <stdin>: $kind")
+                o.talk.file(if o.talk.gnu { "standard input" } else { "<stdin>" }, kind)
                 bad = true
                 // Standard input is already open, so read errors (e.g. `< dir`, `<&-`) print a
                 // zero-count row before exiting 1, matching GNU `wc`.
                 Counts.new(enc)
             },
         }
-        return match write_stdout(render(o.want, counts, width, "")) {
+        let row: std.bytes.Bytes = render_bytes(o.want, counts, if o.total is .Only { 1 } else { width }, "")
+        if o.total is .Always { push_row(mut row, o.want, counts, width, "total") }
+        return match write_stdout_bytes(row.view_of(), o.talk) {
             WriteRes.Ok | WriteRes.BrokenPipe => if bad { 1u8 } else { 0u8 },
             WriteRes.Err => 1u8,
         }
@@ -369,12 +401,12 @@ priv fn count_all_with(
         && n_inputs >= PAR_STAT_MIN_FILES
     {
         std.tasks.par_map(o.inputs.view_of()) { inp: Input =>
-            if inp.stdin { stdin_sized(stdin_mode) } else { probe_path(inp.path.view_of()) }
+            if inp.refused.len() > 0 { Sized.missing() } else if inp.stdin { stdin_sized(stdin_mode) } else { probe_path(inp.path.view_of()) }
         }
     } else {
         let out: Vec<Sized> = Vec.with_capacity<Sized>(n_inputs)
         for inp in o.inputs {
-            let sized: Sized = if !stat_files {
+            let sized: Sized = if !stat_files || inp.refused.len() > 0 {
                 Sized.missing()
             } else if inp.stdin {
                 stdin_sized(stdin_mode)
@@ -385,7 +417,7 @@ priv fn count_all_with(
         }
         out
     }
-    let width: u64 = if want_stats { number_width(sizeds) } else { 1u64 }
+    let width: u64 = if want_stats && !o.unaligned && !(o.total is .Only) { number_width(sizeds) } else { 1u64 }
     let total: Counts = Counts.new(enc)
     let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if n_inputs > 1u64 { OUT_BUF_BYTES } else { 128u64 })
     let read_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -419,7 +451,7 @@ priv fn count_all_with(
                             .Some(r) => r,
                             .None => {
                                 // Flush prior rows before a blocking retry (e.g. swapped FIFO).
-                                match flush_out(mut out_buf) {
+                                match flush_out(mut out_buf, o.talk) {
                                     .Ok => (),
                                     .BrokenPipe => return if bad { 1u8 } else { 0u8 },
                                     .Err => return 1u8,
@@ -436,7 +468,7 @@ priv fn count_all_with(
                         }
                         let (wr, _pushed): (WriteRes, bool) = emit_outcome(
                             mut out_buf, mut total, mut bad, o.inputs[idx], move outcome,
-                            "", o.want, enc, width, .Buffered,
+                            "", o, enc, width, .Buffered,
                         )
                         match wr {
                             .Ok => (),
@@ -446,7 +478,7 @@ priv fn count_all_with(
                         k += 1u64
                     }
                     // Flush each bounded batch so a closed stdout pipe halts before the next batch.
-                    match flush_out(mut out_buf) {
+                    match flush_out(mut out_buf, o.talk) {
                         .Ok => (),
                         .BrokenPipe => return if bad { 1u8 } else { 0u8 },
                         .Err => return 1u8,
@@ -458,8 +490,19 @@ priv fn count_all_with(
         }
         let inp: Input = o.inputs[i]
         let sized: Sized = sizeds[i]
+        if inp.refused.len() > 0 {
+            match flush_out(mut out_buf, o.talk) {
+                .Ok => (),
+                .BrokenPipe => return 1u8,
+                .Err => return 1u8,
+            }
+            o.talk.say(inp.refused)
+            bad = true
+            i += 1u64
+            continue
+        }
         if inp.stdin {
-            match flush_out(mut out_buf) {
+            match flush_out(mut out_buf, o.talk) {
                 .Ok => (),
                 .BrokenPipe => return if bad { 1u8 } else { 0u8 },
                 .Err => return 1u8,
@@ -488,7 +531,7 @@ priv fn count_all_with(
         let fm: FlushMode = if !flushed_first || large { .Now } else { .Buffered }
         let (wr, pushed): (WriteRes, bool) = emit_outcome(
             mut out_buf, mut total, mut bad, inp, move outcome,
-            err_path, o.want, enc, width, fm,
+            err_path, o, enc, width, fm,
         )
         match wr {
             .Ok => (),
@@ -498,10 +541,9 @@ priv fn count_all_with(
         if pushed { flushed_first = true }
         i += 1u64
     }
-    if n_inputs > 1u64 {
-        push_row(mut out_buf, o.want, total, width, "total")
-    }
-    match flush_out(mut out_buf) {
+    let sum: bool = match o.total { .Auto => n_inputs > 1u64, .Never => false, _ => true }
+    if sum { push_row(mut out_buf, o.want, total, width, if o.total is .Only { "" } else { "total" }) }
+    match flush_out(mut out_buf, o.talk) {
         WriteRes.Ok | WriteRes.BrokenPipe => if bad { 1u8 } else { 0u8 },
         WriteRes.Err => 1u8,
     }
@@ -521,21 +563,15 @@ priv fn exec_raw_words_with(
     }
 }
 
-/// Whether a `wc` command line is one this program answers exactly as GNU `wc` does.
-priv fn stands_in(raw_words: Vec<std.bytes.Bytes>) -> bool needs { std.sys.Env } {
-    let ctype: str = standin.locale("LC_CTYPE")
-    if !standin.is_c(ctype) && !standin.is_en(ctype) { return false }
-    // What `-m` and `-L` make of unusual characters changes with the glibc version.
-    try { let o = parse_raw_words(raw_words)?; standin.is_c(ctype) || !(o.want.chars || o.want.max_line) } catch { _ => false }
-}
-
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let raw_args: Vec<std.bytes.Bytes> = provide { std.os.Argv } { std.os.args_bytes() }
-        let as_wc: bool = standin.called("wc")
-        if as_wc && !stands_in(raw_args) { provide { std.sys.ProcSys } { standin.hand_over("wc", raw_args.view_of()) } }
+        // Like GNU's, `wc` dies of a closed pipe.
+        if standin.called("wc") {
+            let prog: std.bytes.Bytes = provide { std.os.Argv } { std.os.argv0_bytes() } ?? standin.bytes_of("wc")
+            return wc_main(prog.view_of(), raw_args.view_of(), .NativeFd)
+        }
         std.sys.Process.ignore_sigpipe()
-        if as_wc { return provide { standin.Named } { exec_raw_words_with(raw_args, .NativeFd) } }
         exec_raw_words_with(raw_args, .NativeFd)
     }
 }

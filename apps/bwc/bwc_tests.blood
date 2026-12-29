@@ -288,11 +288,12 @@ test "combining marks and Unicode 12-15 emoji measure the width a terminal gives
 test "the width of every scalar matches glibc wcwidth's own table" {
     // The scalars where the Unicode 18 emoji data and glibc's wcwidth disagree, and the single
     // East Asian wide range and zero-wide medial that go the other way.
-    for cp in [0x2630u32, 0x2637u32, 0x268au32, 0x268fu32, 0x1d300u32, 0x1d356u32, 0x1d360u32, 0x1d376u32, 0x1f1e6u32, 0x1f1ffu32] {
+    for cp in [0xfff9u32, 0x1171eu32, 0x13430u32, 0x1343fu32, 0x1f1e6u32, 0x1f1ffu32] {
         assert char_width(cp, Encoding.Utf8) == 1u64
     }
+    for cp in [0x2630u32, 0x2637u32, 0x268au32, 0x268fu32, 0x1d300u32, 0x1d356u32, 0x1d360u32, 0x1d376u32] { assert char_width(cp, Encoding.Utf8) == 2u64 }
+    for cp in [0x0378u32, 0x05ebu32, 0x2072u32, 0x1fa8bu32, 0x3fffdu32, 0xe0fffu32, 0x10ffffu32] { assert char_width(cp, Encoding.Utf8) == 0u64 }
     for cp: u32 in 0x3248u32..0x3250u32 { assert char_width(cp, Encoding.Utf8) == 2u64 }
-    assert char_width(0x1171eu32, Encoding.Utf8) == 0u64
     // A flag is a pair of one-column regional indicators, so it is two columns wide.
     let flag: Counts = counts_of("🇺🇸
 ", all_wants(), Encoding.Utf8)
@@ -998,7 +999,7 @@ priv layer FailStdinStdio: std.sys.Stdio needs { std.sys.Stdio } {
 }
 
 test "SIMD fast-path UTF-8 lead ranges and kana shortcut match char_width and is_word_space" {
-    // W1_WORD lead bytes: 0xC3..=0xCB, 0xCE..=0xD1, 0xD3..=0xD5
+    // W1_WORD lead bytes: 0xC3..=0xCB, 0xCF..=0xD1, 0xD3 (0xCE, 0xD4 and 0xD5 hold unassigned characters)
     for lead: u32 in 0xC3u32..0xCCu32 {
         let base: u32 = (lead & 31u32) << 6
         for off: u32 in 0u32..64u32 {
@@ -1007,7 +1008,7 @@ test "SIMD fast-path UTF-8 lead ranges and kana shortcut match char_width and is
             assert !is_word_space(cp)
         }
     }
-    for lead: u32 in 0xCEu32..0xD2u32 {
+    for lead: u32 in 0xCFu32..0xD2u32 {
         let base: u32 = (lead & 31u32) << 6
         for off: u32 in 0u32..64u32 {
             let cp: u32 = base + off
@@ -1015,7 +1016,7 @@ test "SIMD fast-path UTF-8 lead ranges and kana shortcut match char_width and is
             assert !is_word_space(cp)
         }
     }
-    for lead: u32 in 0xD3u32..0xD6u32 {
+    for lead: u32 in 0xD3u32..0xD4u32 {
         let base: u32 = (lead & 31u32) << 6
         for off: u32 in 0u32..64u32 {
             let cp: u32 = base + off
@@ -1410,14 +1411,14 @@ priv fn exec_raw_words(raw_words: Vec<std.bytes.Bytes>) -> u8
     exec_raw_words_with(raw_words, .Service)
 }
 
-test "GNU wc on glibc counts minimally encoded extended characters but not overlongs" {
+test "GNU wc on glibc counts no characters above U+10FFFF" {
     let bytes: Vec<u8> = [0xf4, 0x90, 0x80, 0x80, 0xf5, 0x80, 0x80, 0x80,
         0xf8, 0x88, 0x80, 0x80, 0x80, 0xfc, 0x84, 0x80, 0x80, 0x80, 0x80,
         0xf8, 0x87, 0x80, 0x80, 0x80, 0xfc, 0x83, 0x80, 0x80, 0x80, 0x80]
     let got = counts_bytes(bytes.view_of(), all_wants(), .Utf8)
-    assert got.chars == (if std.os.linux() { 4 } else { 0 })
+    assert got.chars == 0
     assert got.max_line == 0
-    // Extended >= U+110000 sequences contribute 0 display columns under -L, matching GNU wc 9.4.
+    // Extended >= U+110000 sequences contribute 0 display columns under -L.
     let line_bytes: Vec<u8> = ['a', 'b', 'c', 0xf4, 0x90, 0x80, 0x80, 'd', 'e', 'f', '\n']
     assert counts_bytes(line_bytes.view_of(), all_wants(), .Utf8).max_line == 6
 }
@@ -2532,10 +2533,11 @@ test "generated width bitmasks match char_width for every covered scalar" {
     for i in 0..32u64 {
         let base: u32 = 0x1f300u32 + (i.to_u32() << 6u32)
         check_mask64(EMO_W2[i], base, 2u64)
+        check_mask64(EMO_W0[i], base, 0u64)
     }
     for cp in 0x1f300u32..0x1fb00u32 {
         let w: u64 = char_width(cp, Encoding.Utf8)
-        assert w == 1u64 || w == 2u64
+        assert w <= 2u64
     }
     for i in 0..7u64 {
         let base: u32 = 0x2600u32 + (i.to_u32() << 6u32)
@@ -2987,7 +2989,7 @@ test "count_utf8_chars_simd matches ref_counts across all (b0, b1) pairs and chu
     assert al_at == UTF8_COUNT_CHUNK + 64u64 && al_ch == (UTF8_COUNT_CHUNK + 64u64) / 2u64
 
     // Direct 6-byte extended UTF-8 (FC 84 80 80 80 80) straddling offset 63 skips all 5 trailing
-    // continuations when exiting `count_utf8_chars_simd` and matches Linux glibc vs RFC rules.
+    // continuations when exiting `count_utf8_chars_simd` and counts no character.
     let ext: std.Vec<u8> = std.Vec.filled<u8>(128u64, 0x61u8)
     ext[63u64] = 0xfcu8
     ext[64u64] = 0x84u8
@@ -2997,7 +2999,7 @@ test "count_utf8_chars_simd matches ref_counts across all (b0, b1) pairs and chu
     ext[68u64] = 0x80u8
     let (ex_at, ex_ch): (u64, u64) = count_utf8_chars_simd(ext.view_of(), 0u64, 64u64)
     assert ex_at == 69u64
-    assert ex_ch == (if std.os.linux() { 64u64 } else { 63u64 })
+    assert ex_ch == 63u64
 }
 
 test "scan_chars_only saturates u64.MAX counters and drains pending multi-byte state" {
@@ -3328,7 +3330,7 @@ test "resolve_hard_max_line64 matches fast_utf8_width across all 2-, 3-, and F0 
         [0xc2u8, 0xa0, 0x20, 0x20], // U+00A0 width 1
         [0xf0u8, 0x9f, 0x98, 0x80], // U+1F600 width 2
         [0xf0u8, 0xa0, 0x80, 0x80], // U+20000 width 2
-        [0xf4u8, 0x8f, 0xbf, 0xbf], // U+10FFFF width 1
+        [0xf4u8, 0x8f, 0xbf, 0xbd], // U+10FFFD width 1
     ]
     let sample_w: [u64; 6] = [0u64, 0u64, 1u64, 2u64, 2u64, 1u64]
     let positions: [u64; 3] = [0u64, 31u64, 63u64]

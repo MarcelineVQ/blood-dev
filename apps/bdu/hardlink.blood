@@ -214,7 +214,8 @@ pub fn Tree.finalize_hardlinks(mut t: Tree) {
         // block, so `d/f` plus `d/a*/link` and `d/s*/link` both leave every child at its own
         // 4096-byte block and charge the inode once at `d`.
         let old_charge: NodeId = if rec.charged { rec.charged_dir } else { t.nodes[rec.first_node.raw.to_u64()].parent }
-        if t.hardlink_name_lca(r) is .Some(lca) {
+        let payer: Option<NodeId> = if t.first_name_pays { .Some(t.nodes[best.raw.to_u64()].parent) } else { t.hardlink_name_lca(r) }
+        if payer is .Some(lca) {
             if old_charge != lca {
                 sub_ancestor_sizes(mut t, old_charge, rec.dsize, rec.asize)
                 add_ancestor_sizes(mut t, lca, rec.dsize, rec.asize)

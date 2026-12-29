@@ -1,0 +1,33 @@
+namespace standin.glibc
+
+/// The C library's own answers. Text ends in a zero byte.
+pub extern service Glibc {
+    priv fn setlocale(category: i32, @ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "setlocale"
+    priv fn fnmatch(@ptr pattern: [u8], @ptr text: [u8], flags: i32) -> i32 = "fnmatch"
+    fn wcwidth(c: i32) -> i32 = "wcwidth"
+    priv fn strcoll(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strcoll"
+}
+
+/// Switches the whole process to `name`; `false` when the system lacks that locale.
+pub fn use_locale(name: str) -> bool needs { Glibc } {
+    let z: str = "$name\0"
+    Glibc.setlocale(6, z) is .Some(_)
+}
+
+/// Whether the C library says `text` matches `pattern`.
+pub fn matches(pattern: [u8], text: [u8]) -> bool needs { Glibc } {
+    let p: Vec<u8> = pattern.to_vec()
+    p.push(0)
+    let t: Vec<u8> = text.to_vec()
+    t.push(0)
+    Glibc.fnmatch(p.view_of(), t.view_of(), 0) == 0
+}
+
+/// How the C library orders two texts without zero bytes.
+pub fn order(a: [u8], b: [u8]) -> std.Ordering needs { Glibc } {
+    let x: Vec<u8> = a.to_vec()
+    x.push(0)
+    let y: Vec<u8> = b.to_vec()
+    y.push(0)
+    Glibc.strcoll(x.view_of(), y.view_of()).cmp(0)
+}

@@ -114,6 +114,7 @@ priv fn scanner_start_with_hook<H: OpenHook + ?Discard>(raw_root: [u8], move opt
     tree.set_root_raw(p.clean_raw.view_of()); tree.follow_root = p.follow_root; tree.count_links = opts.count_links
     tree.deref = opts.deref
     tree.track_inodes = opts.track_inodes
+    tree.first_name_pays = opts.first_name_pays
     // The followed inode, so `-L link real` shares one directory identity and a root cycle guard
     // compares the right target rather than the symlink's own inode.
     tree.root_ino = p.root_ino

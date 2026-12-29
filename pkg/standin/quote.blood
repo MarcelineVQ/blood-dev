@@ -1,0 +1,81 @@
+/// GNU's three ways to name a file or a word in a message (`lib/quotearg.c`).
+namespace standin
+
+/// `quote`: always in quotes, curly ones in UTF-8, with C escapes for what cannot be printed.
+pub fn quote(s: [u8], utf8: bool) -> std.bytes.Bytes {
+    let close: str = if utf8 { "’" } else { "'" }
+    let out: std.bytes.Bytes = bytes_of(if utf8 { "‘" } else { "'" })
+    let i: u64 = 0
+    while i < s.len {
+        if std.bytes.starts_with(s[i..s.len], close) { out.push_byte('\\'); out.push_str(close); i += close.len; continue }
+        let n: u64 = printable_len(s, i, utf8)
+        if n > 0 {
+            if s[i] == '\\' { out.push_byte('\\') }
+            out.push_bytes(s[i..i + n]); i += n
+        } else { push_escape(mut out, s[i], true); i += 1 }
+    }
+    out.push_str(close)
+    out
+}
+
+/// `quoteaf`: always quoted for the shell.
+pub fn quoteaf(s: [u8], utf8: bool) -> std.bytes.Bytes {
+    let single: bool = std.bytes.find_byte(s, 0, s.len, '\'') < s.len
+    let plain: bool = single
+    let i: u64 = 0
+    while i < s.len && plain {
+        let n: u64 = printable_len(s, i, utf8)
+        plain = n > 0 && !(n == 1 && (has("\"$$`\\!&()*;<=>[^|?{}", s[i]) || (i > 0 && (s[i] == '#' || s[i] == '~'))))
+        i += if n > 0 { n } else { 1 }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 2)
+    if plain { out.push_byte('"'); out.push_bytes(s); out.push_byte('"'); return out }
+    out.push_byte('\'')
+    let dollar: bool = false
+    i = 0
+    while i < s.len {
+        let n: u64 = printable_len(s, i, utf8)
+        if n == 0 {
+            if !dollar { out.push_bytes(b"'$'"); dollar = true }
+            push_escape(mut out, s[i], false)
+            i += 1
+            continue
+        }
+        if s[i] == '\'' { out.push_bytes(b"'\\''"); dollar = false; i += 1; continue }
+        if dollar { out.push_bytes(b"''"); dollar = false }
+        out.push_bytes(s[i..i + n])
+        i += n
+    }
+    out.push_byte('\'')
+    out
+}
+
+/// `quotef`: quoted only when the shell would need it, or a `:` would confuse the message.
+pub fn quotef(s: [u8], utf8: bool, colon: bool = true) -> std.bytes.Bytes {
+    let bare: bool = s.len > 0 && s[0] != '#' && s[0] != '~' && !(s.len == 1 && (s[0] == '{' || s[0] == '}'))
+    let i: u64 = 0
+    while i < s.len && bare {
+        let n: u64 = printable_len(s, i, utf8)
+        bare = n > 0 && !(n == 1 && (has(" '\"$$`\\!&()*;<=>[^|?", s[i]) || (colon && s[i] == ':')))
+        i += if n > 0 { n } else { 1 }
+    }
+    if bare { bytes_of(s) } else { quoteaf(s, utf8) }
+}
+
+/// Bytes of the printable character at `i`, or 0 when it has to be escaped.
+// ponytail: every assigned-looking character above U+009F counts as printable; glibc also refuses
+// unassigned ones. Use its table if a message about such a name ever has to match.
+priv fn printable_len(s: [u8], i: u64, utf8: bool) -> u64 {
+    let c: u8 = s[i]
+    if c < 128u8 { return if c >= ' ' && c != 127u8 { 1 } else { 0 } }
+    if !utf8 { return 0 }
+    let n: u64 = if c < 0xE0u8 { 2 } else if c < 0xF0u8 { 3 } else { 4 }
+    if i + n > s.len || !std.bytes.is_valid_utf8(s[i..i + n]) || (c == 0xC2u8 && s[i + 1] < 0xA0u8) { 0 } else { n }
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, c: u8, _in_c: bool) {
+    let at: u64 = std.bytes.find_byte(b"\x07\x08\x09\x0a\x0b\x0c\x0d", 0, 7, c)
+    out.push_byte('\\')
+    if at < 7 { out.push_byte(b"abtnvfr"[at]); return }
+    out.push_byte('0' + (c >> 6u8)); out.push_byte('0' + ((c >> 3u8) & 7u8)); out.push_byte('0' + (c & 7u8))
+}

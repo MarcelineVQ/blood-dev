@@ -1,0 +1,321 @@
+/// `du` when this program is started under that name: GNU's command line, defaults and messages.
+namespace bdu
+
+priv const DU_SHORT: str = "0aAbd:chHklmst:xB:DLPSX:"
+priv const EXCLUDE: u32 = 256
+priv const FILES0: u32 = 257
+priv const SI: u32 = 258
+priv const TIME: u32 = 259
+priv const TIME_STYLE: u32 = 260
+priv const INODES: u32 = 261
+priv const HELP: u32 = 262
+priv const VERSION_OPT: u32 = 263
+
+priv fn du_longs() -> Vec<standin.Long> {
+    [
+        standin.long("all", .Nothing, 'a'),
+        standin.long("apparent-size", .Nothing, 'A'),
+        standin.long("block-size", .Value, 'B'),
+        standin.long("bytes", .Nothing, 'b'),
+        standin.long("count-links", .Nothing, 'l'),
+        standin.long("dereference", .Nothing, 'L'),
+        standin.long("dereference-args", .Nothing, 'D'),
+        standin.long("exclude", .Value, EXCLUDE),
+        standin.long("exclude-from", .Value, 'X'),
+        standin.long("files0-from", .Value, FILES0),
+        standin.long("human-readable", .Nothing, 'h'),
+        standin.long("inodes", .Nothing, INODES),
+        standin.long("si", .Nothing, SI),
+        standin.long("max-depth", .Value, 'd'),
+        standin.long("null", .Nothing, '0'),
+        standin.long("no-dereference", .Nothing, 'P'),
+        standin.long("one-file-system", .Nothing, 'x'),
+        standin.long("separate-dirs", .Nothing, 'S'),
+        standin.long("summarize", .Nothing, 's'),
+        standin.long("total", .Nothing, 'c'),
+        standin.long("threshold", .Value, 't'),
+        standin.long("time", .MaybeValue, TIME),
+        standin.long("time-style", .Value, TIME_STYLE),
+        standin.long("help", .Nothing, HELP),
+        standin.long("version", .Nothing, VERSION_OPT),
+    ]
+}
+
+pub const DU_HELP: str = """
+Usage: du [OPTION]... [FILE]...
+  or:  du [OPTION]... --files0-from=F
+Show how much disk space each FILE uses, folder by folder.
+
+  -0, --null             end each line with NUL, not newline
+  -a, --all              show files too, not just folders
+  -A, --apparent-size    count what files hold, not the space they take on disk
+  -B, --block-size=SIZE  scale sizes by SIZE (K, M, 1MB, human-readable, ...)
+  -b, --bytes            --apparent-size --block-size=1
+  -c, --total            add a grand total
+  -D, -H, --dereference-args  follow links named on the command line
+  -d, --max-depth=N      show only N levels below each FILE
+      --files0-from=F    read NUL-terminated names from file F, or - for standard input
+  -h, --human-readable   sizes like 1K 234M 2G
+      --inodes           count files instead of space
+  -k, -m                 --block-size=1K, --block-size=1M
+  -L, --dereference      follow every link
+  -l, --count-links      count a file once for each of its names
+  -P, --no-dereference   follow no links (the default)
+  -S, --separate-dirs    leave subfolders out of a folder's size
+      --si               like -h, with powers of 1000
+  -s, --summarize        one total for each FILE
+  -t, --threshold=SIZE   leave out entries smaller than SIZE, or larger than -SIZE
+      --time[=WORD]      show the newest change (or atime, access, use, ctime, status)
+      --time-style=STYLE full-iso, long-iso, iso or +FORMAT
+  -X, --exclude-from=F   leave out what matches a pattern in file F
+      --exclude=PATTERN  leave out what matches PATTERN
+  -x, --one-file-system  stay on each FILE's own file system
+      --help, --version
+"""
+
+/// Why a command line ends before anything is counted.
+priv enum DuStop { Exit(u8), Usage }
+
+/// Runs a whole `du` command line and returns its exit status.
+pub fn du_main(prog: [u8], raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.os.ExitCleanup } fails { std.sys.IoError } {
+    for category in ["LC_CTYPE", "LC_NUMERIC"] {
+        let l: str = standin.locale(category)
+        if !standin.is_c(l) && !standin.is_en(l) { std.sys.Stdio.eprintln("${std.text.from_utf8_lossy(prog)}: $category=$l is not supported; use en_US.UTF-8 or C"); return 1u8 }
+    }
+    let args: DuArgs = DuArgs {
+        prog: standin.bytes_of(prog), utf8: standin.is_utf8(standin.locale("LC_CTYPE")), en: standin.is_en(standin.locale("LC_COLLATE")),
+        commas: standin.is_en(standin.locale("LC_NUMERIC")), human: standin.Human {}, dates: standin.Dates.new(b"", false),
+    }
+    try { du_parse(raw, mut args)? } catch {
+        DuStop.Exit(code) => return code,
+        DuStop.Usage => { du_error_bytes(args, b"", b"Try '", prog, b" --help' for more information.")?; return 1u8 },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    du_run(move args)?
+}
+
+priv fn du_error_bytes(a: DuArgs, sep: [u8], x: [u8], y: [u8], z: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m: std.bytes.Bytes = if sep.len > 0 { a.prog.clone() } else { std.bytes.Bytes.new() }
+    m.push_bytes(sep); m.push_bytes(x); m.push_bytes(y); m.push_bytes(z); m.push_byte('\n')
+    std.sys.Stdio.write_err_bytes(m.view_of())?
+}
+
+priv fn du_error(a: DuArgs, m: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } { du_error_bytes(a, b": ", m, b"", b"")? }
+
+priv fn du_number(a: DuArgs, r: Result<standin.Number, standin.NumberFault>, option: str, v: [u8]) -> standin.Number needs { std.sys.Stdio } fails { std.sys.IoError, DuStop } {
+    match r {
+        .Ok(n) => n,
+        .Err(e) => { du_error(a, standin.number_message(e, option, v, a.utf8).view_of())?; fail .Exit(1u8) },
+    }
+}
+
+priv fn du_word(a: DuArgs, option: str, v: [u8], words: Vec<str>, groups: Vec<u8>, extra: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, DuStop } {
+    match standin.choice(option, v, words, groups, a.utf8) {
+        .Ok(g) => g,
+        .Err(m) => { du_error_bytes(a, b": ", m.view_of(), extra, b"")?; fail .Usage },
+    }
+}
+
+priv fn du_parse(raw: [std.bytes.Bytes], mut a: DuArgs) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, DuStop } {
+    let posix: bool = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+    let plain: standin.Human = standin.Human { block: if posix { 512 } else { 1024 } }
+    a.human = plain
+    for name in ["DU_BLOCK_SIZE", "BLOCK_SIZE", "BLOCKSIZE"] {
+        if std.sys.Env.var(name) is .Some(v) {
+            a.human = standin.env_block_size(v, plain)
+            break
+        }
+    }
+    let line: standin.Line = standin.getopt(a.prog.view_of(), raw, DU_SHORT, du_longs(), posix)
+    let ok: bool = true
+    let style: Option<std.bytes.Bytes> = .None
+    for item in line.items {
+        let (code, long, value): (u32, bool, std.bytes.Bytes) = match item {
+            .Bad { message } => { std.sys.Stdio.write_err_bytes(message.view_of())?; std.sys.Stdio.write_err_bytes(b"\n")?; ok = false; continue },
+            .Opt { code, long, value } => (code, long.is_some(), if value is .Some(x) { x.clone() } else { std.bytes.Bytes.new() }),
+        }
+        let v: [u8] = value.view_of()
+        match code {
+            '0' => { a.nul = true }, 'a' => { a.all = true }, 'A' => { a.apparent = true }, 'c' => { a.total = true },
+            'b' => { a.apparent = true; a.human = standin.Human { block: 1 } },
+            'h' => { a.human = standin.Human { block: 1, auto: true, si: true, base1024: true } },
+            SI => { a.human = standin.Human { block: 1, auto: true, si: true } },
+            'k' => { a.human = standin.Human { block: 1024 } }, 'm' => { a.human = standin.Human { block: 1048576 } },
+            'l' => { a.count_links = true }, 's' => { a.summarize = true }, 'x' => { a.one_fs = true }, 'S' => { a.separate = true },
+            'H' | 'D' => { a.follow_args = true; a.follow = false }, 'L' => { a.follow = true; a.follow_args = false },
+            'P' => { a.follow = false; a.follow_args = false },
+            INODES => { a.inodes = true }, FILES0 => { a.files_from = .Some(value) }, TIME_STYLE => { style = .Some(value) },
+            EXCLUDE => { a.excludes.push(standin.Pattern.new(v, a.utf8, a.en)) },
+            'd' => match standin.number(v, "", std.i64.MAX.to_u64(), true) {
+                .Ok(n) if !n.negative || n.value == 0 => { a.max_depth = n.value; a.depth_set = true },
+                _ => { du_error_bytes(a, b": ", b"invalid maximum depth ", standin.quote(v, a.utf8).view_of(), b"")?; ok = false },
+            },
+            't' => {
+                let n: standin.Number = du_number(a, standin.number(v, "kKmMGTPEZYRQ0", std.i64.MAX.to_u64(), true), if long { "--threshold" } else { "-t" }, v)?
+                if n.value == 0 && v.len > 0 && v[0] == '-' { du_error(a, b"invalid --threshold argument '-0'")?; fail .Exit(1u8) }
+                a.limit = n.value; a.limit_max = n.negative
+            },
+            'B' => match standin.block_size(v) {
+                .Ok(h) => { a.human = h },
+                .Err(e) => { du_error(a, standin.number_message(e, if long { "--block-size" } else { "-B" }, v, a.utf8).view_of())?; fail .Exit(1u8) },
+            },
+            'X' => if !du_exclude_file(mut a, v)? { ok = false },
+            TIME => {
+                let g: u8 = if v.len == 0 { 2u8 } else { du_word(a, "--time", v, ["atime", "access", "use", "ctime", "status"], [0u8, 0u8, 0u8, 1u8, 1u8], "")? }
+                a.time = .Some(if g == 0u8 { TimeKind.Accessed } else if g == 1u8 { TimeKind.Changed } else { TimeKind.Modified })
+            },
+            HELP => { std.sys.Stdio.write_out(DU_HELP)?; fail .Exit(0u8) },
+            _ => { std.sys.Stdio.write_out("du ($VERSION)\n")?; fail .Exit(0u8) },
+        }
+    }
+    if !ok { fail .Usage }
+    a.quote = !a.nul && std.sys.Stdio.is_tty(1) && std.sys.Env.var("QUOTING_STYLE") != .Some("literal")
+    if a.all && a.summarize { du_error(a, b"cannot both summarize and show all entries")?; fail .Usage }
+    if a.summarize && a.depth_set {
+        if a.max_depth != 0 { du_error(a, "warning: summarizing conflicts with --max-depth=${a.max_depth}")?; fail .Usage }
+        du_error(a, b"warning: summarizing is the same as using --max-depth=0")?
+    }
+    if a.summarize { a.max_depth = 0 }
+    if a.inodes {
+        if a.apparent { du_error(a, b"warning: options --apparent-size and -b are ineffective with --inodes")? }
+        a.human.block = 1
+    }
+    if a.time is .Some(_) { a.dates = du_dates(a, style)? }
+    if (a.files_from is .Some(_)) && line.operands.len() > 0 {
+        let extra: std.bytes.Bytes = standin.quote(line.operands[0].view_of(), a.utf8)
+        extra.push_str("\nfile operands cannot be combined with --files0-from")
+        du_error_bytes(a, b": ", b"extra operand ", extra.view_of(), b"")?
+        fail .Usage
+    }
+    a.operands = line.operands
+    if a.operands.len() == 0 && (a.files_from is .None) { a.operands.push(standin.bytes_of(b".")) }
+}
+
+priv fn du_dates(a: DuArgs, given: Option<std.bytes.Bytes>) -> standin.Dates needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, DuStop } {
+    let s: std.bytes.Bytes = match given {
+        .Some(v) => v,
+        .None => {
+            let e: str = std.sys.Env.var("TIME_STYLE") ?? "locale"
+            if e == "locale" { e = "long-iso" } else if e.starts_with("+") { e = e.split("\n")[0].clone() }
+            while e.starts_with("posix-") { e = e[6..e.len()].clone() }
+            standin.bytes_of(e)
+        },
+    }
+    let v: [u8] = s.view_of()
+    if v.len > 0 && v[0] == '+' {
+        let l: str = standin.locale("LC_TIME")
+        let d: standin.Dates = standin.Dates.new(v[1..v.len], standin.is_en(l))
+        if !standin.is_c(l) && !standin.is_en(l) { du_error(a, "dates in LC_TIME=$l are not supported; use en_US.UTF-8 or C")?; fail .Exit(1u8) }
+        if d.nameless() { du_error(a, b"cannot find the name of the time zone in TZ")?; fail .Exit(1u8) }
+        return d
+    }
+    let g: u8 = du_word(a, "time style", v, ["full-iso", "long-iso", "iso"], [0u8, 1u8, 2u8], "\n  - +FORMAT (e.g., +%H:%M) for a 'date'-style format")?
+    standin.Dates.new(if g == 0u8 { "%Y-%m-%d %H:%M:%S.%N %z" } else if g == 1u8 { "%Y-%m-%d %H:%M" } else { "%Y-%m-%d" }, false)
+}
+
+/// Reads `-X FILE`: one pattern a line, without trailing blanks. `false` when it cannot be read.
+priv fn du_exclude_file(mut a: DuArgs, name: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let text: Vec<u8> = match standin.read_all(name) {
+        .Ok(t) => t,
+        .Err(e) => { du_error_bytes(a, b": ", standin.quotef(name, a.utf8).view_of(), b": ", e)?; return false },
+    }
+    let from: u64 = 0
+    while from < text.len() {
+        let end: u64 = std.bytes.find_byte(text, from, text.len(), '\n')
+        let to: u64 = end
+        while to > from && std.text.is_ascii_space(text[to - 1]) { to -= 1 }
+        if to > from { a.excludes.push(standin.Pattern.new(text.view_of()[from..to], a.utf8, a.en)) }
+        from = end + 1
+    }
+    true
+}
+
+priv fn du_run(move a: DuArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.os.ExitCleanup } fails { std.sys.IoError } {
+    if du_fast(a) is .Some(text) { std.sys.Stdio.write_out(text.view_of())?; return 0u8 }
+    let list: Vec<std.bytes.Bytes> = std.mem.take(mut a.operands)
+    let from: Option<std.bytes.Bytes> = a.files_from.clone()
+    if from is .Some(f) {
+        match standin.read_all(f.view_of()) {
+            .Err(e) => { du_error_bytes(a, b": cannot open ", standin.quoteaf(f.view_of(), a.utf8).view_of(), b" for reading: ", e)?; return 1u8 },
+            .Ok(t) => { list = standin.names0(t) },
+        }
+    }
+    let total: bool = a.total
+    let utf8: bool = a.utf8
+    let hash_all: bool = list.len() > 1 || (from is .Some(_)) || a.follow
+    let w: DuWalk = DuWalk.new(move a, hash_all)
+    for i in 0..list.len() {
+        let name: [u8] = list[i].view_of()
+        if from is .Some(f) && std.bytes.eq(f.view_of(), b"-") && std.bytes.eq(name, b"-") {
+            w.say(b"when reading file names from standard input, no file name of '-' allowed")?
+        } else if name.len > 0 { w.operand(name)? }
+        else if from is .Some(f) {
+            let m: std.bytes.Bytes = standin.quotef(f.view_of(), utf8)
+            m.push_str(":${i + 1}: invalid zero-length file name")
+            w.say(m.view_of())?
+        } else { w.say(b"invalid zero-length file name")? }
+    }
+    if total { w.print_total()? }
+    w.flush()?
+    if w.ok { 0u8 } else { 1u8 }
+}
+
+/// The parallel scan's answer to an everyday command line. `None` when the line asks for something
+/// only the exact walk knows, or when anything along the way could not be read.
+priv fn du_fast(a: DuArgs) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, std.os.ExitCleanup } {
+    if a.all || a.separate || a.inodes || a.nul || a.follow || a.follow_args || (a.time is .Some(_)) || (a.files_from is .Some(_)) { return .None }
+    // A scan of several folders does not count what it leaves out, and so cannot tell which GNU would sort.
+    if a.excludes.len() > 0 && a.operands.len() > 1 && a.max_depth > 0 { return .None }
+    let scan: ScanOpts = ScanOpts.default()
+    for p in a.excludes { if du_simple_exclude(p, a.operands) { scan.excludes.push(walk.Glob.parse(std.text.from_utf8_lossy(p.text.view_of()))) } else { return .None } }
+    scan.one_file_system = a.one_fs
+    scan.count_links = a.count_links
+    scan.first_name_pays = true
+    let paths: Vec<str> = []
+    for o in a.operands {
+        if o.len() == 0 { return .None }
+        paths.push(std.text.from_utf8_lossy(o.view_of()))
+    }
+    let report: ReportOpts = ReportOpts.default()
+    report.max_depth = if a.max_depth == std.u64.MAX { .None } else { .Some(a.max_depth) }
+    report.summarize = a.max_depth == 0
+    report.apparent = a.apparent
+    report.total = a.total
+    report.block = BlockUnit.Gnu { human: a.human, commas: a.commas }
+    if a.limit_max { report.max_bytes = .Some(a.limit) } else { report.min_bytes = a.limit }
+    report.first_name_pays = true
+    let opts: AppOpts = AppOpts {
+        path: paths[0].clone(), raw_path: a.operands[0].clone(), paths, raw_paths: a.operands.clone(), mode: OutputMode.Du,
+        export_file: .None, import_file: .None, read_only: true, no_tui: true, scan, report, as_du: true,
+    }
+    let text: std.bytes.Bytes = provide { HeldStdio } {
+        let code: u8 = try { run_opts(move opts)? } catch { _ => 1u8 }
+        if code != 0u8 { return .None }
+        HeldOut.take()
+    }
+    if a.quote {
+        let t: [u8] = text.view_of()
+        let at: u64 = 0
+        while at < t.len {
+            let end: u64 = std.bytes.find_byte(t, at, t.len, '\n')
+            let tab: u64 = std.bytes.find_byte(t, at, end, '\t')
+            if tab == end || standin.quotef(t[tab + 1..end], a.utf8, false).len() != end - tab - 1 { return .None }
+            at = end + 1
+        }
+    }
+    .Some(text)
+}
+
+/// Whether the scanner reads `p` as GNU does: a plain name, `*end` or `start*`, matching no operand.
+priv fn du_simple_exclude(pattern: standin.Pattern, operands: Vec<std.bytes.Bytes>) -> bool {
+    let p: [u8] = pattern.text.view_of()
+    let stars: u64 = 0
+    for i in 0..p.len {
+        let c: u8 = p[i]
+        if c == '*' && (i == 0 || i + 1 == p.len) { stars += 1 }
+        else if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false }
+    }
+    if stars > 1 || stars == p.len { return false }
+    for o in operands { if pattern.hits(o.view_of()) { return false } }
+    true
+}

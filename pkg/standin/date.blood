@@ -1,0 +1,128 @@
+/// `strftime` as GNU's tools extend it: `%N`, `%:z`, padding flags and widths, in English.
+namespace standin
+
+/// A date layout, the locale's own forms of `%x`, `%X` and `%c`, and the zone names it needs.
+pub struct Dates { format: std.bytes.Bytes, en: bool, zone: Option<time.TimeZone> }
+
+/// Reads the local time zone's file only when `format` prints zone names. A `TZ` that is a rule
+/// (`MST7MDT,M3.2.0`), not a zone, leaves the name out, and [[Dates.nameless]] says so.
+pub fn Dates.new(format: [u8], en: bool) -> Dates needs { std.sys.Fs, std.sys.Env } {
+    let zone: Option<time.TimeZone> = .None
+    if needs_zone(format, en) {
+        zone = match std.sys.Env.var("TZ") {
+            .None => read_zone("/etc/localtime"),
+            .Some(v) => {
+                let name: str = if v.starts_with(":") { v[1..v.len()].clone() } else { v }
+                if name.is_empty() { .Some(time.TimeZone.utc()) } else if name.starts_with("/") { read_zone(name) }
+                else { (try time.load_system(name)).ok() }
+            },
+        }
+    }
+    Dates { format: bytes_of(format), en, zone }
+}
+
+/// Whether the layout asks for a zone name that could not be found.
+pub fn Dates.nameless(d: Dates) -> bool { needs_zone(d.format.view_of(), d.en) && (d.zone is .None) }
+
+priv fn needs_zone(f: [u8], en: bool) -> bool {
+    let after: bool = false
+    for c in f { if after { if c == 'Z' || (c == 'c' && en) { return true }; after = has("-_0^#+:123456789EO", c) } else { after = c == '%' } }
+    false
+}
+
+priv fn read_zone(path: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
+    try { .Some(time.TimeZone.parse(std.sys.Fs.read(path)?)?) } catch { _ => .None }
+}
+
+/// Appends the instant `sec.nsec` in local time; a year GNU's `localtime` or this one cannot hold prints as seconds.
+pub fn push_date(mut out: std.bytes.Bytes, d: Dates, sec: i64, nsec: u32) needs { std.sys.Clock } {
+    if sec > 253_402_300_799 || sec < -62_135_596_800 { out.push_i64(sec); return }
+    let t: std.time.Timestamp = std.time.Timestamp { ns: std.num.clamp(sec, -9_223_372_035, 9_223_372_035) * 1_000_000_000 }
+    let off: i64 = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
+    let name: str = if d.zone is .Some(z) { z.offset_at(sec).abbrev.clone() } else { "" }
+    push_date_at(mut out, d.format.view_of(), sec, nsec, off, d.en, name)
+}
+
+priv fn push_date_at(mut out: std.bytes.Bytes, fmt: [u8], sec: i64, nsec: u32, off: i64, en: bool, zone: str) {
+    let days: i64 = std.i64.div_floor(sec + off, 86400)
+    let tod: u64 = std.i64.rem_floor(sec + off, 86400).to_u64()
+    let date: std.time.Date = std.time.civil_from_days(days)
+    let hour: u64 = tod / 3600
+    let h12: u64 = (hour + 11) % 12 + 1
+    let yday: u64 = (days - std.time.days_from_civil(std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) })).to_u64()
+    let wday: u64 = std.i64.rem_floor(days + 4, 7).to_u64()
+    let year: i64 = date.year.to_i64()
+    let i: u64 = 0
+    while i < fmt.len {
+        if fmt[i] != '%' || i + 1 >= fmt.len { out.push_byte(fmt[i]); i += 1; continue }
+        i += 1
+        let pad: u8 = 0u8
+        let from: u64 = i - 1
+        let upper: bool = false
+        let swap: bool = false
+        let colons: u64 = 0
+        while i < fmt.len && has("-_0^#+", fmt[i]) { if fmt[i] == '^' { upper = true } else if fmt[i] == '#' { swap = true } else { pad = fmt[i] }; i += 1 }
+        let width: u64 = 0
+        while i < fmt.len && fmt[i] >= '0' && fmt[i] <= '9' && width < 1000 { width = width * 10 + (fmt[i] - '0').to_u64(); i += 1 }
+        while i < fmt.len && fmt[i] == ':' { colons += 1; i += 1 }
+        if i < fmt.len && (fmt[i] == 'E' || fmt[i] == 'O') { i += 1 }
+        if i >= fmt.len { out.push_bytes(fmt[from..fmt.len]); return }
+        let c: u8 = fmt[i]
+        i += 1
+        let num: Option<(u64, u64, u8)> = match c {
+            'Y' => .Some((year.to_u64(), 1, '0')), 'y' => .Some((year.to_u64() % 100, 2, '0')), 'C' => .Some((year.to_u64() / 100, 2, '0')),
+            'm' => .Some((date.month.to_u64(), 2, '0')), 'd' => .Some((date.day.to_u64(), 2, '0')), 'e' => .Some((date.day.to_u64(), 2, '_')),
+            'H' => .Some((hour, 2, '0')), 'k' => .Some((hour, 2, '_')), 'I' => .Some((h12, 2, '0')), 'l' => .Some((h12, 2, '_')),
+            'M' => .Some((tod / 60 % 60, 2, '0')), 'S' => .Some((tod % 60, 2, '0')),
+            'j' => .Some((yday + 1, 3, '0')), 'u' => .Some(((wday + 6) % 7 + 1, 1, '0')), 'w' => .Some((wday, 1, '0')),
+            'U' => .Some(((yday + 7 - wday) / 7, 2, '0')), 'W' => .Some(((yday + 7 - (wday + 6) % 7) / 7, 2, '0')),
+            'q' => .Some(((date.month.to_u64() + 2) / 3, 1, '0')),
+            'V' | 'G' | 'g' => {
+                // The ISO week belongs to the year of its Thursday.
+                let thu: std.time.Date = std.time.civil_from_days(days - ((wday + 6) % 7).to_i64() + 3)
+                let jan1: i64 = std.time.days_from_civil(std.time.Date { year: thu.year, month: std.time.Month(1), day: std.time.Day(1) })
+                if c == 'V' { .Some(((std.time.days_from_civil(thu) - jan1).to_u64() / 7 + 1, 2, '0')) }
+                else if c == 'G' { .Some((thu.year.to_u64(), 1, '0')) } else { .Some((thu.year.to_u64() % 100, 2, '0')) }
+            },
+            _ => .None,
+        }
+        if num is .Some((v, w, p)) {
+            if pad == '-' { out.push_u64(v); continue }
+            let d: str = "$v"
+            let want: u64 = if width > 0 { width } else { w }
+            let fill: u8 = if pad == '_' || (pad == 0u8 && p == '_') { ' ' } else { '0' }
+            for _ in d.len()..std.num.max(want, d.len()) { out.push_byte(fill) }
+            out.push_str(d)
+            continue
+        }
+        let inner: str = match c {
+            'F' => if width > 6 { "%0${width - 6}Y-%m-%d" } else { "%Y-%m-%d" }, 'T' => "%H:%M:%S", 'R' => "%H:%M", 'D' => "%m/%d/%y", 'r' => "%I:%M:%S %p",
+            'X' => if en { "%r" } else { "%T" }, 'x' => if en { "%m/%d/%Y" } else { "%D" },
+            'c' => if en { "%a %d %b %Y %r %Z" } else { "%a %b %e %H:%M:%S %Y" }, _ => "",
+        }
+        let s: std.bytes.Bytes = std.bytes.Bytes.new()
+        if inner.len() > 0 { push_date_at(mut s, inner, sec, nsec, off, en, zone) }
+        else if c == 'n' { s.push_byte('\n') } else if c == 't' { s.push_byte('\t') } else if c == '%' { s.push_byte('%') }
+        else if c == 's' { s.push_i64(sec) }
+        else if c == 'a' || c == 'A' || c == 'b' || c == 'h' || c == 'B' {
+            let noon: std.time.DateTime = std.time.DateTime { date, time: std.time.TimeOfDay { hour: 12u8, minute: 0u8, second: 0u8, nano: 0u32 } }
+            s.push_str(std.time.format_civil(noon, if c == 'a' { "%a" } else if c == 'A' { "%A" } else if c == 'B' { "%B" } else { "%b" }))
+        } else if c == 'Z' { s.push_str(zone) }
+        else if c == 'p' || c == 'P' { s.push_str(if c == 'P' { if hour < 12 { "am" } else { "pm" } } else if hour < 12 { "AM" } else { "PM" }) }
+        else if c == 'N' {
+            let d: str = "${1_000_000_000u64 + nsec.to_u64()}"
+            let digits: u64 = if width > 0 { width } else { 9 }
+            for k in 0..digits { s.push_byte(if k < 9 { d.byte(k + 1) } else { '0' }) }
+        } else if c == 'z' {
+            let a: u64 = (if off < 0 { -off } else { off }).to_u64()
+            s.push_byte(if off < 0 { '-' } else { '+' })
+            s.push_u64(a / 36000); s.push_u64(a / 3600 % 10)
+            if colons > 0 { s.push_byte(':') }
+            s.push_u64(a / 600 % 6); s.push_u64(a / 60 % 10)
+            if colons > 1 { s.push_byte(':'); s.push_u64(a / 10 % 6); s.push_u64(a % 10) }
+        } else { s.push_bytes(fmt[from..i]) }
+        let lower: bool = swap && (c == 'Z' || c == 'p')
+        if pad != '-' && c != 'N' { for _ in s.len()..std.num.max(width, s.len()) { out.push_byte(if pad == '0' || pad == '+' { '0' } else { ' ' }) } }
+        for b in s.view_of() { out.push_byte(if (upper || (swap && !lower)) && b >= 'a' && b <= 'z' { b - 32u8 } else if lower && b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) }
+    }
+}

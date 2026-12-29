@@ -1,0 +1,209 @@
+/// `fnmatch(3)` without flags, as glibc answers it: `*` and `?` match `/` and a leading `.`, a set
+/// goes by characters, and in English a range like `[a-c]` holds `à` but not `B`.
+namespace standin
+
+/// A pattern as `--exclude` reads it: one without `*`, `?` or `[` is plain text.
+pub struct Pattern { text: std.bytes.Bytes, priv plain: Option<std.bytes.Bytes>, priv bytes: Vec<u32>, priv chars: Option<Vec<u32>>, priv utf8: bool, priv en: bool }
+
+/// Reads `p`; `en` picks the English order for ranges.
+pub fn Pattern.new(p: [u8], utf8: bool, en: bool) -> Pattern {
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wild: bool = false
+    let i: u64 = 0
+    while i < p.len {
+        if p[i] == '\\' && i + 1 < p.len { i += 1 } else if p[i] == '*' || p[i] == '?' || p[i] == '[' { wild = true }
+        text.push_byte(p[i])
+        i += 1
+    }
+    Pattern { text: bytes_of(p), plain: if wild { .None } else { .Some(text) }, bytes: codes(p, false) ?? [], chars: codes(p, utf8), utf8, en }
+}
+
+/// Whether the pattern matches `path`, or what follows any `/` in it.
+pub fn Pattern.hits(p: Pattern, path: [u8]) -> bool {
+    if p.plain is .Some(text) {
+        return std.bytes.eq(path, text.view_of()) || (path.len > text.len() && std.bytes.ends_with(path, text.view_of()) && path[path.len - text.len() - 1] == '/')
+    }
+    if p.utf8 && p.chars is .Some(want) {
+        if codes(path, true) is .Some(have) { if anywhere(want.view_of(), have.view_of(), true, p.en) { return true } }
+    }
+    // What does not match by characters gets a second try byte by byte.
+    let have: Vec<u32> = codes(path, false) ?? []
+    anywhere(p.bytes.view_of(), have.view_of(), false, p.en)
+}
+
+priv fn codes(s: [u8], utf8: bool) -> Option<Vec<u32>> {
+    let v: Vec<u32> = Vec.with_capacity(s.len)
+    if utf8 {
+        let t: str = try { std.text.from_utf8_slice(s)? } catch { std.Malformed { .. } => return .None }
+        for c: u32 in t.chars() { v.push(c) }
+    } else {
+        for i in 0..s.len { v.push(s[i].to_u32()) }
+    }
+    .Some(v)
+}
+
+priv fn anywhere(p: [u32], s: [u32], chars: bool, en: bool) -> bool {
+    if fnmatch(p, s, chars, en) { return true }
+    for i in 0..s.len { if s[i] == '/' && i + 1 < s.len && s[i + 1] != '/' && fnmatch(p, s[i + 1..s.len], chars, en) { return true } }
+    false
+}
+
+/// Whether the whole of `s` matches `p`.
+priv fn fnmatch(p: [u32], s: [u32], chars: bool, en: bool) -> bool {
+    let pi: u64 = 0
+    let si: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if pi < p.len && p[pi] == '*' { pi += 1; star = .Some((pi, si)); continue }
+        if si == s.len && pi == p.len { return true }
+        if si < s.len && pi < p.len && match_one(p, pi, s[si], chars, en) is .Some(next) { pi = next; si += 1; continue }
+        let .Some((after, from)) = star else { return false }
+        if from == s.len { return false }
+        star = .Some((after, from + 1))
+        pi = after
+        si = from + 1
+    }
+}
+
+/// Where the pattern goes on after matching the one character `c`.
+priv fn match_one(p: [u32], at: u64, c: u32, chars: bool, en: bool) -> Option<u64> {
+    if p[at] == '?' { return .Some(at + 1) }
+    if p[at] == '\\' { return if at + 1 < p.len && p[at + 1] == c { .Some(at + 2) } else { .None } }
+    if p[at] == '[' {
+        match match_set(p, at + 1, c, chars, en) { .In(end) => return .Some(end), .Out => return .None, .Unclosed => {} }
+    }
+    if p[at] == c { .Some(at + 1) } else { .None }
+}
+
+priv enum InSet { In(u64), Out, Unclosed }
+
+/// Whether `c` is in the set whose first character is `p[from]`. A set never closed is a plain `[`,
+/// but one glibc cannot read matches nothing.
+// ponytail: `[=a=]` holds `a` alone, not `á` and `A`; the full English order will know those.
+priv fn match_set(p: [u32], from: u64, c: u32, chars: bool, en: bool) -> InSet {
+    let i: u64 = from
+    let not: bool = i < p.len && (p[i] == '!' || p[i] == '^')
+    if not { i += 1 }
+    let first: u64 = i
+    loop {
+        if i >= p.len { return .Unclosed }
+        if p[i] == ']' && i > first { return if not { .In(i + 1) } else { .Out } }
+        let lo: u32 = p[i]
+        let kind: u32 = if lo == '[' && i + 1 < p.len { p[i + 1] } else { 0 }
+        if kind == ':' {
+            if class_end(p, i + 2) is .Some(end) {
+                let bit: u32 = class_bit(p[i + 2..end])
+                if bit == 0 { return .Out }
+                i = end + 2
+                if (class_bits(c, chars) & bit) != 0 { return set_end(p, i, not) }
+                continue
+            }
+        } else if kind == '=' || kind == '.' {
+            if i + 4 < p.len && p[i + 3] == kind && p[i + 4] == ']' {
+                lo = p[i + 2]
+                i += 4
+                if kind == '=' { i += 1; if lo == c { return set_end(p, i, not) }; continue }
+            } else if kind == '.' { return .Out }
+        } else if lo == '\\' {
+            i += 1
+            if i >= p.len { return .Out }
+            lo = p[i]
+        }
+        i += 1
+        if i + 1 >= p.len || p[i] != '-' || p[i + 1] == ']' {
+            // Of `[.c.]-` at the end of a set, glibc keeps the `-` alone.
+            if lo == c && !(kind == '.' && i + 1 < p.len && p[i] == '-') { return set_end(p, i, not) }
+            if i + 1 == p.len && p[i] == '-' { return .Out }
+            continue
+        }
+        i += 1
+        // For a character without a place in the order, glibc reads one character of the range's end
+        // and takes the rest, even of `\c` or `[.c.]`, as members of the set.
+        if if en { rank_of(c, chars) is .None } else { c >= 256 } { i += 1; continue }
+        let step: u64 = 1
+        if p[i] == '\\' { i += 1 } else if p[i] == '[' && i + 1 < p.len && p[i + 1] == '.' {
+            if i + 4 >= p.len || p[i + 3] != '.' || p[i + 4] != ']' { return .Out }
+            i += 2
+            // glibc's English matcher skips one character too many here.
+            step = if en { 4 } else { 3 }
+        }
+        if i >= p.len { return .Out }
+        let hi: u32 = p[i]
+        i += step
+        if between(c, lo, hi, chars, en) { return set_end(p, i, not) }
+    }
+}
+
+/// The set has matched and `p[from]` is what is left of it: where it ends.
+priv fn set_end(p: [u32], from: u64, not: bool) -> InSet {
+    let i: u64 = from
+    loop {
+        if i >= p.len { return .Unclosed }
+        if p[i] == ']' { return if not { .Out } else { .In(i + 1) } }
+        let kind: u32 = if p[i] == '[' && i + 1 < p.len { p[i + 1] } else { 0 }
+        if p[i] == '\\' {
+            i += 2
+            if i > p.len { return .Out }
+        } else if kind == ':' {
+            i = match class_end(p, i + 2) { .Some(end) => end + 2, .None => i + 1 }
+        } else if kind == '=' {
+            if i + 4 >= p.len || p[i + 3] != '=' || p[i + 4] != ']' { return .Out }
+            i += 5
+        } else if kind == '.' {
+            i += 2
+            while i + 1 < p.len && !(p[i] == '.' && p[i + 1] == ']') { i += 1 }
+            if i + 1 >= p.len { return .Out }
+            i += 2
+        } else { i += 1 }
+    }
+}
+
+/// The `:` that ends the class name starting at `p[from]`.
+priv fn class_end(p: [u32], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < p.len && p[i] >= 'a' && p[i] < 'z' { i += 1 }
+    if i + 1 < p.len && p[i] == ':' && p[i + 1] == ']' { .Some(i) } else { .None }
+}
+
+priv fn class_bit(name: [u32]) -> u32 {
+    for k in 0..CLASS_NAMES.len() {
+        let n: str = CLASS_NAMES[k]
+        if n.len() != name.len { continue }
+        let same: bool = true
+        for j in 0..name.len { if name[j] != n.byte(j).to_u32() { same = false } }
+        if same { return 1u32 << k.to_u32() }
+    }
+    0
+}
+
+/// The run of `from` that `c` falls in.
+priv fn run_of(from: [u32], c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = from.len
+    while hi - lo > 1 {
+        let mid: u64 = (lo + hi) / 2
+        if from[mid] <= c { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn class_bits(c: u32, chars: bool) -> u32 {
+    if c >= 128 && !chars { return 0 }
+    KIND_BITS[run_of(KIND_FROM, c)]
+}
+
+/// The place of `c` in the English order, or `None` when glibc gives it none.
+priv fn rank_of(c: u32, chars: bool) -> Option<u32> {
+    // Read byte by byte, all of a character's bytes share the first place.
+    if c >= 128 && !chars { return .Some(0) }
+    let run: u64 = run_of(ORDER_FROM, c)
+    if ORDER_RANK[run] == std.u32.MAX { .None } else { .Some(ORDER_RANK[run] + (c - ORDER_FROM[run]) + 1) }
+}
+
+priv fn between(c: u32, lo: u32, hi: u32, chars: bool, en: bool) -> bool {
+    // Outside English, glibc knows the order of the first 256 characters only.
+    if !en { return if hi < 256 { lo <= c && c <= hi } else { c == lo } }
+    let .Some(at) = rank_of(c, chars) else { return false }
+    let .Some(last) = rank_of(hi, chars) else { return c == lo }
+    at <= last && (match rank_of(lo, chars) { .Some(f) => f <= at, .None => false })
+}

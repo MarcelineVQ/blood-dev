@@ -109,16 +109,11 @@ priv const UTF8_COUNT_CHUNK: u64 = 8128u64
 /// - `0x40`: 2-byte `0xD0..=0xDF` (`b1 in 0x80..=0xBF`)
 /// - `0x02`: 3-byte `0xE0..=0xEC, 0xEE..=0xEF` (`b1 in 0xA0..=0xBF`, needs `cont(b2)`)
 /// - `0x04`: 3-byte `0xE1..=0xEF` (`b1 in 0x80..=0x9F`, needs `cont(b2)`)
-/// - `0x08`: 4-byte `0xF0..=0xF7` Linux / `0xF0..=0xF3` RFC (`b1 in 0x90..=0xBF`, needs `cont(b2..=b3)`)
-/// - `0x10`: 4-byte `0xF1..=0xF7` Linux / `0xF1..=0xF4` RFC (`b1 in 0x80..=0x8F`, needs `cont(b2..=b3)`)
-/// - `0x80`: 5/6-byte candidate `0xF8..=0xFD` (Linux only, `b1 in 0x80..=0xBF`, needs `cont(b2..=b3)` plus fixup)
+/// - `0x08`: 4-byte `0xF0..=0xF3` (`b1 in 0x90..=0xBF`, needs `cont(b2..=b3)`)
+/// - `0x10`: 4-byte `0xF1..=0xF4` (`b1 in 0x80..=0x8F`, needs `cont(b2..=b3)`)
 priv const UTF8_START_H0: [u8; 32] = std.bytes.repeat_lut16_to_32([
     0x01u8, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
     0x00, 0x00, 0x00, 0x00, 0x20, 0x40, 0x06, 0x98,
-])
-priv const UTF8_START_L0_LINUX: [u8; 32] = std.bytes.repeat_lut16_to_32([
-    0x4bu8, 0x5f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f,
-    0xe7, 0xe7, 0xe7, 0xe7, 0xe7, 0xe5, 0x67, 0x67,
 ])
 priv const UTF8_START_L0_RFC: [u8; 32] = std.bytes.repeat_lut16_to_32([
     0x4bu8, 0x5f, 0x7f, 0x7f, 0x77, 0x67, 0x67, 0x67,
@@ -149,7 +144,7 @@ priv fn utf8_start_class32(
 }
 
 /// Branchless paired-`u8x32` character counter for arbitrary valid or invalid/binary UTF-8 spans
-/// (including Linux glibc 5/6-byte minimally encoded sequences). Requires `c.need == 0` on entry;
+/// (glibc 2.44 stops at U+10FFFF, as RFC 3629 does). Requires `c.need == 0` on entry;
 /// counts exact complete valid starts directly in byte-lane accumulators without `vpmovmskb`
 /// bitmask extraction or stack spills, flushed every `UTF8_COUNT_CHUNK` (8,128) bytes. Because
 /// valid UTF-8 starts and continuation bytes (`0x80..=0xBF`) are disjoint and an aborted lead
@@ -164,9 +159,7 @@ priv fn count_utf8_chars_simd(d: [u8], start: u64, stop: u64) -> (u64, u64) {
     let req_end: u64 = if stop < max_end { stop } else { max_end }
     if req_end < start || req_end - start < 64u64 { return (start, 0u64) }
     let total_span: u64 = (req_end - start) & ~63u64
-    let is_linux: bool = std.os.linux()
-    let t_l0: simd<u8, 32> = std.simd.u8x32.from_array(if is_linux { UTF8_START_L0_LINUX } else { UTF8_START_L0_RFC })
-    let v_80: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+    let t_l0: simd<u8, 32> = std.simd.u8x32.from_array(UTF8_START_L0_RFC)
     let v_zero: simd<u8, 32> = std.simd.u8x32.splat(0u8)
     let v_one: simd<u8, 32> = std.simd.u8x32.splat(1u8)
     let chars: u64 = 0u64
@@ -179,11 +172,9 @@ priv fn count_utf8_chars_simd(d: [u8], start: u64, stop: u64) -> (u64, u64) {
         let s1: [u8] = d[cur + 1u64..cur + chunk + 1u64]
         let s2: [u8] = d[cur + 2u64..cur + chunk + 2u64]
         let s3: [u8] = d[cur + 3u64..cur + chunk + 3u64]
-        let sf: [u8] = d[cur..cur + chunk + 6u64]
         let inv0: simd<u8, 32> = v_zero
         let inv1: simd<u8, 32> = v_zero
-        let ext_bad: u64 = 0u64
-        if s0.len() == chunk && s1.len() == chunk && s2.len() == chunk && s3.len() == chunk && sf.len() == chunk + 6u64 && chunk >= 64u64 {
+        if s0.len() == chunk && s1.len() == chunk && s2.len() == chunk && s3.len() == chunk && chunk >= 64u64 {
             let lim: u64 = chunk - 64u64
             let off: u64 = 0u64
             while off <= lim {
@@ -200,29 +191,10 @@ priv fn count_utf8_chars_simd(d: [u8], start: u64, stop: u64) -> (u64, u64) {
                 inv0 = inv0 + std.simd.u8x32.select(ok0 == v_zero, v_one, v_zero)
                 let ok1: simd<u8, 32> = utf8_start_class32(t_l0, b0, b1, b2, b3)
                 inv1 = inv1 + std.simd.u8x32.select(ok1 == v_zero, v_one, v_zero)
-                if is_linux && ((ok0 | ok1) >= v_80).bitmask() != 0u32 {
-                    let rest: u64 = mask64_of(ok0 >= v_80, ok1 >= v_80)
-                    while rest != 0u64 {
-                        let p: u64 = rest.trailing_zeros()
-                        rest = rest & (rest - 1u64)
-                        let idx: u64 = off + p
-                        let lb: u8 = sf[idx]
-                        let c1: u8 = sf[idx + 1u64]
-                        let c4: u8 = sf[idx + 4u64]
-                        let ok_ext: bool = if (c4 & 192u8) != 128u8 {
-                            false
-                        } else if lb < 0xfcu8 {
-                            lb != 0xf8u8 || c1 >= 0x88u8
-                        } else {
-                            (sf[idx + 5u64] & 192u8) == 128u8 && (lb != 0xfcu8 || c1 >= 0x84u8)
-                        }
-                        if !ok_ext { ext_bad += 1u64 }
-                    }
-                }
                 off += 64u64
             }
         }
-        chars += chunk - sum_u8x32_lanes(inv0) - sum_u8x32_lanes(inv1) - ext_bad
+        chars += chunk - sum_u8x32_lanes(inv0) - sum_u8x32_lanes(inv1)
         cur += chunk
     }
     (cur + leading_utf8_cont(d[cur..n]), chars)

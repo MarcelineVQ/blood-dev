@@ -1,0 +1,227 @@
+/// GNU `du`'s own walk (`src/du.c`): one name after another in the order the folder lists them, with
+/// its rules for links, loops, `-S`, `--time` and `--inodes`, and its messages. The parallel scan
+/// answers the everyday forms; this answers all the others.
+namespace bdu
+
+pub enum TimeKind { Modified, Accessed, Changed }
+
+/// A parsed `du` command line.
+pub struct DuArgs {
+    prog: std.bytes.Bytes, utf8: bool, en: bool, commas: bool,
+    all: bool = false, apparent: bool = false, total: bool = false, summarize: bool = false,
+    count_links: bool = false, separate: bool = false, nul: bool = false, inodes: bool = false,
+    one_fs: bool = false, follow: bool = false, follow_args: bool = false,
+    max_depth: u64 = std.u64.MAX, depth_set: bool = false,
+    limit: u64 = 0, limit_max: bool = false,
+    human: standin.Human, excludes: Vec<standin.Pattern> = [],
+    time: Option<TimeKind> = .None, dates: standin.Dates,
+    files_from: Option<std.bytes.Bytes> = .None, quote: bool = false,
+    operands: Vec<std.bytes.Bytes> = [],
+}
+
+@derive(Copy) priv struct Sum { priv size: u64 = 0, priv inodes: u64 = 0, priv sec: i64 = std.i64.MIN, priv nsec: u32 = 0 }
+priv fn Sum.add(mut a: Sum, b: Sum) {
+    a.size = add_sat(a.size, b.size)
+    a.inodes += b.inodes
+    if b.sec > a.sec || (b.sec == a.sec && b.nsec > a.nsec) { a.sec = b.sec; a.nsec = b.nsec }
+}
+
+/// What the entries of one folder add up to: themselves, and everything below its subfolders.
+@derive(Copy) priv struct Level { priv ent: Sum = Sum {}, priv sub: Sum = Sum {} }
+
+pub struct DuWalk {
+    args: DuArgs, hash_all: bool, seen: Set<std.sys.FileId>, chain: Vec<std.sys.FileId>, root_dev: u64,
+    path: std.bytes.Bytes, out: std.bytes.Bytes, total: Sum, ok: bool, stx: std.os.StatxBuf,
+}
+
+pub fn DuWalk.new(move args: DuArgs, hash_all: bool) -> DuWalk {
+    DuWalk {
+        args, hash_all, seen: Set.new(), chain: [], root_dev: 0, path: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.new(), total: Sum { sec: 0 }, ok: true, stx: std.os.zero_statx(),
+    }
+}
+
+priv const STATX_BASIC: u32 = 0x7FFu32
+priv const TMPFS_MAGIC: u64 = 0x1021994u64
+/// `fts` reads a folder in batches this big, and sorts one by inode when it holds more than [[INODE_SORT_OVER]] names.
+priv const FTS_BATCH: u64 = 100_000u64
+priv const INODE_SORT_OVER: u64 = 10_000u64
+
+/// An operand as `du` prints it: all but one of the slashes at its end are dropped.
+priv fn du_root_name(name: [u8]) -> [u8] {
+    let len: u64 = name.len
+    if len > 2 { while len > 1 && name[len - 1] == '/' && name[len - 2] == '/' { len -= 1 } }
+    name[0..len]
+}
+
+/// Counts one operand and everything under it.
+pub fn DuWalk.operand(mut w: DuWalk, name: [u8]) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let shown: [u8] = du_root_name(name)
+    let len: u64 = shown.len
+    w.path.clear()
+    w.path.push_bytes(shown)
+    let leaf: std.bytes.Bytes = standin.bytes_of(shown)
+    leaf.push_byte(0u8)
+    let cwd: std.os.DirFd = try { std.os.DirFd.open_path_bytes(".", true)? } catch {
+        std.os.Errno { code } => { w.complain(b"cannot access ", standin.quoteaf(name, w.args.utf8), code)?; return }
+    }
+    defer std.os.DirFd.close_quiet(move cwd)
+    let top: Level = Level {}
+    w.visit(cwd, leaf, 0, len, 0, mut top)?
+}
+
+/// Writes `message` to standard error after what was already printed.
+pub fn DuWalk.say(mut w: DuWalk, message: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    w.flush()?
+    let m: std.bytes.Bytes = w.args.prog.clone()
+    m.push_str(": "); m.push_bytes(message); m.push_byte('\n')
+    std.sys.Stdio.write_err_bytes(m.view_of())?
+    w.ok = false
+}
+
+pub fn DuWalk.complain(mut w: DuWalk, what: [u8], name: std.bytes.Bytes, code: i32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m: std.bytes.Bytes = standin.bytes_of(what)
+    m.push_bytes(name.view_of())
+    if code != 0 { m.push_str(": "); m.push_str((std.os.Errno { code }).message()) }
+    w.say(m.view_of())?
+}
+
+pub fn DuWalk.flush(mut w: DuWalk) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if w.out.len() > 0 { std.sys.Stdio.write_out(w.out.view_of())?; w.out.clear() }
+}
+
+priv fn DuWalk.excluded(w: DuWalk) -> bool {
+    for x in w.args.excludes { if x.hits(w.path.view_of()) { return true } }
+    false
+}
+
+/// Counts the entry `names[off..off + len]` (NUL-terminated) of `parent`; its path is in `w.path`.
+// ponytail: one open folder per level, so a tree deeper than the open-file limit is reported, not walked.
+priv fn DuWalk.visit(mut w: DuWalk, parent: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, level: u64, mut up: Level) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if w.args.excludes.len() > 0 && w.excluded() { return }
+    let follow: bool = w.args.follow || (level == 0 && w.args.follow_args)
+    let flags: i32 = if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let code: i32 = try { parent.statx_in(names, off, len, flags, STATX_BASIC, mut w.stx)?; 0 } catch { std.os.Errno { code } => code }
+    if code != 0 {
+        // GNU gives no reason for a dangling link, and is silent about a name that went away
+        // since the folder was read.
+        let dangling: bool = code == std.os.ENOENT && follow && w.is_link(parent, names, off, len)
+        if code == std.os.ENOENT && level > 0 && !dangling { return }
+        w.complain(b"cannot access ", standin.quoteaf(w.path.view_of(), w.args.utf8), if dangling { 0 } else { code })?
+        return
+    }
+    let id: std.sys.FileId = std.sys.FileId { dev: w.stx.dev(), low: w.stx.ino }
+    if level == 0 { w.root_dev = id.dev } else if w.args.one_fs && id.dev != w.root_dev { return }
+    let kind: u16 = w.stx.mode & 0xF000u16
+    let is_dir: bool = kind == 0x4000u16
+    if !w.args.count_links && (w.hash_all || (!is_dir && w.stx.nlink > 1u32)) && !w.seen.insert(id) { return }
+    let (sec, nsec) = match w.args.time ?? .Modified {
+        .Modified => (w.stx.mtime_sec, w.stx.mtime_nsec),
+        .Accessed => (w.stx.atime_sec, w.stx.atime_nsec),
+        .Changed => (w.stx.ctime_sec, w.stx.ctime_nsec),
+    }
+    let sized: bool = kind == 0x8000u16 || kind == 0xA000u16
+    let own: Sum = Sum {
+        size: if w.args.apparent { if sized { w.stx.size } else { 0 } } else { u64_blocks_to_disk_bytes(w.stx.blocks) },
+        inodes: 1, sec, nsec,
+    }
+    if !is_dir {
+        up.ent.add(own)
+        w.total.add(own)
+        if (w.args.all && level <= w.args.max_depth) || level == 0 { w.print(own)? }
+        return
+    }
+    if w.chain.contains(id) { return }
+    let me: Level = Level {}
+    let opened: Result<std.os.DirFd, i32> = try {
+        .Ok(if follow || level == 0 { parent.open_dir_at_in(names, off, len)? } else { parent.open_dir_at_nofollow_in(names, off, len)? })
+    } catch { std.os.Errno { code } => .Err(code) }
+    match move opened {
+        .Err(e) => {
+            if e == std.os.ENOENT && level > 0 { return }
+            w.complain(b"cannot read directory ", standin.quoteaf(w.path.view_of(), w.args.utf8), e)?
+        },
+        .Ok(dir) => {
+            defer std.os.DirFd.close_quiet(move dir)
+            w.chain.push(id)
+            w.children(dir, level + 1, mut me)?
+            let _ = w.chain.pop() catch { NotFound {} => id }
+        },
+    }
+    let shown: Sum = own
+    shown.add(me.ent)
+    if !w.args.separate { shown.add(me.sub); up.ent.add(own) }
+    up.sub.add(me.ent)
+    up.sub.add(me.sub)
+    w.total.add(own)
+    if level <= w.args.max_depth { w.print(shown)? }
+}
+
+priv fn DuWalk.is_link(w: DuWalk, parent: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64) -> bool needs { std.os.Libc } {
+    let _ = w
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    try { parent.statx_in(names, off, len, std.os.AT_SYMLINK_NOFOLLOW, STATX_BASIC, mut stx)?; true } catch { std.os.Errno { .. } => false }
+}
+
+@derive(Copy) priv struct DuName { priv ino: u64, priv off: u32, priv len: u32 }
+
+priv fn DuWalk.children(mut w: DuWalk, dir: std.os.DirFd, level: u64, mut me: Level) needs { std.os.Libc, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let base: u64 = w.path.len()
+    let more: bool = true
+    while more {
+        let names: std.bytes.Bytes = std.bytes.Bytes.new()
+        let list: Vec<DuName> = []
+        let code: i32 = try {
+            while more && list.len() < FTS_BATCH {
+                match cur.next(dir, mut buf, DENT_BUF_BYTES)? {
+                    .Some(d) => {
+                        list.push(DuName { ino: d.ino, off: names.len().to_u32(), len: d.name_len.to_u32() })
+                        names.push_bytes(buf.view_range(d.name_off, d.name_off + d.name_len))
+                        names.push_byte(0u8)
+                    },
+                    .None => { more = false },
+                }
+            }
+            0
+        } catch { std.os.Errno { code } => code }
+        if code != 0 { more = false; w.complain(b"cannot read directory ", standin.quoteaf(w.path.view_of(), w.args.utf8), code)? }
+        if list.len() > INODE_SORT_OVER && dir_wants_sort(dir) { list.sort_by_key(|n: DuName| -> u64 { n.ino }) }
+        for n in list {
+            if base > 0 && w.path.byte(base - 1) != '/' { w.path.push_byte('/') }
+            w.path.push_bytes(names.view_range(n.off.to_u64(), (n.off + n.len).to_u64()))
+            w.visit(dir, names, n.off.to_u64(), n.len.to_u64(), level, mut me)?
+            w.path.truncate(base)
+        }
+    }
+}
+
+/// Whether `fts` sorts a big folder of this file system by inode: all but tmpfs, NFS, CIFS and Lustre.
+priv fn dir_wants_sort(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let magic: u64 = dir.linux_fs_magic() catch { std.os.Errno { .. } => return true }
+    magic != TMPFS_MAGIC && magic != 0x6969u64 && magic != 0xFF534D42u64 && magic != 0x0BD00BD0u64
+}
+
+priv fn DuWalk.print(mut w: DuWalk, s: Sum) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let v: u64 = if w.args.inodes { s.inodes } else { s.size }
+    if if w.args.limit_max { v > w.args.limit } else { v < w.args.limit } { return }
+    let name: std.bytes.Bytes = if w.args.quote { standin.quotef(w.path.view_of(), w.args.utf8, false) } else { w.path.clone() }
+    w.line(s, name.view_of())?
+}
+
+/// The grand total of `-c`.
+pub fn DuWalk.print_total(mut w: DuWalk) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let t: Sum = w.total
+    w.line(t, b"total")?
+}
+
+priv fn DuWalk.line(mut w: DuWalk, s: Sum, name: [u8]) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let v: u64 = if w.args.inodes { s.inodes } else { s.size }
+    if v == std.u64.MAX { w.out.push_str("Infinity") } else { standin.push_human(mut w.out, v, w.args.human, w.args.commas) }
+    if w.args.time is .Some(_) { w.out.push_byte('\t'); standin.push_date(mut w.out, w.args.dates, s.sec, s.nsec) }
+    w.out.push_byte('\t')
+    w.out.push_bytes(name)
+    w.out.push_byte(if w.args.nul { 0u8 } else { '\n' })
+    if w.out.len() >= 65536u64 { w.flush()? }
+}

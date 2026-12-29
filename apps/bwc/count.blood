@@ -183,19 +183,16 @@ pub fn char_width(cp: u32, enc: Encoding) -> u64 {
     if enc is Encoding.Single {
         if cp >= 32u32 && cp < 127u32 { 1u64 } else { 0u64 }
     } else if cp < 1114112u32 && (cp < 55296u32 || cp > 57343u32) {
+        if glibc_unknown(cp) { return 0u64 }
         let x: u64 = cp.to_u64()
         if x >= 0x2630u64 {
-            if in_range(x, 0x2630, 0x2637) || in_range(x, 0x268A, 0x268F)
-                || in_range(x, 0x1D300, 0x1D356) || in_range(x, 0x1D360, 0x1D376)
-                || in_range(x, 0x1F1E6, 0x1F1FF)
-            {
-                // The trigrams, dominoes, monograms and regional indicators the newer database gives
-                // emoji presentation: glibc's `wcwidth`, which GNU `wc` calls, gives them one column
-                // (so a flag pair is two), and `bwc -L` must agree.
+            if in_range(x, 0xFFF9, 0xFFFB) || x == 0x1171E || in_range(x, 0x13430, 0x1343F) || in_range(x, 0x1F1E6, 0x1F1FF) {
+                // The interlinear marks, an Ahom medial, the hieroglyph joiners and regional indicators: glibc's `wcwidth`, which GNU `wc`
+                // calls, gives them one column (so a flag pair is two).
                 return 1u64
-            } else if in_range(x, 0x3248, 0x324F) {
+            } else if in_range(x, 0x3248, 0x324F) || in_range(x, 0x2630, 0x2637) || in_range(x, 0x268A, 0x268F) {
                 return 2u64
-            } else if x == 0x3164 || x == 0xFFA0 || x == 0x1171E {
+            } else if x == 0x3164 || x == 0xFFA0 {
                 // glibc's UTF-8 wcwidth gives Hangul fillers U+3164 and U+FFA0 width 0
                 // (U+1160 is already 0 in std.text; U+115F stays width 2 in glibc).
                 return 0u64
@@ -220,18 +217,11 @@ priv fn start_utf8_lead(b: u8, mut need: u8, mut cp: u32, mut lo: u8, mut hi: u8
         lo = if b == 224u8 { 160u8 } else { 128u8 }
         hi = if b == 237u8 { 159u8 } else { 191u8 }
         cp = (b & 15u8).to_u32()
-    } else if b >= 240u8 && (b <= 244u8 || (std.os.linux() && b <= 247u8)) {
+    } else if b >= 240u8 && b <= 244u8 {
         need = 3u8
         lo = if b == 240u8 { 144u8 } else { 128u8 }
-        hi = if b == 244u8 && !std.os.linux() { 143u8 } else { 191u8 }
+        hi = if b == 244u8 { 143u8 } else { 191u8 }
         cp = (b & 7u8).to_u32()
-    } else if std.os.linux() && b >= 248 && b <= 253 {
-        // GNU wc on glibc uses mbrtowc, which also accepts minimally
-        // encoded values above U+10FFFF, through 31 bits (5 or 6 bytes).
-        need = if b < 252 { 4 } else { 5 }
-        lo = if b == 248 { 136 } else if b == 252 { 132 } else { 128 }
-        hi = 191
-        cp = if b < 252 { (b & 3u8).to_u32() } else { (b & 1u8).to_u32() }
     }
 }
 

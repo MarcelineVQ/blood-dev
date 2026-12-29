@@ -123,6 +123,8 @@ pub struct Tree {
     /// Multi-operand scans record every non-directory entry's identity, so a later operand can be
     /// deduplicated against what an earlier one already paid for (GNU `du`'s one-inode-one-count).
     track_inodes: bool = false,
+    /// See [[ScanOpts]].
+    first_name_pays: bool = false,
     inodes: Vec<TrackedInode> = [],
     file_count: u64, symlink_count: u64 = 0u64, dir_count: u64, error_count: u64, excluded_count: u64,
 }

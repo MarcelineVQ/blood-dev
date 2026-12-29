@@ -1,0 +1,10 @@
+/// `standin.glibc`: the system's C library as the reference the stand-ins are tested against.
+/// For tests only: no tool depends on it.
+Package {
+    name: "standin.glibc"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Clock, .Fs]
+    test_deps: [Dep { name: "standin", caps: [.Env, .Clock, .Fs] }, Dep { name: "verify" }]
+    ffi: Ffi { symbols: ["setlocale", "fnmatch", "wcwidth", "strcoll"] }
+}
