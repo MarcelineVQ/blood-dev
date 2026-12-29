@@ -1,0 +1,236 @@
+/// `[...]` in a [[Regex]], as glibc's `parse_bracket_exp` reads it.
+namespace standin
+
+enum ReElem { Byte(u8), Char(u32), Name(std.bytes.Bytes), Equal(std.bytes.Bytes), Class(std.bytes.Bytes) }
+
+priv fn re_set() -> ReSet { ReSet { bits: [0; 8], chars: [], ranges: [], names: [], equal: [], classes: 0, not: false } }
+
+@inline
+priv fn re_has(bits: [u32; 8], b: u8) -> bool { (bits[(b >> 5).to_u64()] >> (b & 31).to_u32()) & 1 == 1 }
+@inline
+fn ReSet.has(s: ReSet, b: u8) -> bool { re_has(s.bits, b) }
+fn ReSet.add(mut s: ReSet, b: u8) { s.bits[(b >> 5).to_u64()] |= 1u32 << (b & 31).to_u32() }
+
+/// Turns `[^` around and leaves only bytes that are characters by themselves.
+fn ReTree.finish_bits(r: ReTree, mut s: ReSet) needs { Chars } {
+    for i in 0..256 {
+        let b: u8 = i.to_u8()
+        let on: bool = re_has(s.bits, b) != s.not
+        if on && r.letters.wide && r.letters.wide_of(b) == NO_CHAR { on = false }
+        if on { s.add(b) } else { s.bits[i >> 5] &= ~(1u32 << (i & 31).to_u32()) }
+    }
+}
+
+/// `\w` and `\s`: a class and one more byte.
+fn ReTree.class_tree(mut r: ReTree, class: u32, more: u8, not: bool) -> u32 needs { Chars } {
+    let s: ReSet = re_set()
+    s.not = not
+    s.classes = class
+    for i in 0..256 { if (r.letters.byte_classes(i.to_u8()) & class) != 0 { s.add(i.to_u8()) } }
+    s.add(more)
+    r.finish_bits(mut s)
+    r.sets.push(move s)
+    let at: u32 = (r.sets.len() - 1).to_u32()
+    let one: u32 = r.node(ReToken { kind: RE_SIMPLE, val: at }, RE_NONE, RE_NONE)
+    if !r.letters.wide { return one }
+    let two: u32 = r.node(ReToken { kind: RE_COMPLEX, val: at }, RE_NONE, RE_NONE)
+    r.join(RE_ALT, one, two)
+}
+
+/// The token of a list at `r.at`.
+fn ReTree.peek_list(r: ReTree) -> (ReToken, u64) {
+    let p: ReText = r.p
+    let n: u64 = p.b.len()
+    if r.at >= n { return (ReToken { kind: RE_END, val: 0 }, 0) }
+    let c: u8 = p.b[r.at]
+    let t: ReToken = ReToken { kind: RE_CHAR, val: c.to_u32() }
+    if r.letters.wide && p.len[r.at] == 0 { return (t, 1) }
+    if c == '[' {
+        let d: u8 = if r.at + 1 < n { p.b[r.at + 1] } else { 0 }
+        let kind: u8 = if d == '.' { RE_LIST_NAME } else if d == '=' { RE_LIST_EQUAL } else if d == ':' { RE_LIST_CLASS } else { return (t, 1) }
+        return (ReToken { kind, val: d.to_u32() }, 2)
+    }
+    if c == ']' { t.kind = RE_LIST_CLOSE }
+    if c == '^' { t.kind = RE_LIST_NOT }
+    if c == '-' { t.kind = RE_LIST_RANGE }
+    (t, 1)
+}
+
+fn ReTree.element(mut r: ReTree, t: ReToken, len: u64, hyphen: bool) -> ReElem fails { RegexError } {
+    let n: u64 = r.p.b.len()
+    // Even inside a character glibc takes what is left of it for one.
+    let size: u64 = 1
+    if r.letters.wide { while r.at + size < n && r.p.len[r.at + size] == 0 { size += 1 } }
+    if size > 1 {
+        let c: u32 = if r.p.len[r.at] == 0 { NO_CHAR } else { r.p.code[r.at] }
+        r.at += size
+        return .Char(c)
+    }
+    r.at += len
+    if t.kind == RE_LIST_NAME || t.kind == RE_LIST_CLASS || t.kind == RE_LIST_EQUAL {
+        let open: str = "Unmatched [, [^, [:, [., or [="
+        if r.at >= n { fail re_fail(open) }
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            if name.len() >= 32 { fail re_fail(open) }
+            let c: u8 = if t.kind == RE_LIST_CLASS && r.p.raw[r.at] < 128 { r.p.raw[r.at] } else { r.p.b[r.at] }
+            r.at += 1
+            // A Turkish capital of `i` is longer than the `i` in the name.
+            if t.kind == RE_LIST_CLASS && c < 128 { while r.at < n && r.p.len[r.at] == 0 { r.at += 1 } }
+            if r.at >= n { fail re_fail(open) }
+            if c.to_u32() == t.val && r.p.b[r.at] == ']' { break }
+            name.push_byte(c)
+        }
+        r.at += 1
+        // C text ends at a zero byte.
+        let z: u64 = std.bytes.find_byte(name.view_of(), 0, name.len(), 0)
+        let cut: std.bytes.Bytes = bytes_of(name.view_of()[0..z])
+        return if t.kind == RE_LIST_NAME { .Name(cut) } else if t.kind == RE_LIST_EQUAL { .Equal(cut) } else { .Class(cut) }
+    }
+    if t.kind == RE_LIST_RANGE && !hyphen {
+        let (u, _) = r.peek_list()
+        if u.kind != RE_LIST_CLOSE { fail re_fail("Invalid range end") }
+    }
+    .Byte(t.val.to_u8())
+}
+
+/// What the language calls `name`: its bytes and its place in the order.
+fn Letters.symbol(l: Letters, name: [u8], by_bytes: bool) -> Option<(std.bytes.Bytes, u32)> {
+    let table: [u8] = l.collate.from(14)
+    let extra: [u8] = l.collate.from(15)
+    for e in 0..l.collate.word(13).to_u64() {
+        if word_at(table, 8 * e) == 0 { continue }
+        let i: u64 = word_at(table, 8 * e + 4).to_u64()
+        i += 1 + at_or_zero(extra, i).to_u64()
+        let n: u64 = at_or_zero(extra, i).to_u64()
+        if n != name.len || i + 1 + n > extra.len || !std.bytes.eq(extra[i + 1..i + 1 + n], name) { continue }
+        let at: u64 = ((i + 1 + n + 3) & ~3) + 4
+        let _ = by_bytes
+        return .Some((bytes_of(name), word_at(extra, at + 4 * (1 + word_at(extra, at).to_u64()))))
+    }
+    .None
+}
+
+fn Letters.rank(l: Letters, c: u32) -> u32 { if c == NO_CHAR { NO_CHAR } else { l.collate.lookup32(17, c) ?? NO_CHAR } }
+
+fn ReTree.edge(r: ReTree, e: ReElem) -> u32 needs { Chars } fails { RegexError } {
+    let ruled: bool = r.letters.collate.word(0) != 0
+    match e {
+        .Byte(b) => if ruled { r.letters.rank(r.letters.wide_of(b)) } else { b.to_u32() },
+        .Char(c) => if ruled { r.letters.rank(c) } else { NO_CHAR },
+        .Name(n) => {
+            if ruled { if r.letters.symbol(n.view_of(), true) is .Some((_, place)) { return place } }
+            if n.len() != 1 { NO_CHAR } else if ruled { at_or_zero(r.letters.collate.from(16), n.byte(0).to_u64()).to_u32() } else { n.byte(0).to_u32() }
+        },
+        _ => fail re_fail("Invalid range end"),
+    }
+}
+
+priv fn re_same_weights(o: Order, a: i32, b: i32) -> bool {
+    if a >> 24 != b >> 24 { return false }
+    let x: u64 = (a & 0xffffff).to_u64()
+    let y: u64 = (b & 0xffffff).to_u64()
+    let n: u64 = at_or_zero(o.weights, x).to_u64()
+    if n != at_or_zero(o.weights, y).to_u64() { return false }
+    for k in 1..n + 1 { if at_or_zero(o.weights, x + k) != at_or_zero(o.weights, y + k) { return false } }
+    true
+}
+
+fn ReTree.list(mut r: ReTree) -> u32 needs { Chars } fails { RegexError } {
+    let ruled: bool = r.letters.collate.word(0) != 0
+    let open: str = "Unmatched [, [^, [:, [., or [="
+    let s: ReSet = re_set()
+    let (t, len) = r.peek_list()
+    if t.kind == RE_END { fail re_fail("Invalid regular expression") }
+    if t.kind == RE_LIST_NOT {
+        s.not = true
+        if r.opt.lines { s.add('\n') }
+        r.at += len
+        let (u, n) = r.peek_list()
+        t = u
+        len = n
+        if t.kind == RE_END { fail re_fail("Invalid regular expression") }
+    }
+    if t.kind == RE_LIST_CLOSE { t.kind = RE_CHAR }
+    let first: bool = true
+    loop {
+        let e: ReElem = r.element(t, len, first)?
+        first = false
+        let (u, n) = r.peek_list()
+        t = u
+        len = n
+        let range: bool = false
+        if !(e is .Class(_)) && !(e is .Equal(_)) {
+            if t.kind == RE_END { fail re_fail(open) }
+            if t.kind == RE_LIST_RANGE {
+                r.at += len
+                let (v, m) = r.peek_list()
+                if v.kind == RE_END { fail re_fail(open) }
+                if v.kind == RE_LIST_CLOSE { r.at -= len; t.kind = RE_CHAR }
+                else {
+                    range = true
+                    let to: ReElem = r.element(v, m, true)?
+                    let (w, k) = r.peek_list()
+                    t = w
+                    len = k
+                    if (to is .Class(_)) || (to is .Equal(_)) { fail re_fail("Invalid range end") }
+                    let lo: u32 = r.edge(e)?
+                    let hi: u32 = r.edge(to)?
+                    if lo == NO_CHAR || hi == NO_CHAR { fail re_fail("Invalid collation character") }
+                    if lo > hi { fail re_fail("Invalid range end") }
+                    if ruled || r.letters.wide { s.ranges.push((lo, hi)) }
+                    for i in 0..256 {
+                        let b: u8 = i.to_u8()
+                        let here: u32 = if ruled { r.letters.rank(r.letters.wide_of(b)) } else { i.to_u32() }
+                        if lo <= here && here <= hi { s.add(b) }
+                    }
+                }
+            }
+        }
+        if !range {
+            match e {
+                .Byte(b) => s.add(b),
+                .Char(c) => s.chars.push(c),
+                .Class(name) => {
+                    let bit: u32 = 0
+                    for k in 0..CLASS_NAMES.len() { if std.bytes.eq(name.view_of(), CLASS_NAMES[k]) { bit = 1u32 << k.to_u32() } }
+                    if bit == 0 { fail re_fail("Invalid character class name") }
+                    if r.opt.ignore_case && (bit == 8 || bit == 16) { bit = 1 }
+                    s.classes |= bit
+                    for i in 0..256 { if (r.letters.byte_classes(i.to_u8()) & bit) != 0 { s.add(i.to_u8()) } }
+                },
+                .Name(name) => {
+                    let known: bool = false
+                    if ruled { if r.letters.symbol(name.view_of(), true) is .Some((bytes, _)) { s.names.push(bytes); known = true } }
+                    if !known { if name.len() == 1 { s.add(name.byte(0)) } else { fail re_fail("Invalid collation character") } }
+                },
+                .Equal(name) => if ruled {
+                    let at: u64 = 0
+                    let one: i32 = if name.len() == 0 { 0 } else { next_letter(r.letters.order, name.view_of(), mut at) }
+                    if one == 0 || at != name.len() { fail re_fail("Invalid collation character") }
+                    for i in 0..256 {
+                        let b: [u8; 1] = [i.to_u8()]
+                        let k: u64 = 0
+                        let two: i32 = next_letter(r.letters.order, b, mut k)
+                        if two != 0 && re_same_weights(r.letters.order, one, two) { s.add(i.to_u8()) }
+                    }
+                    s.equal.push(one)
+                } else { if name.len() != 1 { fail re_fail("Invalid collation character") }; s.add(name.byte(0)) },
+            }
+        }
+        if t.kind == RE_END { fail re_fail(open) }
+        if t.kind == RE_LIST_CLOSE { break }
+    }
+    r.at += len
+    r.finish_bits(mut s)
+    let any: bool = false
+    for w in s.bits { if w != 0 { any = true } }
+    let complex: bool = s.chars.len() > 0 || s.names.len() > 0 || s.equal.len() > 0 || s.ranges.len() > 0 || (r.letters.wide && (s.classes != 0 || s.not))
+    r.sets.push(move s)
+    let at: u32 = (r.sets.len() - 1).to_u32()
+    if !complex { return r.node(ReToken { kind: RE_SIMPLE, val: at }, RE_NONE, RE_NONE) }
+    let long: u32 = r.node(ReToken { kind: RE_COMPLEX, val: at }, RE_NONE, RE_NONE)
+    if !any { return long }
+    let short: u32 = r.node(ReToken { kind: RE_SIMPLE, val: at }, RE_NONE, RE_NONE)
+    r.join(RE_ALT, short, long)
+}

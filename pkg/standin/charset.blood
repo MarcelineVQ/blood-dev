@@ -1,0 +1,146 @@
+/// The character set text is in. UTF-8 is read here; any other set is read by the C library, whose
+/// own tables are the only ones there are for them.
+namespace standin
+
+@derive(std.Eq, Copy)
+pub enum Charset {
+    /// The C locale: a character is a byte, and only ASCII can be shown.
+    Ascii,
+    Utf8,
+    /// A set the C library reads, for the locale of this process.
+    System,
+}
+
+shareable extern service Chars {
+    priv fn setlocale(category: i32, @ptr name: [u8]) -> Option<std.ffi.Ptr<u8>> = "setlocale"
+    priv fn mbrtowc(mut c: u32, s: [u8], mut state: ShiftState) -> u64 = "mbrtowc"
+    priv fn longest() -> u64 = "__ctype_get_mb_cur_max"
+    priv fn btowc(b: i32) -> u32 = "btowc"
+    priv fn isprint(b: i32) -> i32 = "isprint"
+    priv fn isspace(b: i32) -> i32 = "isspace"
+    priv fn iswprint(c: u32) -> i32 = "iswprint"
+    priv fn iswspace(c: u32) -> i32 = "iswspace"
+    priv fn toupper(b: i32) -> i32 = "toupper"
+    priv fn tolower(b: i32) -> i32 = "tolower"
+    priv fn fnmatch(@ptr pattern: [u8], @ptr text: [u8], flags: i32) -> i32 = "fnmatch"
+    priv fn wcwidth(c: u32) -> i32 = "wcwidth"
+    priv fn iswcntrl(c: u32) -> i32 = "iswcntrl"
+    priv fn wcrtomb(@ptr mut out: [u8], c: u32, mut state: ShiftState) -> u64 = "wcrtomb"
+    priv fn was_closed(fd: i32) -> i32 = "standin_was_closed"
+}
+
+/// C's `mbstate_t`.
+@derive(Copy)
+@repr(C)
+priv struct ShiftState { priv a: u32 = 0, priv b: u32 = 0 }
+
+/// The set that `ctype`, the `LC_CTYPE` data in force, is for.
+pub fn charset_of(ctype: Data) -> Charset {
+    if ctype.is_empty() { .Ascii } else if std.bytes.eq(ctype.text(14), b"UTF-8") { .Utf8 } else { .System }
+}
+
+/// The set this process's environment asks for. Has the C library read the locale when it is needed.
+pub fn charset() -> Charset needs { std.sys.Env, std.sys.Fs, Chars } {
+    let found: Vec<Place> = places()
+    let map: std.ReadMap = found[LC_CTYPE].map()
+    let set: Charset = charset_of(found[LC_CTYPE].data(map.view_of()))
+    close_map(move map)
+    if set is .System { use_system_chars() }
+    set
+}
+
+priv fn use_system_chars() needs { Chars } {
+    let _types: Option<std.ffi.Ptr<u8>> = Chars.setlocale(0, b"\0")
+    // The order that ranges in patterns go by.
+    let _order: Option<std.ffi.Ptr<u8>> = Chars.setlocale(3, b"\0")
+}
+
+/// A character of a `System` set: its bytes and its number there, or why there is none.
+@derive(Copy)
+pub enum Read { Char { len: u64, code: u32 }, Bad, Cut }
+
+/// The character of a `System` set that starts at `s[at]`; `Cut` when `s` ends inside it.
+pub fn read_char(s: [u8], at: u64) -> Read needs { Chars } {
+    let c: u32 = 0
+    let state: ShiftState = ShiftState {}
+    let n: u64 = Chars.mbrtowc(mut c, s[at..s.len], mut state)
+    if n == std.u64.MAX { .Bad } else if n == std.u64.MAX - 1 { .Cut } else { .Char { len: std.num.max(n, 1), code: c } }
+}
+
+/// Whether every character of the `System` set is one byte.
+pub fn one_byte() -> bool needs { Chars } { Chars.longest() == 1 }
+pub fn byte_prints(b: u8) -> bool needs { Chars } { Chars.isprint(b.to_i32()) != 0 }
+pub fn byte_spaces(b: u8) -> bool needs { Chars } { Chars.isspace(b.to_i32()) != 0 || hard_space(Chars.btowc(b.to_i32())) }
+pub fn char_prints(c: u32) -> bool needs { Chars } { Chars.iswprint(c) != 0 }
+pub fn char_spaces(c: u32) -> bool needs { Chars } { Chars.iswspace(c) != 0 || hard_space(c) }
+/// Whether standard input was closed when the program started (`<&-`).
+pub fn no_stdin() -> bool needs { Chars } { Chars.was_closed(0) != 0 }
+/// The same for standard output.
+pub fn no_stdout() -> bool needs { Chars } { Chars.was_closed(1) != 0 }
+/// Columns of `s` as gnulib's `mbsnwidth` counts them: tabs and controls none, what else cannot be shown one.
+pub fn text_columns(s: [u8]) -> u64 needs { Chars } {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        match read_char(s, i) {
+            .Bad => { n += 1; i += 1 },
+            .Cut => { return n + 1 },
+            .Char { len, code } => {
+                let w: i32 = Chars.wcwidth(code)
+                if w >= 0 { n += w.to_u64() } else if Chars.iswcntrl(code) == 0 { n += 1 }
+                i += len
+            },
+        }
+    }
+    n
+}
+/// Columns on the screen, or -1 for what has none.
+pub fn char_columns(c: u32) -> i32 needs { Chars } { Chars.wcwidth(c) }
+
+/// The spaces that hold words together, which GNU's `wc` splits at all the same.
+priv fn hard_space(c: u32) -> bool { c == 0xA0 || c == 0x2007 || c == 0x202F || c == 0x2060 }
+
+/// Bytes in a message kept as text: what is not UTF-8 travels as the last 128 characters there are,
+/// and [[Quoted]] writes it out as the bytes it was.
+pub fn held(s: [u8]) -> str {
+    let i: u64 = 0
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    while i < s.len {
+        if utf8_at(s, i) is .Some((c, n)) && c < HELD { out.push_bytes(s[i..i + n]); i += n }
+        else { out.push_str(std.text.from_scalar(HELD + (s[i] & 127).to_u32())); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The UTF-8 character at `s[i]` and its length.
+pub fn utf8_at(s: [u8], i: u64) -> Option<(u32, u64)> {
+    let a: u8 = s[i]
+    if a < 128 { return .Some((a.to_u32(), 1)) }
+    let n: u64 = if a < 0xE0 { 2 } else if a < 0xF0 { 3 } else { 4 }
+    if i + n > s.len || !std.bytes.is_valid_utf8(s[i..i + n]) { return .None }
+    let c: u32 = a.to_u32() & (127u32 >> n.to_u32())
+    for k in 1..n { c = c << 6 | (s[i + k] & 63).to_u32() }
+    .Some((c, n))
+}
+
+/// `fnmatch(3)` in a `System` set. Neither text has a zero byte.
+pub fn system_match(pattern: [u8], text: [u8]) -> bool needs { Chars } {
+    let p: Vec<u8> = pattern.to_vec()
+    p.push(0)
+    let t: Vec<u8> = text.to_vec()
+    t.push(0)
+    Chars.fnmatch(p.view_of(), t.view_of(), 0) == 0
+}
+
+priv const HELD: u32 = 0x10FF80
+
+priv fn let_go(s: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1)
+    for c: u32 in s.chars() { if c >= HELD { out.push_byte((c - HELD).to_u8() | 128) } else { out.push_str(std.text.from_scalar(c)) } }
+    out
+}
+
+test "bytes that are no text pass through a message unchanged" {
+    for s in [std.bytes.of_str("é日🚀\u{10ffff}"), std.bytes.of_str("")] { assert std.bytes.eq(let_go(held(s)).view_of(), s) }
+    assert std.bytes.eq(let_go(held(b"a\xff\xfeb\xc6")).view_of(), b"a\xff\xfeb\xc6")
+}

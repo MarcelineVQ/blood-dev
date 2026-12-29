@@ -1,0 +1,268 @@
+/// The middle of [[Regex]]: the tree into nodes with arrows, as glibc's `analyze` does it. The order
+/// of the nodes matters: it decides which way a group goes when there are several.
+namespace standin
+
+@derive(Copy)
+struct ReNode {
+    priv kind: u8,
+    priv val: u32,
+    /// What has to be before and after.
+    priv need: u32 = 0,
+    priv word: bool = false,
+    priv optional: bool = false,
+    /// A copy, of a repeated part or to carry `need`, and then what of.
+    priv twin: bool = false,
+    priv of: u32 = RE_NONE,
+    /// The node after this one took a character.
+    priv next: u32 = RE_NONE,
+    /// The nodes reached without one, the lower first.
+    priv one: u32 = RE_NONE,
+    priv two: u32 = RE_NONE,
+}
+
+struct ReGraph {
+    priv n: Vec<ReNode>,
+    /// All nodes reached without taking a character, sorted.
+    priv near: Vec<Vec<u32>>,
+    /// 0 not known yet, 1 being worked out, 2 known.
+    priv state: Vec<u8>,
+    priv start: u32,
+    priv groups: Vec<u32>,
+    priv used: u32,
+    priv plural: bool,
+}
+
+priv fn re_goes(k: u8) -> bool { k >= RE_OPEN && k <= RE_ANCHOR }
+
+/// `((a))`: the inner group is the outer one.
+fn ReTree.merge_groups(mut r: ReTree, root: u32) -> Vec<u32> {
+    let map: Vec<u32> = []
+    for i in 0..r.groups { map.push(i.to_u32()) }
+    let todo: Vec<u32> = [root]
+    r.used = 0
+    while todo.len() > 0 {
+        let n: u32 = todo.pop() ?? 0
+        let t: ReToken = r.tok[n]
+        if t.kind == RE_BACK {
+            r.tok[n].val = map[t.val]
+            r.used |= 1u32 << map[t.val]
+        } else if t.kind == RE_SUBEXP && r.left[n] != RE_NONE && r.tok[r.left[n]].kind == RE_SUBEXP {
+            let inner: u32 = r.left[n]
+            let g: u32 = r.tok[inner].val
+            r.left[n] = r.left[inner]
+            map[g] = map[t.val]
+            if g < 32 { r.used &= ~(1u32 << g) }
+        }
+        if r.right[n] != RE_NONE { todo.push(r.right[n]) }
+        if r.left[n] != RE_NONE { todo.push(r.left[n]) }
+    }
+    map
+}
+
+/// Whether the search can go byte by byte though the text is UTF-8.
+fn ReTree.by_bytes(r: ReTree, root: u32) -> bool {
+    if !(r.letters.set is .Utf8) || r.opt.ignore_case { return false }
+    for n in r.postorder(root) {
+        let t: ReToken = r.tok[n]
+        if t.kind == RE_COMPLEX || (t.kind == RE_ANCHOR && (t.val & 15) != 0) { return false }
+        if t.kind == RE_SIMPLE { for i in 4..8 { if r.sets[t.val].bits[i] != 0 { return false } } }
+    }
+    true
+}
+
+/// Groups become marks at both ends, or nothing when nobody asks for them.
+fn ReTree.lower(mut r: ReTree, root: u32, bytes: bool, l: Letters) -> u32 needs { Chars } {
+    let new: Map<u32, u32> = Map.new()
+    let last: u32 = RE_NONE
+    for n in r.postorder(root) {
+        let left: u32 = if r.left[n] == RE_NONE { RE_NONE } else { new.lookup(r.left[n]) ?? RE_NONE }
+        let right: u32 = if r.right[n] == RE_NONE { RE_NONE } else { new.lookup(r.right[n]) ?? RE_NONE }
+        let t: ReToken = r.tok[n]
+        if t.kind == RE_SUBEXP {
+            if !r.opt.groups && left != RE_NONE && (t.val >= 32 || (r.used >> t.val) & 1 == 0) { last = left }
+            else {
+                let open: u32 = r.join(RE_OPEN, RE_NONE, RE_NONE)
+                let close: u32 = r.join(RE_CLOSE, RE_NONE, RE_NONE)
+                for m in [open, close] { r.tok[m].val = t.val; r.tok[m].optional = t.optional }
+                last = r.join(RE_CONCAT, open, if left == RE_NONE { close } else { r.join(RE_CONCAT, left, close) })
+            }
+        } else if t.kind == RE_LETTER && (bytes || r.backs > 0) {
+            let c: std.bytes.Bytes = std.bytes.Bytes.new()
+            l.push(mut c, t.val)
+            last = r.node(ReToken { kind: RE_CHAR, val: c.byte(0).to_u32(), word: t.word }, RE_NONE, RE_NONE)
+            r.tok[last].twin = t.twin
+            for i in 1..c.len() {
+                let more: u32 = r.node(ReToken { kind: RE_CHAR, val: c.byte(i).to_u32() }, RE_NONE, RE_NONE)
+                r.tok[more].twin = t.twin
+                last = r.join(RE_CONCAT, last, more)
+            }
+        } else {
+            last = r.node(t, left, right)
+            r.tok[last].optional = t.optional
+            r.tok[last].twin = t.twin
+            if t.kind == RE_PERIOD && bytes { r.tok[last].kind = RE_UTF8_PERIOD }
+        }
+        new.insert(n, last)
+    }
+    last
+}
+
+fn ReNode.goes_to(mut n: ReNode, to: u32) {
+    if n.one == RE_NONE { n.one = to } else if to < n.one { n.two = n.one; n.one = to } else if to != n.one { n.two = to }
+}
+
+fn ReTree.graph(r: ReTree, root: u32, groups: Vec<u32>) -> ReGraph {
+    let g: ReGraph = ReGraph { n: [], near: [], state: [], start: 0, groups: groups.clone(), used: r.used, plural: false }
+    let order: Vec<u32> = r.postorder(root)
+    // Of each node of the tree: where it begins in the graph, and where the way goes on after it.
+    let first: Map<u32, u32> = Map.new()
+    let after: Map<u32, u32> = Map.new()
+    let at: Map<u32, u32> = Map.new()
+    for t in order {
+        let k: ReToken = r.tok[t]
+        if k.kind == RE_CONCAT { first.insert(t, first.lookup(r.left[t]) ?? 0); continue }
+        let i: u32 = g.n.len().to_u32()
+        first.insert(t, i)
+        at.insert(t, i)
+        g.n.push(ReNode { kind: k.kind, val: k.val, need: if k.kind == RE_ANCHOR { k.val } else { 0 }, word: k.word, optional: k.optional, twin: k.twin })
+    }
+    let i: u64 = order.len()
+    while i > 0 {
+        i -= 1
+        let t: u32 = order[i]
+        let next: u32 = after.lookup(t) ?? RE_NONE
+        let (left, right): (u32, u32) = (r.left[t], r.right[t])
+        let me: u32 = at.lookup(t) ?? RE_NONE
+        match r.tok[t].kind {
+            RE_CONCAT => { after.insert(left, first.lookup(right) ?? 0); after.insert(right, next) },
+            RE_STAR => after.insert(left, me),
+            _ => { if left != RE_NONE { after.insert(left, next) }; if right != RE_NONE { after.insert(right, next) } },
+        }
+        match r.tok[t].kind {
+            RE_CONCAT | RE_END => {},
+            RE_STAR | RE_ALT => {
+                g.plural = true
+                g.n[me].goes_to(if left != RE_NONE { first.lookup(left) ?? 0 } else { next })
+                g.n[me].goes_to(if right != RE_NONE { first.lookup(right) ?? 0 } else { next })
+            },
+            RE_ANCHOR | RE_OPEN | RE_CLOSE => { g.n[me].one = next },
+            RE_BACK => { g.n[me].next = next; g.n[me].one = next },
+            _ => { g.n[me].next = next },
+        }
+    }
+    g.start = first.lookup(root) ?? 0
+    g.reach_all()
+    g
+}
+
+priv fn re_union(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i] < b[j]) { out.push(a[i]); i += 1 }
+        else { if i < a.len() && a[i] == b[j] { i += 1 }; out.push(b[j]); j += 1 }
+    }
+    out
+}
+
+fn ReGraph.grow(mut g: ReGraph) { while g.near.len() < g.n.len() { g.near.push([]); g.state.push(0) } }
+
+fn ReGraph.reach_all(mut g: ReGraph) {
+    loop {
+        let missing: bool = false
+        let i: u64 = 0
+        while i < g.n.len() {
+            g.grow()
+            if g.state[i] == 0 { let _set: Vec<u32> = g.reach(i.to_u32(), true); if g.state[i] == 0 { missing = true } }
+            i += 1
+        }
+        if !missing { return }
+    }
+}
+
+/// glibc's `calc_eclosure_iter`.
+fn ReGraph.reach(mut g: ReGraph, node: u32, root: bool) -> Vec<u32> {
+    let part: bool = false
+    let set: Vec<u32> = [node]
+    g.state[node] = 1
+    let n: ReNode = g.n[node]
+    if n.need != 0 && n.one != RE_NONE && !g.n[n.one].twin { g.carry(node, node, node, n.need); g.grow(); n = g.n[node] }
+    if re_goes(n.kind) {
+        for to in [n.one, n.two] {
+            if to == RE_NONE { continue }
+            if g.state[to] == 1 { part = true; continue }
+            if g.state[to] == 2 { set = re_union(set, g.near[to]) }
+            else {
+                let more: Vec<u32> = g.reach(to, false)
+                set = re_union(set, more)
+                if g.state[to] == 0 { part = true }
+            }
+        }
+    }
+    if part && !root { g.state[node] = 0 } else { g.state[node] = 2; g.near[node] = set.clone() }
+    set
+}
+
+fn ReGraph.twin(mut g: ReGraph, of: u32, need: u32) -> u32 {
+    let n: ReNode = g.n[of]
+    n.need |= need
+    n.twin = true
+    n.of = of
+    // glibc gives the copy no arrows of its own yet.
+    n.next = RE_NONE
+    n.one = RE_NONE
+    n.two = RE_NONE
+    g.n.push(n)
+    (g.n.len() - 1).to_u32()
+}
+
+/// glibc's `duplicate_node_closure`: what follows an anchor is copied, and the copies carry the anchor's needs.
+fn ReGraph.carry(mut g: ReGraph, top: u32, top_twin: u32, root: u32, first_need: u32) {
+    let need: u32 = first_need
+    let from: u32 = top
+    let twin: u32 = top_twin
+    loop {
+        let n: ReNode = g.n[from]
+        let to: u32 = RE_NONE
+        let made: u32 = RE_NONE
+        if n.kind == RE_BACK {
+            to = n.next
+            g.n[twin].one = RE_NONE
+            g.n[twin].two = RE_NONE
+            made = g.twin(to, need)
+            g.n[twin].next = n.next
+            g.n[twin].one = made
+        } else if n.one == RE_NONE {
+            g.n[twin].next = n.next
+            return
+        } else if n.two == RE_NONE {
+            to = n.one
+            g.n[twin].one = RE_NONE
+            if from == root && twin != from { g.n[twin].one = to; return }
+            need |= n.need
+            made = g.twin(to, need)
+            g.n[twin].one = made
+        } else {
+            to = n.one
+            g.n[twin].one = RE_NONE
+            g.n[twin].two = RE_NONE
+            made = RE_NONE
+            let i: u64 = g.n.len() - 1
+            while i > 0 && g.n[i].twin {
+                if g.n[i].of == to && g.n[i].need == need { made = i.to_u32(); break }
+                i -= 1
+            }
+            if made == RE_NONE {
+                made = g.twin(to, need)
+                g.n[twin].goes_to(made)
+                g.carry(to, made, root, need)
+            } else { g.n[twin].goes_to(made) }
+            to = n.two
+            made = g.twin(to, need)
+            g.n[twin].goes_to(made)
+        }
+        from = to
+        twin = made
+    }
+}

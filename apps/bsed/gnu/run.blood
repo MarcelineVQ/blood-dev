@@ -1,0 +1,671 @@
+/// GNU `sed` at work: the commands on every line, as its `execute.c` runs them.
+namespace bsed
+
+/// The pattern space or the hold space: the text from `at` on.
+struct GnuLine {
+    priv b: std.bytes.Bytes,
+    priv at: u64 = 0,
+    /// The line had its newline.
+    priv ended: bool = true,
+    /// Nothing was ever kept here; GNU sets such a line up anew when it is next cleared.
+    priv unused: bool = true,
+}
+
+priv fn gnu_line() -> GnuLine { GnuLine { b: std.bytes.Bytes.new() } }
+@inline
+fn GnuLine.text(n: GnuLine) -> [u8] { n.b.view_of()[n.at..n.b.len()] }
+@inline
+fn GnuLine.push(mut n: GnuLine, d: [u8]) { if d.len > 0 { n.b.push_bytes(d); n.unused = false } }
+@inline
+fn GnuLine.clear(mut n: GnuLine) { n.b.clear(); n.at = 0 }
+fn GnuLine.reset(mut n: GnuLine) { n.clear(); if n.unused { n.ended = true; n.unused = false } }
+fn GnuLine.first_end(n: GnuLine, sep: u8) -> Option<u64> {
+    let t: [u8] = n.text()
+    let i: u64 = std.bytes.find_byte(t, 0, t.len, sep)
+    if i < t.len { .Some(i) } else { .None }
+}
+
+/// What to write when the line is done: text, or a file of that name.
+enum GnuLater { Text(std.bytes.Bytes), File(std.bytes.Bytes) }
+
+// The state of a command with two addresses.
+priv const RANGE_OFF: u8 = 0
+priv const RANGE_ON: u8 = 1
+priv const RANGE_OVER: u8 = 2
+
+struct GnuRun {
+    priv f: GnuFiles,
+    priv s: GnuScript,
+    priv line: GnuLine,
+    priv made: GnuLine,
+    priv hold: GnuLine,
+    priv later: Vec<GnuLater>,
+    /// For `t`.
+    priv changed: bool,
+    /// Per command: whether its range is on, and the line a `+N` or `~N` ends at.
+    priv range: Vec<u8>,
+    priv until: Vec<i64>,
+    /// The last match: the place of every group, and how many there is room for.
+    priv found: Vec<i64>,
+    priv room: u64,
+    priv last_re: u32,
+    // The input: standard input and the file that is open.
+    priv ins: Vec<GnuIn>,
+    /// Which of `ins` is read, or [[GNU_NONE]].
+    priv now: u64,
+    priv names: Vec<std.bytes.Bytes>,
+    priv next: u64,
+    priv name: std.bytes.Bytes,
+    priv number: i64,
+    priv fresh: bool,
+    priv bad: bool,
+    /// The new version of a file edited in place, until it has the file's name.
+    priv temp: std.bytes.Bytes,
+    priv stat: std.sys.CStat,
+    priv indent: u64,
+    /// The bytes `--debug` shows as they are.
+    priv plain: Vec<bool>,
+}
+
+fn GnuRun.new(move f: GnuFiles, move s: GnuScript, move stdin: GnuIn, move names: Vec<std.bytes.Bytes>) -> GnuRun {
+    let n: u64 = s.cmds.len()
+    GnuRun {
+        f, s, line: gnu_line(), made: gnu_line(), hold: gnu_line(), later: [], changed: false,
+        range: Vec.filled<u8>(n, RANGE_OFF), until: Vec.filled<i64>(n, 0), found: [], room: 1, last_re: GNU_LAST_RE,
+        ins: [stdin, gnu_in(b"", -1, GNU_BIG)], now: GNU_NONE, names, next: 0, name: std.bytes.Bytes.new(), number: 0, fresh: true, bad: false,
+        temp: std.bytes.Bytes.new(), stat: std.sys.stat_of(0, 0), indent: 0, plain: [],
+    }
+}
+
+/// Reads up to `len` random bytes' worth of a name, as `mkstemp` makes them.
+priv fn temp_name(dir: [u8], seed: u64) -> std.bytes.Bytes {
+    let set: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let m: std.bytes.Bytes = standin.bytes_of(dir)
+    m.push_str("/sed")
+    let v: u64 = seed
+    for _ in 0..6 { m.push_byte(set.byte(v % 62)); v /= 62 }
+    m
+}
+
+fn GnuRun.start_edit(mut r: GnuRun) needs { std.os.FdAtSys, std.sys.Fs, GnuSys } fails { GnuStop } {
+    let name: std.bytes.Bytes = r.name.clone()
+    if GnuSys.isatty(r.ins[1].fd) == 1 { fail r.f.panic([b"couldn't edit ", name.view_of(), b": is a terminal"]) }
+    let _ok: bool = try { let _ = std.os.FdAtSys.fstat(r.ins[1].fd, mut r.stat)?; true } catch { std.os.Errno { .. } => false }
+    if std.sys.stat_mode(r.stat) & 0o170000 != 0o100000 { fail r.f.panic([b"couldn't edit ", name.view_of(), b": not a regular file"]) }
+    let dir: [u8] = match std.bytes.rfind_byte(name.view_of(), '/') { .Some(k) => name.view_of()[0..k], .None => b"." }
+    let (pid, seed): (i32, u64) = std.sys.Fs.temp_seed(r.f.prog.to_str() ?? "sed")
+    let mix: u64 = std.u64.wrapping_add(seed, pid.to_u64())
+    loop {
+        // Every step changes all the letters.
+        mix = std.u64.wrapping_add(std.u64.wrapping_mul(mix, 6364136223846793005), 1442695040888963407)
+        let temp: std.bytes.Bytes = temp_name(dir, mix >> 16)
+        let why: std.os.Errno = gnu_errno(0)
+        let fd: i32 = try { gnu_open(temp.view_of(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 384)? } catch { e => { why = e; -1 } }
+        if fd >= 0 {
+            r.temp = temp.clone()
+            r.f.streams[STREAM_EDIT] = gnu_stream(temp.view_of(), fd, GNU_BLOCK)
+            r.f.outs[OUT_MAIN] = GnuOut { stream: STREAM_EDIT }
+            return
+        }
+        if why.code != 17 {
+            let asked: std.bytes.Bytes = standin.bytes_of(dir)
+            asked.push_str("/sedXXXXXX")
+            fail r.f.panic([b"couldn't open temporary file ", asked.view_of(), b": ", gnu_why(why)])
+        }
+    }
+}
+
+/// GNU's `open_next_file`.
+fn GnuRun.open_next(mut r: GnuRun) needs { std.os.FdAtSys, std.sys.Fs, GnuSys } fails { GnuStop } {
+    let name: std.bytes.Bytes = r.names[r.next].clone()
+    r.next += 1
+    let edit: bool = r.s.opt.backup.len() > 0
+    r.name = name.clone()
+    if !edit && std.bytes.eq(name.view_of(), b"-") { r.ins[0].eof = false; r.ins[0].error = 0; r.now = 0; return }
+    if r.s.opt.follow { r.name = follow_links(name.view_of(), r.f)? }
+    let fd: i32 = try { gnu_open(r.name.view_of(), std.os.O_RDONLY)? } catch {
+        e => {
+            let m: GnuStop = r.f.panic([b"can't read ", name.view_of(), b": ", gnu_why(e), b"\n"])
+            gnu_say(m.message.view_of())
+            r.bad = true
+            return
+        },
+    }
+    r.ins[1].name = r.name.clone()
+    r.ins[1].fd = fd
+    r.ins[1].pos = 0
+    r.ins[1].end = 0
+    r.ins[1].eof = false
+    r.ins[1].error = 0
+    r.now = 1
+    if edit { r.start_edit()? }
+}
+
+/// GNU's `closedown`: the file is read; an edited one takes its place.
+fn GnuRun.close_input(mut r: GnuRun) needs { std.os.FdAtSys, GnuSys } fails { GnuStop } {
+    let was: u64 = r.now
+    r.now = GNU_NONE
+    if was != 1 { return }
+    let fd: i32 = r.ins[1].fd
+    if r.temp.len() > 0 {
+        let out: i32 = r.f.streams[STREAM_EDIT].fd
+        keep_owner(fd, out, r.stat)
+        gnu_close(fd)
+        r.f.close_stream(STREAM_EDIT)?
+        if !std.bytes.eq(r.s.opt.backup.view_of(), b"*") {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            for c in r.s.opt.backup.view_of() { if c == '*' { b.push_bytes(r.name.view_of()) } else { b.push_byte(c) } }
+            r.move_file(r.name, b)?
+        }
+        r.move_file(r.temp, r.name)?
+        r.temp.clear()
+    } else { gnu_close(fd) }
+}
+
+fn GnuRun.move_file(r: GnuRun, from: std.bytes.Bytes, to: std.bytes.Bytes) needs { GnuSys } fails { GnuStop } {
+    try { let _ = GnuSys.rename(c_name(from.view_of()), c_name(to.view_of()))?; () } catch {
+        e => fail r.f.panic([b"cannot rename ", from.view_of(), b" to ", to.view_of(), b": ", gnu_why(e)]),
+    }
+}
+
+priv const ACL: [u8] = b"system.posix_acl_access\0"
+
+/// Gives the new file `to` the owner, permissions and access list of `from`.
+priv fn keep_owner(from: i32, to: i32, st: std.sys.CStat) needs { GnuSys } {
+    let (user, group): (u32, u32) = (std.sys.stat_uid(st), std.sys.stat_gid(st))
+    let _all: bool = try { let _ = GnuSys.fchown(to, user, group)?; true } catch { std.os.Errno { .. } => false }
+    if !_all { let _group: bool = try { let _ = GnuSys.fchown(to, std.u32.MAX, group)?; true } catch { std.os.Errno { .. } => false } }
+    let list: Vec<u8> = Vec.filled<u8>(GNU_BLOCK, 0)
+    let n: i64 = try { GnuSys.fgetxattr(from, ACL, mut list)? } catch { std.os.Errno { .. } => -1 }
+    // Without a list of its own the file must not keep one it got from the folder.
+    let _list: bool = try { let _ = if n > 0 { GnuSys.fsetxattr(to, ACL, list.view_of()[0..n.to_u64()], 0)? } else { GnuSys.fremovexattr(to, ACL)? }; true } catch { std.os.Errno { .. } => false }
+    let _mode: bool = try { let _ = GnuSys.fchmod(to, std.sys.stat_mode(st).to_u32() & 0o7777)?; true } catch { std.os.Errno { .. } => false }
+}
+
+fn GnuRun.reset_ranges(mut r: GnuRun) {
+    for i in 0..r.s.cmds.len() { let a: GnuAddr = r.s.cmds[i].a1; r.range[i] = if a.kind == .Line && a.line == 0 { RANGE_ON } else { RANGE_OFF } }
+}
+
+/// The next line of the input goes into the pattern space, after what is there if `more`. False at the end.
+fn GnuRun.read(mut r: GnuRun, more: bool) -> bool needs { std.os.FdAtSys, std.sys.Fs, GnuSys } fails { GnuStop } {
+    if r.later.len() > 0 { r.write_later()? }
+    r.changed = false
+    if !more { r.line.clear() }
+    r.line.ended = true
+    loop {
+        if r.now != GNU_NONE {
+            let got: GnuEnd = r.ins[r.now].line(r.s.opt.sep, mut r.line.b, r.f)?
+            if got != .None { r.line.ended = got == .Ended; r.line.unused = false; break }
+        }
+        r.close_input()?
+        if r.next >= r.names.len() { return false }
+        if r.fresh {
+            r.number = 0
+            r.hold.clear()
+            r.reset_ranges()
+            for i in 0..r.s.reads.len() { if r.s.reads[i].fd >= 0 { r.s.reads[i].rewind() } }
+            if r.s.opt.backup.len() > 0 { r.f.outs[OUT_MAIN].missing = false }
+            r.fresh = r.s.opt.separate
+        }
+        r.open_next()?
+    }
+    r.number += 1
+    true
+}
+
+/// Whether this is the last line, for `$`, `n` and `N`.
+fn GnuRun.at_last(mut r: GnuRun) -> bool needs { std.os.FdAtSys, std.sys.Fs, GnuSys } fails { GnuStop } {
+    if r.now != GNU_NONE && !r.ins[r.now].at_end() { return false }
+    if r.s.opt.separate { return true }
+    loop {
+        r.close_input()?
+        if r.next >= r.names.len() { return true }
+        r.open_next()?
+        if r.now != GNU_NONE && !r.ins[r.now].at_end() { return false }
+    }
+}
+
+/// Writes what `a`, `r` and `R` have put off.
+fn GnuRun.write_later(mut r: GnuRun) needs { std.os.FdAtSys, GnuSys } fails { GnuStop } {
+    r.f.end_line(OUT_MAIN)?
+    for i in 0..r.later.len() {
+        match r.later[i] { .Text(t) => r.f.write(OUT_MAIN, t.view_of())?, .File(name) => copy_file(mut r.f, name.view_of())? }
+    }
+    r.later.clear()
+    r.f.flush(OUT_MAIN)?
+}
+
+/// The file `name` as it is; one that cannot be opened counts as empty.
+priv fn copy_file(mut f: GnuFiles, name: [u8]) needs { std.os.FdAtSys, GnuSys } fails { GnuStop } {
+    let fd: i32 = try { gnu_open(name, std.os.O_RDONLY)? } catch { std.os.Errno { .. } => return }
+    let r: GnuIn = gnu_in(name, fd, 8192)
+    while r.fill() { f.write(OUT_MAIN, r.buf.view_of()[0..r.end])? }
+    gnu_close(fd)
+    if r.error != 0 { fail f.panic([b"read error on ", name, b": ", gnu_why(gnu_errno(r.error))]) }
+}
+
+/// Whether the pattern `which` is in the pattern space from `from` on. `groups`: how many places are wanted in `found`.
+fn GnuRun.matches(mut r: GnuRun, l: standin.Letters, which: u32, from: u64, groups: u64) -> bool needs { standin.Chars } fails { GnuStop } {
+    if which != GNU_LAST_RE { r.last_re = which }
+    if r.last_re == GNU_LAST_RE { fail r.s.wrong(r.f, b"no previous regular expression") }
+    let k: u64 = r.last_re.to_u64()
+    if groups > 0 && !r.s.res[k].groups {
+        // The options in force now count, not those the pattern was first read under.
+        let again: standin.Regex = r.s.regex(r.f, l, r.s.res[k].text.view_of(), r.s.res[k].fold, r.s.res[k].lines, groups)?
+        r.s.res[k].re = again
+        r.s.res[k].groups = true
+    }
+    let sep: u8 = r.s.opt.sep
+    let lines: bool = r.s.res[k].lines
+    let t: [u8] = r.line.text()
+    let only: u8 = if r.s.res[k].text.len() == 1 { r.s.res[k].text[0] } else { 0 }
+    if only == '^' || only == '$' {
+        let at: u64 = 0
+        if only == '$' { at = if lines { std.bytes.find_byte(t, from, t.len, sep) } else { t.len } }
+        else if from > 0 {
+            if !lines { return false }
+            if t[from - 1] == sep { at = from }
+            else { at = std.bytes.find_byte(t, from, t.len, sep) + 1; if at > t.len { return false } }
+        }
+        r.found.clear()
+        r.found.push(at.to_i64())
+        r.found.push(at.to_i64())
+        return true
+    }
+    if groups > 0 { r.room = std.num.max(r.room, r.s.res[k].re.groups + 2) }
+    if !lines || sep == '\n' { return r.s.res[k].re.search(l, t, from, mut r.found, groups > 0) }
+    let start: u64 = from
+    let at: u64 = if from > 0 { match std.bytes.rfind_byte(t[0..from], sep) { .Some(i) => i + 1, .None => 0 } } else { 0 }
+    loop {
+        let end: u64 = std.bytes.find_byte(t, at, t.len, sep)
+        if r.s.res[k].re.search(l, t[at..end], start - at, mut r.found, groups > 0) {
+            for i in 0..r.found.len() { if r.found[i] >= 0 { r.found[i] += at.to_i64() } }
+            return true
+        }
+        if end == t.len { return false }
+        at = end + 1
+        start = at
+    }
+}
+
+fn GnuRun.at_address(mut r: GnuRun, l: standin.Letters, a: GnuAddr, i: u64) -> bool needs { std.os.FdAtSys, std.sys.Fs, GnuSys, standin.Chars } fails { GnuStop } {
+    match a.kind {
+        .Pattern => r.matches(l, a.re, 0, 0)?,
+        .Line => a.line == r.number,
+        .Every => r.number >= a.line && (r.number - a.line) % a.step == 0,
+        .Plus | .Multiple => r.until[i] <= r.number,
+        .Last => r.at_last()?,
+        _ => true,
+    }
+}
+
+/// Whether command `i` is for this line, before a `!`.
+fn GnuRun.applies(mut r: GnuRun, l: standin.Letters, i: u64) -> bool needs { std.os.FdAtSys, std.sys.Fs, GnuSys, standin.Chars } fails { GnuStop } {
+    let a: GnuAddr = r.s.cmds[i].a1
+    if a.kind == .Absent { return true }
+    let b: GnuAddr = r.s.cmds[i].a2
+    if r.range[i] != RANGE_ON {
+        if b.kind == .Absent { return r.at_address(l, a, i)? }
+        if a.kind == .Line { if r.range[i] == RANGE_OVER || r.number < a.line { return false } }
+        else if !r.at_address(l, a, i)? { return false }
+        r.range[i] = RANGE_ON
+        if b.kind == .Pattern { return true }
+        if b.kind == .Line {
+            if r.number >= b.line { r.range[i] = RANGE_OVER }
+            return r.number <= b.line || r.at_address(l, a, i)?
+        }
+        if b.kind == .Plus || b.kind == .Multiple {
+            let more: i64 = if b.kind == .Plus { b.step } else { b.step - r.number % b.step }
+            r.until[i] = if more > std.i64.MAX - r.number { std.i64.MAX } else { r.number + more }
+            return true
+        }
+    }
+    if b.kind == .Line {
+        if r.number >= b.line { r.range[i] = RANGE_OVER }
+        return r.number <= b.line
+    }
+    if r.at_address(l, b, i)? { r.range[i] = RANGE_OVER }
+    true
+}
+
+/// Appends `t` with the case changes of `kind`, character by character as GNU does it.
+priv fn push_case(mut out: GnuLine, t: [u8], case: u8, l: standin.Letters) needs { standin.Chars } {
+    let kind: u8 = case
+    let i: u64 = 0
+    while i < t.len {
+        if kind == 0 { out.push(t[i..t.len]); return }
+        let c: u32 = 0
+        let n: u64 = 1
+        if l.wide {
+            // A zero byte, or a character cut off at the end, stops the changes.
+            if t[i] == 0 { out.push(t[i..t.len]); return }
+            let x: standin.Letter = l.read(t, i)
+            if x.code == standin.NO_CHAR {
+                if char_state(l, t[i..std.num.min(t.len, i + 4)]) == 1 { out.push(t[i..t.len]); return }
+                kind &= ~CASE_FIRST
+                out.push(t[i..if kind == 0 { t.len } else { i + 1 }])
+                if kind == 0 { return }
+                i += 1
+                continue
+            }
+            c = x.code
+            n = x.len
+        } else { c = if t[i] >= 128 && (l.set is .Ascii) { standin.NO_CHAR } else { l.wide_of(t[i]) } }
+        i += n
+        let up: bool = if kind & CASE_FIRST != 0 { kind & CASE_UPPER_FIRST != 0 } else { kind & CASE_UPPER != 0 }
+        kind &= ~CASE_FIRST
+        let had: u64 = out.b.len()
+        if c != standin.NO_CHAR { l.push(mut out.b, if up { l.upper(c) } else { l.lower(c) }) }
+        // What has no such letter in a set of single bytes comes out as 255.
+        if out.b.len() == had && !l.wide { out.b.push_byte(255) }
+        out.unused = false
+    }
+}
+
+/// GNU's `append_replacement`.
+fn GnuRun.expand(mut r: GnuRun, l: standin.Letters, sub: u64) needs { standin.Chars } {
+    let left: u8 = 0
+    for p in r.s.substs[sub].parts {
+        let kind: u8 = if p.case & CASE_FIRST != 0 { p.case } else { p.case | left }
+        left = 0
+        if p.text.len() > 0 { push_case(mut r.made, p.text.view_of(), kind, l); kind &= ~CASE_FIRST }
+        if p.group < 0 || p.group.to_u64() >= r.room { continue }
+        let g: u64 = p.group.to_u64() * 2
+        let (a, b): (i64, i64) = if g + 1 < r.found.len() { (r.found[g], r.found[g + 1]) } else { (-1, -1) }
+        // A `\u` waits for a group that has text.
+        if a == b { if p.case & CASE_FIRST != 0 { left = kind & CASE_FIRST } }
+        else { push_case(mut r.made, r.line.text()[a.to_u64()..b.to_u64()], kind, l) }
+    }
+}
+
+/// The `s` command.
+fn GnuRun.substitute(mut r: GnuRun, l: standin.Letters, k: u64) needs { std.os.FdAtSys, std.sys.Process, GnuSys, standin.Chars } fails { GnuStop } {
+    let (re, most, number, global): (u32, u64, i64, bool) = (r.s.substs[k].re, r.s.substs[k].most, r.s.substs[k].number, r.s.substs[k].global)
+    r.made.reset()
+    if !r.matches(l, re, 0, most + 1)? { return }
+    if r.s.opt.debug { r.show_groups()? }
+    let len: u64 = r.line.text().len
+    let quick: bool = r.s.substs[k].parts.len() == 0 && number <= 1
+    if quick && r.found[0] == 0 && !global { r.changed = true; r.line.at += r.found[1].to_u64() }
+    else if quick && r.found[1].to_u64() == len { r.changed = true; let end: u64 = r.line.at + r.found[0].to_u64(); r.line.b.truncate(end) }
+    else {
+        let start: u64 = 0
+        let last: u64 = 0
+        let count: i64 = 0
+        let again: bool = true
+        loop {
+            let at: u64 = r.found[0].to_u64()
+            let end: u64 = r.found[1].to_u64()
+            let took: u64 = end - at
+            if start < at { r.made.push(r.line.text()[start..at]) }
+            // An empty match right after the last one does not count.
+            let counts: bool = took > 0 || count == 0 || at > last
+            if counts { count += 1 }
+            if counts && count >= number {
+                r.changed = true
+                r.expand(l, k)
+                again = global
+            } else {
+                if took == 0 { if at < len { took = 1 } else { start = at; break } }
+                r.made.push(r.line.text()[at..at + took])
+            }
+            start = at + took
+            last = end
+            if !again || start > len || !r.matches(l, re, start, most + 1)? { break }
+        }
+        if start < len { r.made.push(r.line.text()[start..len]) }
+        r.made.ended = r.line.ended
+        std.mem.swap(mut r.line, mut r.made)
+        if count < number { return }
+    }
+    let print: u8 = r.s.substs[k].print
+    if print & 1 != 0 { r.f.line(OUT_MAIN, r.line.text(), r.line.ended)? }
+    if r.s.substs[k].eval { r.run_line()? }
+    if print & 2 != 0 { r.f.line(OUT_MAIN, r.line.text(), r.line.ended)? }
+    let out: u64 = r.s.substs[k].out
+    if out != GNU_NONE { r.f.line(out, r.line.text(), r.line.ended)? }
+}
+
+/// The pattern space is a command; its output takes the place.
+fn GnuRun.run_line(mut r: GnuRun) needs { std.sys.Process } fails { GnuStop } {
+    r.made.reset()
+    let cmd: std.bytes.Bytes = standin.bytes_of(to_nul(r.line.text()))
+    run_command(r.f, cmd.view_of(), mut r.made.b)?
+    r.made.unused = false
+    std.mem.swap(mut r.line, mut r.made)
+    let n: u64 = r.line.b.len()
+    if n > 0 && r.line.b.byte(n - 1) == r.s.opt.sep { r.line.b.truncate(n - 1) }
+}
+
+/// Runs the user's own command and gathers what it prints. It reads our standard input and calls itself `sh`,
+/// as with C's `popen`.
+priv fn run_command(f: GnuFiles, cmd: [u8], mut into: std.bytes.Bytes) needs { std.sys.Process } fails { GnuStop } {
+    let argv: Vec<std.bytes.Bytes> = [standin.bytes_of("/bin/sh"), standin.bytes_of("-c"), standin.bytes_of("--"), standin.bytes_of(cmd), standin.bytes_of("sh")]
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    let _ok: bool = try {
+        let child: std.sys.ReadPipeChild = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), opts)?
+        {
+            errdefer child.abort()
+            let some: std.bytes.Bytes = std.bytes.Bytes.with_capacity(GNU_BLOCK)
+            loop { some.clear(); if child.read_some(mut some)? == 0 { break }; into.push_bytes(some.view_of()) }
+        }
+        let _ = child.close()?
+        true
+    } catch { std.sys.IoError { .. } => fail f.panic([b"error in subprocess"]) }
+}
+
+/// The `l` command.
+fn GnuRun.list(mut r: GnuRun, wrap: i64) needs { std.os.FdAtSys } fails { GnuStop } {
+    r.f.end_line(OUT_MAIN)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let width: i64 = 0
+    for b in r.line.text() {
+        let part: std.bytes.Bytes = std.bytes.Bytes.new()
+        if b >= 32 && b < 127 { part.push_byte(b); if b == '\\' { part.push_byte('\\') } }
+        else {
+            part.push_byte('\\')
+            match b {
+                7 => part.push_byte('a'), 8 => part.push_byte('b'), 12 => part.push_byte('f'), '\n' => part.push_byte('n'),
+                '\r' => part.push_byte('r'), '\t' => part.push_byte('t'), 11 => part.push_byte('v'),
+                _ => push_octal(mut part, b.to_u32()),
+            }
+        }
+        let n: i64 = part.len().to_i64()
+        if wrap > 0 && wrap - n <= width { out.push_byte('\\'); out.push_byte(r.s.opt.sep); width = 0 }
+        out.push_bytes(part.view_of())
+        width += n
+    }
+    out.push_byte('$')
+    out.push_byte(r.s.opt.sep)
+    r.f.write(OUT_MAIN, out.view_of())?
+    r.f.flush(OUT_MAIN)?
+}
+
+/// `%03o`.
+priv fn push_octal(mut out: std.bytes.Bytes, v: u32) {
+    let shift: u32 = 6
+    while shift < 30 && v >> (shift + 3) != 0 { shift += 3 }
+    loop { out.push_byte('0' + ((v >> shift) & 7).to_u8()); if shift == 0 { return }; shift -= 3 }
+}
+
+/// The `y` command.
+fn GnuRun.swap_chars(mut r: GnuRun, l: standin.Letters, k: u64) needs { standin.Chars } {
+    if r.s.swaps[k].table.len() > 0 {
+        for i in r.line.at..r.line.b.len() { let b: u8 = r.s.swaps[k].table[r.line.b.byte(i).to_u64()]; r.line.b.set(i, b) }
+        return
+    }
+    r.made.clear()
+    let t: [u8] = r.line.text()
+    let i: u64 = 0
+    while i < t.len {
+        let n: u64 = l.read(t, i).len
+        let hit: u64 = GNU_NONE
+        for j in 0..r.s.swaps[k].from.len() {
+            // Only as many bytes as the text's character has are compared.
+            let from: [u8] = r.s.swaps[k].from[j].view_of()
+            if from.len >= n && std.bytes.eq(from[0..n], t[i..i + n]) { hit = j; break }
+        }
+        r.made.push(if hit == GNU_NONE { t[i..i + n] } else { r.s.swaps[k].to[hit].view_of() })
+        i += n
+    }
+    std.mem.swap(mut r.line.b, mut r.made.b)
+    r.line.at = 0
+    r.made.at = 0
+}
+
+/// Runs the script on one line. The exit status when `q` or `Q` ends it all.
+fn GnuRun.cycle(mut r: GnuRun, l: standin.Letters) -> Option<u8> needs { std.os.FdAtSys, std.sys.Fs, std.sys.Process, GnuSys, standin.Chars } fails { GnuStop } {
+    let debug: bool = r.s.opt.debug
+    let sep: u8 = r.s.opt.sep
+    let i: u64 = 0
+    while i < r.s.cmds.len() {
+        if debug { r.tell(b"COMMAND: ")?; r.show_command(i)? }
+        if r.applies(l, i)? == r.s.cmds[i].not { i += 1; continue }
+        let to: u64 = r.s.cmds[i].to
+        match r.s.cmds[i].op {
+            '{' | 'b' => { i = to; continue },
+            's' => { r.substitute(l, to)?; if debug { r.show_line(false)? } },
+            'p' => r.f.line(OUT_MAIN, r.line.text(), r.line.ended)?,
+            'd' => return r.end_cycle()?,
+            'a' => r.later.push(GnuLater.Text(r.s.cmds[i].text.clone())),
+            'i' => r.say_text(i)?,
+            'c' => { if r.range[i] != RANGE_ON { r.say_text(i)? }; return r.end_cycle()? },
+            'D' => {
+                let .Some(end) = r.line.first_end(sep) else { return .None }
+                r.line.at += end + 1
+                i = 0
+                if debug { r.show_line(false)? }
+                continue
+            },
+            'e' => {
+                if r.s.cmds[i].text.len() == 0 { r.run_line()? }
+                else {
+                    r.f.end_line(OUT_MAIN)?
+                    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let cmd: [u8] = r.s.cmds[i].text.view_of()
+                    run_command(r.f, to_nul(cmd[0..cmd.len - 1]), mut got)?
+                    // GNU ends the command with a zero byte in place, and `--debug` shows it from then on.
+                    r.s.cmds[i].text.set(cmd.len - 1, 0)
+                    r.f.write(OUT_MAIN, got.view_of())?
+                    r.f.flush(OUT_MAIN)?
+                }
+            },
+            'g' => { r.line.clear(); r.line.push(r.hold.text()); r.line.ended = r.hold.ended; if debug { r.show_line(true)? } },
+            'G' => { r.line.push([sep]); r.line.push(r.hold.text()); r.line.ended = r.hold.ended; if debug { r.show_line(false)? } },
+            'h' => { r.hold.clear(); r.hold.push(r.line.text()); r.hold.ended = r.line.ended; if debug { r.show_line(true)? } },
+            'H' => { r.hold.push([sep]); r.hold.push(r.line.text()); r.hold.ended = r.line.ended; if debug { r.show_line(true)? } },
+            'x' => { std.mem.swap(mut r.line, mut r.hold); if debug { r.show_line(false)?; r.show_line(true)? } },
+            'l' => { let n: i64 = r.s.cmds[i].number; r.list(if n == -1 { r.s.opt.wrap } else { n })? },
+            'n' => {
+                if !r.s.opt.quiet { r.f.line(OUT_MAIN, r.line.text(), r.line.ended)? }
+                if r.at_last()? || !r.read(false)? { return r.end_cycle()? }
+                if debug { r.show_line(false)? }
+            },
+            'N' => {
+                r.line.push([sep])
+                if r.at_last()? || !r.read(true)? {
+                    if debug { r.tell(b"END-OF-CYCLE:\n")? }
+                    let n: u64 = r.line.b.len()
+                    r.line.b.truncate(n - 1)
+                    if r.s.opt.mode == .Extended && !r.s.opt.quiet { r.f.line(OUT_MAIN, r.line.text(), r.line.ended)? }
+                    return .None
+                }
+                if debug { r.show_line(false)? }
+            },
+            'P' => match r.line.first_end(sep) {
+                .Some(n) => r.f.line(OUT_MAIN, r.line.text()[0..n], true)?,
+                .None => r.f.line(OUT_MAIN, r.line.text(), r.line.ended)?,
+            },
+            'w' => r.f.line(to, r.line.text(), r.line.ended)?,
+            'W' => match r.line.first_end(sep) {
+                .Some(n) => r.f.line(to, r.line.text()[0..n], true)?,
+                .None => r.f.line(to, r.line.text(), r.line.ended)?,
+            },
+            'q' | 'Q' => {
+                if r.s.cmds[i].op == 'q' {
+                    if !r.s.opt.quiet { r.f.line(OUT_MAIN, r.line.text(), r.line.ended)? }
+                    r.write_later()?
+                }
+                return .Some((std.num.clamp(r.s.cmds[i].number, 0, std.i32.MAX.to_i64()) & 255).to_u8())
+            },
+            'r' => if r.s.cmds[i].before { copy_file(mut r.f, r.s.cmds[i].text.view_of())? } else { r.later.push(GnuLater.File(r.s.cmds[i].text.clone())) },
+            'R' => r.read_later(to)?,
+            't' => if r.changed { r.changed = false; i = to; continue },
+            'T' => if !r.changed { i = to; continue } else { r.changed = false },
+            'y' => { r.swap_chars(l, to); if debug { r.show_line(false)? } },
+            'z' => { r.line.clear(); if debug { r.show_line(false)? } },
+            '=' | 'F' => {
+                r.f.end_line(OUT_MAIN)?
+                let m: std.bytes.Bytes = std.bytes.Bytes.new()
+                if r.s.cmds[i].op == '=' { m.push_i64(r.number) } else { m.push_bytes(r.name.view_of()) }
+                m.push_byte(sep)
+                r.f.write(OUT_MAIN, m.view_of())?
+                r.f.flush(OUT_MAIN)?
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if debug { r.tell(b"END-OF-CYCLE:\n")? }
+    if !r.s.opt.quiet { r.f.line(OUT_MAIN, r.line.text(), r.line.ended)? }
+    .None
+}
+
+fn GnuRun.end_cycle(mut r: GnuRun) -> Option<u8> needs { std.os.FdAtSys } fails { GnuStop } {
+    if r.s.opt.debug { r.tell(b"END-OF-CYCLE:\n")? }
+    .None
+}
+
+/// The text of an `i` or `c`.
+fn GnuRun.say_text(mut r: GnuRun, i: u64) needs { std.os.FdAtSys } fails { GnuStop } {
+    if !r.s.cmds[i].has_text { return }
+    let t: [u8] = r.s.cmds[i].text.view_of()
+    r.f.line(OUT_MAIN, t[0..t.len - 1], true)?
+}
+
+/// The `R` command: a line of file `k` for after this one.
+fn GnuRun.read_later(mut r: GnuRun, k: u64) needs { std.os.FdAtSys } fails { GnuStop } {
+    let t: std.bytes.Bytes = std.bytes.Bytes.new()
+    let got: GnuEnd = .None
+    if k == GNU_NONE { if r.ins[0].eof { return }; got = r.ins[0].line(r.s.opt.sep, mut t, r.f)? }
+    else {
+        if r.s.reads[k].fd == -1 || r.s.reads[k].eof { return }
+        if r.s.reads[k].fd == -2 { fail r.f.panic([b"read error on ", r.s.reads[k].name.view_of()[5..11], b": ", gnu_why(gnu_errno(GNU_BADF))]) }
+        got = r.s.reads[k].line(r.s.opt.sep, mut t, r.f)?
+    }
+    if got == .None { return }
+    if got == .Ended { t.push_byte(r.s.opt.sep) }
+    r.later.push(GnuLater.Text(t))
+}
+
+/// Runs the script on every file and returns the exit status.
+fn GnuRun.go(mut r: GnuRun, l: standin.Letters) -> u8 needs { std.os.FdAtSys, std.sys.Fs, std.sys.Process, GnuSys, standin.Chars } fails { GnuStop } {
+    if r.s.opt.debug { for b in 0..256 { r.plain.push(l.byte_classes(b.to_u8()) & GNU_PRINT != 0) }; r.show_program()? }
+    if r.names.len() == 0 {
+        if r.s.opt.backup.len() > 0 { fail r.f.panic([b"no input files"]) }
+        r.names.push(standin.bytes_of("-"))
+    }
+    let code: u8 = 0
+    while r.read(false)? {
+        if r.s.opt.debug { r.show_input()?; r.show_line(false)? }
+        if r.cycle(l)? is .Some(c) { code = c; break }
+    }
+    r.close_input()?
+    let n: u64 = r.f.outs.len()
+    for k in OUT_FIXED..n { r.f.close_stream(r.f.outs[n - 1 - (k - OUT_FIXED)].stream)? }
+    r.f.close_stream(0)?
+    if r.bad { 2 } else { code }
+}
+
+/// What must happen however the run ends: output already made is written, the unfinished file goes,
+/// and standard input is left where `sed` stopped reading.
+fn GnuRun.leave(mut r: GnuRun) needs { std.os.FdAtSys, GnuSys } {
+    for k in 0..r.f.streams.len() { let _ok: bool = try { r.f.streams[k].flush()?; true } catch { std.os.Errno { .. } => false } }
+    if r.temp.len() > 0 { let _gone: bool = try { let _ = GnuSys.unlink(c_name(r.temp.view_of()))?; true } catch { std.os.Errno { .. } => false } }
+    r.ins[0].give_back()
+}
+
+fn GnuIn.give_back(r: GnuIn) needs { std.os.FdAtSys } {
+    if r.end == r.pos { return }
+    let _ok: bool = try { let _ = std.os.FdAtSys.lseek(r.fd, r.pos.to_i64() - r.end.to_i64(), 1)?; true } catch { std.os.Errno { .. } => false }
+}

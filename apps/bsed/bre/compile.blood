@@ -281,22 +281,17 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
     if !flags.utf8 { return compile_regex_as(raw_pat, dialect, flags)? }
     if merge_high_escapes(raw_pat) is .Some(merged) {
         if std.bytes.is_valid_utf8(merged) { return compile_sed_regex(merged, dialect, flags)? }
-        // Part of a character. As a plain string of bytes that is exact, in a class it is not.
-        let bytes: CompiledRegex = compile_regex_as(raw_pat, dialect, flags)?
-        bytes.foreign = !(bytes.engine is .Literal { .. })
-        return bytes
+        // Part of a character.
+        return compile_regex_as(raw_pat, dialect, flags)?
     }
     if !std.bytes.is_valid_utf8(raw_pat) { return compile_regex_as(raw_pat, dialect, flags)? }
     if !std.bytes.is_ascii(raw_pat) {
         let wide: RegexFlags = flags
         wide.wide = true
-        let chars: CompiledRegex = compile_regex_as(raw_pat, dialect, wide)?
-        chars.foreign = has_foreign_class(raw_pat)
-        return chars
+        return compile_regex_as(raw_pat, dialect, wide)?
     }
     let re: CompiledRegex = compile_regex_as(raw_pat, dialect, flags)?
     re.risk = byte_risk(raw_pat, flags, re)
-    re.foreign = has_foreign_class(raw_pat)
     if re.risk != RISK_NONE {
         re.src = [b for b in raw_pat]
         re.src_dialect = dialect

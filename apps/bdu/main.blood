@@ -727,12 +727,13 @@ pub fn main() -> u8 {
         let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
         if standin.called("du") {
             let prog: std.bytes.Bytes = std.os.argv0_bytes() ?? standin.bytes_of("du")
-            return try { du_main(prog.view_of(), raw_args.view_of())? } catch {
+            return provide { standin.Chars } { let set: standin.Charset = standin.charset()
+                provide { standin.Quoted(set, false) } { try { du_main(prog.view_of(), raw_args.view_of(), set)? } catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Stdio.eprintln("${std.text.from_utf8_lossy(prog.view_of())}: write error: ${kind.message()}")
                     1u8
                 },
-            }
+            } } }
         }
         let guard: Option<std.sys.SigpipeGuard> = try {
             .Some(std.sys.ignore_sigpipe_scoped()?)

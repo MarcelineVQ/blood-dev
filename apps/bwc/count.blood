@@ -1209,6 +1209,8 @@ pub fn count_file_bytes(path: [u8], w: Wants, enc: Encoding, known: Sized, known
 priv enum StdinMode {
     Service,
     NativeFd,
+    /// Closed when the program started.
+    Closed,
 }
 
 /// Attempts OS descriptor 0 fast paths (`SEEK_END` for `stat_sized`, or parallel positioned-read

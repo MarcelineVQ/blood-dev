@@ -1,0 +1,173 @@
+/// `sed` when this program is started under that name: GNU's command line. Nothing here is passed on to
+/// another `sed`.
+namespace bsed
+
+priv const SED_SANDBOX: u32 = 256
+priv const SED_DEBUG: u32 = 257
+
+pub const SED_HELP: str = """
+Usage: sed [OPTION]... {script-only-if-no-other-script} [input-file]...
+
+  -n, --quiet, --silent      print only what the script says
+      --debug                show the script and every step
+  -e, --expression=SCRIPT    add a script
+  -f, --file=FILE            add the script in FILE
+      --follow-symlinks      edit the file a link points to
+  -i, --in-place[=SUFFIX]    edit the files themselves, with a backup if SUFFIX is given
+  -l, --line-length=N        where the 'l' command wraps its lines
+      --posix                without GNU's additions
+  -E, -r, --regexp-extended  extended patterns
+  -s, --separate             every file on its own, not one long input
+      --sandbox              refuse the e, r and w commands
+  -u, --unbuffered           read little at a time and write at once
+  -z, --null-data            lines end in a zero byte
+      --help, --version
+
+Without -e or -f, the first argument is the script. Without files, standard input is read.
+"""
+
+/// C's `strtoimax`: the number at the start of `s`, 0 when there is none.
+priv fn leading_number(s: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < s.len && (s[i] == ' ' || (s[i] >= 9 && s[i] <= 13)) { i += 1 }
+    let minus: bool = i < s.len && s[i] == '-'
+    if minus || (i < s.len && s[i] == '+') { i += 1 }
+    let n: i64 = 0
+    while i < s.len && is_digit(s[i].to_i32()) {
+        let d: i64 = (s[i] - '0').to_i64()
+        n = if n > (std.i64.MAX - d) / 10 { std.i64.MAX } else { n * 10 + d }
+        i += 1
+    }
+    if minus { 0 - n } else { n }
+}
+
+/// Runs a whole `sed` command line and returns its exit status.
+pub fn sed_main(prog: [u8], raw: [std.bytes.Bytes]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.FdAtSys, GnuSys, standin.Chars } {
+    let _set: standin.Charset = standin.charset()
+    let found: Vec<standin.Place> = standin.places()
+    let types: std.ReadMap = found[standin.LC_CTYPE].map()
+    let order: std.ReadMap = found[standin.LC_COLLATE].map()
+    let code: u8 = {
+        let l: standin.Letters = standin.Letters.new(found[standin.LC_CTYPE].data(types.view_of()), found[standin.LC_COLLATE].data(order.view_of()))
+        sed_run(prog, raw, l)
+    }
+    standin.close_map(move types)
+    standin.close_map(move order)
+    code
+}
+
+priv fn sed_run(prog: [u8], raw: [std.bytes.Bytes], l: standin.Letters) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.FdAtSys, GnuSys, standin.Chars } {
+    let f: GnuFiles = GnuFiles.new(prog)
+    let s: GnuScript = gnu_script(GnuOptions {})
+    let stdin: GnuIn = gnu_in(b"stdin", if standin.no_stdin() { -1 } else { 0 }, GNU_BIG)
+    let names: Vec<std.bytes.Bytes> = []
+    let ready: Option<u8> = try { sed_options(raw, l, mut f, mut s, mut stdin, mut names)? } catch { e => { sed_say(f, e); stdin.give_back(); return e.code } }
+    if ready is .Some(code) { return code }
+    f.sep = s.opt.sep
+    f.flushes = s.opt.unbuffered
+    // A command of the script goes on reading where we stopped, so no more is taken than GNU takes.
+    for c in s.cmds { if c.op == 'e' { stdin.chunk = GNU_BLOCK } }
+    for x in s.substs { if x.eval { stdin.chunk = GNU_BLOCK } }
+    if s.opt.unbuffered { stdin.chunk = 1 }
+    let r: GnuRun = GnuRun.new(move f, move s, move stdin, move names)
+    let code: u8 = try { r.go(l)? } catch { e => { sed_say(r.f, e); e.code } }
+    r.leave()
+    code
+}
+
+priv fn sed_say(f: GnuFiles, e: GnuStop) needs { std.os.FdAtSys } {
+    let _ = f.sep
+    let m: std.bytes.Bytes = e.message.clone()
+    m.push_byte('\n')
+    gnu_say(m.view_of())
+}
+
+/// Reads the command line and its scripts. A status means that there is nothing to run.
+priv fn sed_options(raw: [std.bytes.Bytes], l: standin.Letters, mut f: GnuFiles, mut s: GnuScript, mut stdin: GnuIn, mut names: Vec<std.bytes.Bytes>) -> Option<u8> needs { std.sys.Env, std.os.FdAtSys, GnuSys, standin.Chars } fails { GnuStop } {
+    s.opt.correct = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
+    if s.opt.correct { s.opt.mode = .Correct }
+    if std.sys.Env.var("COLS") is .Some(v) { let n: i64 = leading_number(v); if n > 1 { s.opt.wrap = n - 1 } }
+    let longs: Vec<standin.Long> = [
+        standin.long("binary", .Nothing, 'b'), standin.long("regexp-extended", .Nothing, 'r'), standin.long("debug", .Nothing, SED_DEBUG),
+        standin.long("expression", .Value, 'e'), standin.long("file", .Value, 'f'), standin.long("in-place", .MaybeValue, 'i'),
+        standin.long("line-length", .Value, 'l'), standin.long("null-data", .Nothing, 'z'), standin.long("zero-terminated", .Nothing, 'z'),
+        standin.long("quiet", .Nothing, 'n'), standin.long("posix", .Nothing, 'p'), standin.long("silent", .Nothing, 'n'),
+        standin.long("sandbox", .Nothing, SED_SANDBOX), standin.long("separate", .Nothing, 's'), standin.long("unbuffered", .Nothing, 'u'),
+        standin.long("version", .Nothing, 'v'), standin.long("help", .Nothing, 'h'), standin.long("follow-symlinks", .Nothing, 'F'),
+    ]
+    let r: standin.Reader = standin.Reader.new()
+    let any: bool = false
+    while standin.next_item(mut r, f.prog.view_of(), raw, "bsnrzuEe:f:l:i::V:", longs) is .Some(item) {
+        match item {
+            .Bad { message } => { let m: std.bytes.Bytes = message.clone(); m.push_byte('\n'); m.push_str(SED_HELP); gnu_say(m.view_of()); return .Some(1) },
+            .Opt { code, long: _, value } => {
+                let v: std.bytes.Bytes = value ?? std.bytes.Bytes.new()
+                match code {
+                    standin.OPERAND => { names.push(v); if s.opt.correct { break } },
+                    'n' => { s.opt.quiet = true },
+                    'e' => { any = true; s.take(v.view_of()); s.read(mut f, l)? },
+                    'f' => { any = true; s.take_file(f, mut stdin, v.view_of())?; s.read(mut f, l)? },
+                    'z' => { s.opt.sep = 0 },
+                    'F' => { s.opt.follow = true },
+                    'i' => {
+                        s.opt.separate = true
+                        s.opt.backup = std.bytes.Bytes.new()
+                        if std.bytes.find_byte(v.view_of(), 0, v.len(), '*') == v.len() { s.opt.backup.push_byte('*') }
+                        s.opt.backup.push_bytes(v.view_of())
+                    },
+                    'l' => { s.opt.wrap = leading_number(v.view_of()) },
+                    'p' => { s.opt.mode = .Basic },
+                    'b' => (),
+                    'E' | 'r' => { s.opt.extended = true },
+                    's' => { s.opt.separate = true },
+                    SED_SANDBOX => { s.opt.sandbox = true },
+                    SED_DEBUG => { s.opt.debug = true },
+                    'u' => { s.opt.unbuffered = true },
+                    'v' => {
+                        let m: std.bytes.Bytes = standin.bytes_of(f.prog.view_of())
+                        m.push_str(" (GNU sed) 4.10\nBlood's own version of it, $VERSION.\n")
+                        f.write(OUT_STDOUT, m.view_of())?
+                        f.close_stream(0)?
+                        return .Some(0)
+                    },
+                    'h' => { f.write(OUT_STDOUT, SED_HELP)?; f.close_stream(0)?; return .Some(0) },
+                    _ => { gnu_say(SED_HELP); return .Some(1) },
+                }
+            },
+        }
+    }
+    while r.at < raw.len { names.push(raw[r.at].clone()); r.at += 1 }
+    if !any {
+        if names.len() == 0 { gnu_say(SED_HELP); return .Some(1) }
+        let script: std.bytes.Bytes = names.remove(0) ?? std.bytes.Bytes.new()
+        s.take(script.view_of())
+        s.read(mut f, l)?
+    }
+    s.link(f)?
+    .None
+}
+
+/// The next script is the text of a `-e`.
+fn GnuScript.take(mut s: GnuScript, text: [u8]) {
+    s.text = text.to_vec()
+    s.at = 0
+    s.file = .None
+    s.line = 0
+    s.number += 1
+}
+
+/// The next script is a file.
+fn GnuScript.take_file(mut s: GnuScript, f: GnuFiles, mut stdin: GnuIn, name: [u8]) needs { std.os.FdAtSys, GnuSys } fails { GnuStop } {
+    let t: std.bytes.Bytes = std.bytes.Bytes.new()
+    if std.bytes.eq(name, b"-") { while !stdin.at_end() { t.push_bytes(stdin.buf.view_of()[stdin.pos..stdin.end]); stdin.pos = stdin.end } }
+    else {
+        let fd: i32 = try { gnu_open(name, std.os.O_RDONLY)? } catch { e => fail f.panic([b"couldn't open file ", name, b": ", gnu_why(e)]) }
+        let r: GnuIn = gnu_in(name, fd, GNU_BIG)
+        while r.fill() { t.push_bytes(r.buf.view_of()[0..r.end]) }
+        gnu_close(fd)
+    }
+    s.text = t.into_vec()
+    s.at = 0
+    s.file = .Some(standin.bytes_of(name))
+    s.line = 1
+}

@@ -6,10 +6,16 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+static int closed;
+
+/* Whether the stream `fd` was closed when the program started. */
+int standin_was_closed(int fd) { return closed >> fd & 1; }
+
 __attribute__((constructor(101))) static void standin_closed_streams(void) {
     int before = errno;
     for (int fd = 0; fd <= 2; fd++) {
         if (fcntl(fd, F_GETFD) != -1 || errno != EBADF) continue;
+        closed |= 1 << fd;
         int got = open("/dev/null", fd == 0 ? O_WRONLY : O_RDONLY);
         if (got != -1 && got != fd) close(got);
     }

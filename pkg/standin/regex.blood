@@ -1,0 +1,632 @@
+/// GNU patterns (`regcomp`, `re_search`) that match what the C library's match, groups included, in every language.
+namespace standin
+
+pub struct Regex {
+    /// How many `\(...\)` there are.
+    pub groups: u64,
+    priv opt: RegexOptions,
+    priv g: ReGraph,
+    priv sets: Vec<ReSet>,
+    priv backs: bool,
+    /// UTF-8 read byte by byte.
+    priv bytes: bool,
+    /// Whether a character is a letter matters.
+    priv words: bool,
+    /// The language has letters of several characters, and a set may hold one.
+    priv pairs: bool,
+    /// The pattern has a byte that is no character. It can match a part of one, so every byte is a step.
+    priv fine: bool,
+    /// Only the start of the text will do.
+    priv pinned: bool,
+    /// The bytes glibc starts at, if that matters ([[Regex.head_bytes]]).
+    priv heads: Vec<bool>,
+    /// The one byte every match starts with, or -1.
+    priv lead: i32,
+    priv dfa: ReDfa,
+}
+
+/// The states met so far. State 0 is the dead end.
+struct ReDfa {
+    priv states: Vec<ReState>,
+    /// Whether a match ends in the state, by what comes after: something else, a letter, a newline, the end, the end in the middle of a line.
+    priv ends: Vec<u8>,
+    priv ids: Map<Vec<u32>, u32>,
+    /// 256 per state: the state after a byte, [[RE_NONE]] when not worked out yet.
+    priv next: Vec<u32>,
+    /// The same for longer characters.
+    priv far: Map<u64, u32>,
+    /// By what is before: nothing special, a letter, a newline, the start, the start in the middle of a line; plus 5 for searching on.
+    priv first: [u32; 10],
+    /// Sets of nodes that lead to the end.
+    priv ways: Vec<Vec<u32>>,
+    priv way_ids: Map<Vec<u32>, u32>,
+    priv back: Map<u64, u32>,
+}
+
+struct ReState {
+    priv nodes: Vec<u32>,
+    /// Nodes reached some bytes from now: bytes, check on the next byte, node.
+    priv later: Vec<(u32, u32, u32)>,
+    /// The search goes on: a match may start anywhere.
+    priv on: bool,
+}
+
+/// A character of the text, as the pattern sees it.
+@derive(Copy)
+///
+/// `long`: it is more than one byte, in capitals when case does not count (Turkish `i` is, `ı` is not).
+struct ReChar { priv len: u64, priv code: u32, priv good: bool, priv word: bool, priv byte: u8 = 0, priv long: bool = false }
+
+pub fn Regex.new(pattern: [u8], opt: RegexOptions, l: Letters) -> Regex needs { Chars } fails { RegexError } {
+    let (t, tree) = re_tree(pattern, opt, l)?
+    let groups: Vec<u32> = t.merge_groups(tree)
+    let bytes: bool = t.by_bytes(tree)
+    let root: u32 = t.lower(tree, bytes, l)
+    let g: ReGraph = t.graph(root, groups)
+    let backs: bool = false
+    let complex: bool = false
+    let fine: bool = false
+    for n in g.n { if n.kind == RE_BACK { backs = true }; if n.kind == RE_COMPLEX { complex = true }; if n.kind == RE_CHAR && n.val >= 128 && l.wide && !bytes { fine = true } }
+    let r: Regex = Regex {
+        groups: t.groups, opt, g, sets: std.mem.take(mut t.sets), backs, bytes, words: t.word_ops, pairs: complex && l.collate.word(0) != 0 && l.order.reach > 1,
+        fine: fine || backs, pinned: false, heads: [], lead: -1, dfa: re_dfa(),
+    }
+    r.pairs = r.pairs && has_pairs(l)
+    r.pinned = r.starts(0).len() == 0 && r.starts(1).len() == 0 && (!opt.line_anchors || r.starts(2).len() == 0)
+    // In other sets such a byte may be the end of a longer character.
+    if !(l.set is .System) || !l.wide { r.lead = r.lead_byte() }
+    if r.pairs && !opt.ignore_case { r.heads = r.head_bytes(l) }
+    r
+}
+
+/// Whether the language has letters of more than one character, such as Czech `ch`.
+priv fn has_pairs(l: Letters) -> bool needs { Chars } {
+    let extra: [u8] = l.collate.from(15)
+    let table: [u8] = l.collate.from(14)
+    for e in 0..l.collate.word(13).to_u64() {
+        if word_at(table, 8 * e) == 0 { continue }
+        let i: u64 = word_at(table, 8 * e + 4).to_u64()
+        i += 1 + at_or_zero(extra, i).to_u64()
+        let n: u64 = at_or_zero(extra, i).to_u64()
+        if n < 2 || i + 1 + n > extra.len { continue }
+        if l.read(extra[i + 1..i + 1 + n], 0).len < n { return true }
+    }
+    false
+}
+
+priv fn re_dfa() -> ReDfa {
+    let d: ReDfa = ReDfa {
+        states: [], ends: [0], ids: Map.new(), next: [], far: Map.new(), first: [RE_NONE; 10], ways: [], way_ids: Map.new(), back: Map.new(),
+    }
+    d.states.push(ReState { nodes: [], later: [], on: false })
+    for _ in 0..256 { d.next.push(0) }
+    d
+}
+
+/// The contexts a place can have: bits of what is before (`CONTEXT_WORD` and so on in glibc).
+priv const RE_IN_WORD: u32 = 1
+priv const RE_IN_LINE: u32 = 2
+priv const RE_IN_START: u32 = 4
+priv const RE_IN_END: u32 = 8
+priv const RE_BEFORE: [u32; 5] = [0, 1, 2, 6, 4]
+priv const RE_AFTER: [u32; 5] = [0, 1, 2, 10, 8]
+
+@inline
+priv fn re_before_ok(need: u32, c: u32) -> bool {
+    need & 0x53 == 0 || !((need & PREV_WORD != 0 && c & RE_IN_WORD == 0) || (need & PREV_NOT_WORD != 0 && c & RE_IN_WORD != 0) || (need & PREV_NEWLINE != 0 && c & RE_IN_LINE == 0) || (need & PREV_START != 0 && c & RE_IN_START == 0))
+}
+@inline
+priv fn re_after_ok(need: u32, c: u32) -> bool {
+    need & 0xAC == 0 || !((need & NEXT_WORD != 0 && c & RE_IN_WORD == 0) || (need & NEXT_NOT_WORD != 0 && c & RE_IN_WORD != 0) || (need & NEXT_NEWLINE != 0 && c & RE_IN_LINE == 0) || (need & NEXT_END != 0 && c & RE_IN_END == 0))
+}
+
+fn Regex.allowed(r: Regex, set: Vec<u32>, c: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(set.len())
+    for n in set { if re_before_ok(r.g.n[n].need, c) { out.push(n) } }
+    out
+}
+fn Regex.starts(r: Regex, before: u64) -> Vec<u32> { r.allowed(r.g.near[r.g.start], RE_BEFORE[before]) }
+
+/// glibc's `re_compile_fastmap`: the bytes it starts to look for a match at. It forgets some that begin a
+/// letter of several characters, and then finds nothing there. Empty: every byte.
+fn Regex.head_bytes(r: Regex, l: Letters) -> Vec<bool> needs { Chars } {
+    let on: Vec<bool> = Vec.filled<bool>(256, false)
+    for k in 0u64..4 {
+        for x in (if r.backs { r.allowed(r.first_nodes(), RE_BEFORE[k]) } else { r.starts(k) }) {
+            let n: ReNode = r.g.n[x]
+            if n.kind == RE_END || n.kind == RE_PERIOD || n.kind == RE_UTF8_PERIOD { return [] }
+            if n.kind == RE_CHAR { on[n.val.to_u64()] = true }
+            if n.kind == RE_LETTER { let b: std.bytes.Bytes = std.bytes.Bytes.new(); l.push(mut b, n.val); if b.len() > 0 { on[b.byte(0).to_u64()] = true } }
+            if n.kind != RE_SIMPLE && n.kind != RE_COMPLEX { continue }
+            let set: view ReSet = r.sets[n.val.to_u64()]
+            if n.kind == RE_SIMPLE { for i in 0..256 { if set.has(i.to_u8()) { on[i] = true } }; continue }
+            if set.names.len() > 0 || set.ranges.len() > 0 { for i in 0..256 { if word_at(l.collate.from(2), 4 * i).to_i32() < 0 { on[i] = true } } }
+            if set.classes != 0 || set.not || set.ranges.len() > 0 || set.equal.len() > 0 { for i in 128..256 { if begins_char(l, i.to_u8()) { on[i] = true } } }
+            else { for c in set.chars { let b: std.bytes.Bytes = std.bytes.Bytes.new(); l.push(mut b, c); if b.len() > 0 { on[b.byte(0).to_u64()] = true } } }
+        }
+    }
+    on
+}
+
+priv fn begins_char(l: Letters, b: u8) -> bool needs { Chars } {
+    if l.set is .Utf8 { return b >= 0xC2 && b <= 0xF4 }
+    read_char([b], 0) is .Cut
+}
+
+fn Regex.lead_byte(r: Regex) -> i32 {
+    let b: i32 = -1
+    if r.opt.ignore_case { return -1 }
+    for i in r.g.near[r.g.start] {
+        let n: ReNode = r.g.n[i]
+        if re_goes(n.kind) { continue }
+        if n.kind != RE_CHAR || (b >= 0 && b != n.val.to_i32()) { return -1 }
+        b = n.val.to_i32()
+    }
+    b
+}
+
+@inline
+fn Regex.read(r: Regex, l: Letters, s: [u8], i: u64) -> ReChar needs { Chars } {
+    if r.bytes { return ReChar { len: 1, code: s[i].to_u32(), good: true, word: false } }
+    r.read_char(l, s, i)
+}
+
+fn Regex.read_whole(r: Regex, l: Letters, s: [u8], i: u64) -> ReChar needs { Chars } {
+    let c: Letter = l.read(s, i)
+    let out: ReChar = ReChar { len: c.len, code: c.code, good: c.code != NO_CHAR, word: false, long: c.len > 1 }
+    if !out.good { out.code = s[i].to_u32() }
+    if r.opt.ignore_case && out.good {
+        out.code = if l.wide { l.upper(out.code) } else { l.byte_case(s[i], 0).to_u32() }
+        if out.code != c.code && l.wide { let own: std.bytes.Bytes = std.bytes.Bytes.new(); l.push(mut own, out.code); out.long = own.len() > 1 }
+    }
+    if r.words { out.word = if l.wide { re_is_word(l, out.code) } else { re_byte_word(l, out.code.to_u8()) } }
+    out
+}
+
+fn Regex.read_char(r: Regex, l: Letters, s: [u8], i: u64) -> ReChar needs { Chars } {
+    if !r.fine { return r.read_whole(l, s, i) }
+    let at: u64 = char_start(l, s, i)
+    let out: ReChar = r.read_whole(l, s, at)
+    let own: std.bytes.Bytes = std.bytes.Bytes.new()
+    if r.opt.ignore_case { push_folded(l, s, at, l.read(s, at), mut own) } else { own.push_bytes(s[at..at + out.len]) }
+    out.byte = if i - at < own.len() { own.byte(i - at) } else { s[i] }
+    // In the middle of a character.
+    if at < i { ReChar { len: 1, code: out.byte.to_u32(), good: false, word: out.word, byte: out.byte } } else { out }
+}
+
+/// Where the character that `s[i]` belongs to starts.
+priv fn char_start(l: Letters, s: [u8], i: u64) -> u64 needs { Chars } {
+    if l.set is .Utf8 {
+        for k in 1..4 { if k <= i && s[i] & 0xC0 == 0x80 && s[i - k] & 0xC0 != 0x80 { return if l.read(s, i - k).len > k { i - k } else { i } } }
+        return i
+    }
+    if !l.wide { return i }
+    let at: u64 = 0
+    loop { let n: u64 = l.read(s, at).len; if at + n > i { return at }; at += n }
+}
+
+/// What the place before `c` has after it.
+@inline
+fn Regex.kind_of(r: Regex, c: ReChar) -> u64 { if c.word { 1 } else if c.code == '\n' && r.opt.line_anchors { 2 } else { 0 } }
+
+@inline
+fn Regex.after(r: Regex, l: Letters, s: [u8], i: u64, open: bool) -> u64 needs { Chars } { if i == s.len { if open { 4 } else { 3 } } else { r.kind_of(r.read(l, s, i)) } }
+
+fn Regex.before(r: Regex, l: Letters, s: [u8], i: u64, inside: bool) -> u64 needs { Chars } {
+    if i == 0 { return if inside { 4 } else { 3 } }
+    if s[i - 1] == '\n' { return if r.opt.line_anchors { 2 } else { 0 } }
+    if !r.words { return 0 }
+    let at: u64 = i - 1
+    if l.set is .Utf8 { for k in 1..5 { if k <= i && s[i - k] & 0xC0 != 0x80 { if l.read(s, i - k).len == k { at = i - k }; break } } }
+    else if l.wide { let k: u64 = 0; while k < i { at = k; k += l.read(s, k).len } }
+    if r.read(l, s, at).word { 1 } else { 0 }
+}
+
+/// How many bytes node `n` takes at `s[i]`, where the character `c` is; 0 when it does not match.
+fn Regex.takes(r: Regex, l: Letters, n: ReNode, s: [u8], i: u64, c: ReChar) -> u64 needs { Chars } {
+    match n.kind {
+        RE_CHAR => if r.fine && !r.bytes { if c.byte.to_u32() == n.val { 1 } else { 0 } } else if c.code == n.val && !c.long && (c.good || n.val >= 128) { c.len } else { 0 },
+        RE_LETTER => if c.good && c.code == n.val { c.len } else { 0 },
+        RE_SIMPLE => if c.good && c.code < 256 && !c.long && r.sets[n.val].has(c.code.to_u8()) { c.len } else { 0 },
+        RE_PERIOD => if (c.good || !l.wide) && !(c.code == '\n' && r.opt.lines) { c.len } else { 0 },
+        RE_UTF8_PERIOD => if c.code < 128 { if c.code == '\n' && r.opt.lines { 0 } else { 1 } } else { long_utf8(s, i) },
+        RE_COMPLEX => r.takes_set(l, r.sets[n.val], s, i, c),
+        _ => 0,
+    }
+}
+
+/// How the second byte of a long character is checked, by its first byte: how many bytes, and the least the second may be.
+priv fn re_long(b: u8) -> (u64, u8) {
+    if b < 0xC2 { (0, 0) } else if b < 0xE0 { (2, 0x80) } else if b < 0xF0 { (3, if b == 0xE0 { 0xA0 } else { 0x80 }) }
+    else if b < 0xF8 { (4, if b == 0xF0 { 0x90 } else { 0x80 }) } else if b < 0xFC { (5, if b == 0xF8 { 0x88 } else { 0x80 }) }
+    else if b < 0xFE { (6, if b == 0xFC { 0x84 } else { 0x80 }) } else { (0, 0) }
+}
+priv fn long_utf8(s: [u8], i: u64) -> u64 {
+    let (n, least) = re_long(s[i])
+    if n == 0 || i + n > s.len || s[i + 1] < least { return 0 }
+    for k in 1..n { if s[i + k] & 0xC0 != 0x80 { return 0 } }
+    n
+}
+
+/// The bytes of the letter of the language at `s[i]`: Czech `ch` is one of two.
+fn Regex.letter_len(r: Regex, l: Letters, s: [u8], i: u64) -> u64 needs { Chars } {
+    if l.order.rules == 0 { return 1 }
+    if !r.opt.ignore_case { let at: u64 = i; let _w: i32 = next_letter(l.order, s, mut at); return at - i }
+    let (text, _) = r.folded(l, s, i)
+    let at: u64 = 0
+    let _w: i32 = next_letter(l.order, text.view_of(), mut at)
+    // Back to bytes of the text itself.
+    let k: u64 = i
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    while one.len() < at && k < s.len { let c: Letter = l.read(s, k); push_folded(l, s, k, c, mut one); k += c.len }
+    k - i
+}
+
+priv fn push_folded(l: Letters, s: [u8], i: u64, c: Letter, mut out: std.bytes.Bytes) needs { Chars } {
+    if c.code == NO_CHAR { out.push_byte(s[i]) } else if !l.wide { out.push_byte(l.byte_case(s[i], 0)) }
+    else { let up: u32 = l.upper(c.code); if up == c.code { out.push_bytes(s[i..i + c.len]) } else { l.push(mut out, up) } }
+}
+
+/// The next few characters in capitals.
+fn Regex.folded(r: Regex, l: Letters, s: [u8], i: u64) -> (std.bytes.Bytes, u64) needs { Chars } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = i
+    while k < s.len && out.len() < 24 { let c: Letter = l.read(s, k); push_folded(l, s, k, c, mut out); k += c.len }
+    let _ = r.words
+    (out, k)
+}
+
+/// glibc's `check_node_accept_bytes` for a set.
+fn Regex.takes_set(r: Regex, l: Letters, set: ReSet, s: [u8], i: u64, c: ReChar) -> u64 needs { Chars } {
+    let ruled: bool = l.collate.word(0) != 0
+    let len: u64 = if ruled { r.letter_len(l, s, i) } else { 1 }
+    if len <= 1 && !c.long { return 0 }
+    let hit: u64 = r.in_set(l, set, s, i, c, len, ruled)
+    if !set.not { hit } else if hit > 0 { 0 } else { std.num.max(len, c.len) }
+}
+
+fn Regex.in_set(r: Regex, l: Letters, set: ReSet, s: [u8], i: u64, c: ReChar, len: u64, ruled: bool) -> u64 needs { Chars } {
+    for x in set.chars { if x == c.code { return c.len } }
+    if set.classes != 0 && (l.classes(c.code) & set.classes) != 0 { return c.len }
+    if !ruled {
+        for x in set.ranges { let (lo, hi) = x; if lo <= c.code && c.code <= hi { return c.len } }
+        return 0
+    }
+    if set.names.len() == 0 && set.ranges.len() == 0 && set.equal.len() == 0 { return 0 }
+    let own: std.bytes.Bytes = std.bytes.Bytes.new()
+    if r.opt.ignore_case { let k: u64 = i; while k < i + len && k < s.len { let x: Letter = l.read(s, k); push_folded(l, s, k, x, mut own); k += x.len } }
+    let text: [u8] = if r.opt.ignore_case { own.view_of() } else { s[i..i + len] }
+    for name in set.names { if std.bytes.eq(name.view_of(), text) { return len } }
+    if set.ranges.len() > 0 {
+        let place: u32 = NO_CHAR
+        if len <= c.len { place = l.rank(c.code) } else if l.symbol(text, true) is .Some((_, p)) { place = p }
+        for x in set.ranges { let (lo, hi) = x; if lo <= place && place <= hi { return len } }
+    }
+    if set.equal.len() > 0 {
+        let at: u64 = 0
+        let w: i32 = next_letter(l.order, text, mut at)
+        if w & 0xffffff != 0 { for x in set.equal { if re_same_weights(l.order, x, w) { return len } } }
+    }
+    0
+}
+
+fn Regex.state(mut r: Regex, nodes: Vec<u32>, later: Vec<(u32, u32, u32)>, on: bool) -> u32 {
+    if nodes.len() == 0 && later.len() == 0 && !on { return 0 }
+    let key: Vec<u32> = Vec.with_capacity(nodes.len() + 3 * later.len() + 1)
+    key.push(if on { 1 } else { 0 })
+    for n in nodes { key.push(n) }
+    if later.len() > 0 { key.push(RE_NONE); for x in later { let (a, b, c) = x; key.push(a); key.push(b); key.push(c) } }
+    if r.dfa.ids.lookup(key) is .Some(id) { return id }
+    let ends: u8 = 0
+    for i in nodes {
+        if r.g.n[i].kind != RE_END { continue }
+        for k in 0..5 { if re_after_ok(r.g.n[i].need, RE_AFTER[k]) { ends |= 1u8 << k.to_u8() } }
+    }
+    let id: u32 = r.dfa.states.len().to_u32()
+    r.dfa.states.push(ReState { nodes: nodes.clone(), later: later.clone(), on })
+    r.dfa.ends.push(ends)
+    for _ in 0..256 { r.dfa.next.push(RE_NONE) }
+    r.dfa.ids.insert(key, id)
+    id
+}
+
+fn Regex.first(mut r: Regex, before: u64, on: bool) -> u32 {
+    let k: u64 = before + (if on { 5 } else { 0 })
+    if r.dfa.first[k] == RE_NONE { let set: Vec<u32> = r.starts(before); r.dfa.first[k] = r.state(set, [], on) }
+    r.dfa.first[k]
+}
+
+/// The state after the character `c` at `s[i]`, worked out from the nodes.
+fn Regex.step(mut r: Regex, l: Letters, from: u32, s: [u8], i: u64, c: ReChar) -> u32 needs { Chars } {
+    let set: Vec<u32> = []
+    let later: Vec<(u32, u32, u32)> = []
+    // How far this step goes.
+    let far: u64 = if r.fine { 1 } else { c.len }
+    let ctx: u32 = if c.word { RE_IN_WORD } else if c.code == '\n' { RE_IN_LINE } else { 0 }
+    for i_node in 0..r.dfa.states[from].nodes.len() {
+        let n: ReNode = r.g.n[r.dfa.states[from].nodes[i_node]]
+        if re_goes(n.kind) || n.kind == RE_END || n.kind == RE_BACK || !re_after_ok(n.need, ctx) { continue }
+        if n.kind == RE_UTF8_PERIOD && c.code >= 128 {
+            let (len, least) = re_long(c.code.to_u8())
+            if len > 0 { re_later(mut later, (len - 1).to_u32(), least.to_u32(), n.next) }
+            continue
+        }
+        let k: u64 = r.takes(l, n, s, i, c)
+        if k == 0 { continue }
+        if k <= far { set = re_union(set, r.g.near[n.next]) } else { re_later(mut later, (k - far).to_u32(), 0, n.next) }
+    }
+    for j in 0..r.dfa.states[from].later.len() {
+        let (left, least, to) = r.dfa.states[from].later[j]
+        if least != 0 && (c.code < least || c.code > 0xBF) { continue }
+        if left.to_u64() <= far { set = re_union(set, r.g.near[to]) } else { re_later(mut later, left - far.to_u32(), if least != 0 { 0x80 } else { 0 }, to) }
+    }
+    let on: bool = r.dfa.states[from].on
+    let nodes: Vec<u32> = r.allowed(set, ctx)
+    if on && !(r.fine && i + 1 < s.len && char_start(l, s, i + 1) <= i) { nodes = re_union(nodes, r.starts(r.kind_of(c))) }
+    r.state(nodes, later, on)
+}
+
+priv fn re_later(mut v: Vec<(u32, u32, u32)>, left: u32, least: u32, to: u32) {
+    for x in v { let (a, b, c) = x; if a == left && b == least && c == to { return } }
+    v.push((left, least, to))
+}
+
+/// The state after the character at `s[i]`, and its length.
+fn Regex.move_on(mut r: Regex, l: Letters, from: u32, s: [u8], i: u64) -> (u32, u64) needs { Chars } {
+    let c: ReChar = r.read(l, s, i)
+    if r.fine { return (r.step(l, from, s, i, c), 1) }
+    if r.pairs && r.letter_len(l, s, i) > c.len { return (r.step(l, from, s, i, c), c.len) }
+    if c.len == 1 && (r.bytes || !l.wide || s[i] < 128) {
+        let at: u64 = from.to_u64() * 256 + s[i].to_u64()
+        let to: u32 = r.dfa.next[at]
+        if to == RE_NONE { to = r.step(l, from, s, i, c); r.dfa.next[at] = to }
+        return (to, 1)
+    }
+    let key: u64 = (from.to_u64() << 32) | (if c.good { c.code } else { c.code | 0x80000000 }).to_u64()
+    if r.dfa.far.lookup(key) is .Some(to) { return (to, c.len) }
+    let to: u32 = r.step(l, from, s, i, c)
+    r.dfa.far.insert(key, to)
+    (to, c.len)
+}
+
+/// Forgets all states but `keep`, whose new number it gives, when they have become too many.
+fn Regex.tidy(mut r: Regex, keep: u32) -> u32 {
+    if r.dfa.states.len() < 4000 { return keep }
+    let nodes: Vec<u32> = r.dfa.states[keep].nodes.clone()
+    let later: Vec<(u32, u32, u32)> = r.dfa.states[keep].later.clone()
+    let on: bool = r.dfa.states[keep].on
+    r.dfa = re_dfa()
+    r.state(nodes, later, on)
+}
+
+/// The end of the longest match that starts at `from`, or with `on` the first end of any match from there on.
+fn Regex.run(mut r: Regex, l: Letters, s: [u8], from: u64, inside: bool, open: bool, on: bool) -> Option<u64> needs { Chars } {
+    let at: u32 = r.tidy(0)
+    at = r.first(r.before(l, s, from, inside), on)
+    let p: u64 = from
+    let last: Option<u64> = .None
+    let limit: u32 = if r.pairs || r.fine { 0 } else if r.bytes || !l.wide { 256 } else { 128 }
+    loop {
+        let ends: u8 = r.dfa.ends[at]
+        if ends != 0 && (ends == 31 || (ends >> r.after(l, s, p, open).to_u8()) & 1 == 1) {
+            last = .Some(p)
+            if on { return last }
+        }
+        if p == s.len || at == 0 { return last }
+        let moved: bool = false
+        while p < s.len && s[p].to_u32() < limit {
+            let to: u32 = r.dfa.next[at.to_u64() * 256 + s[p].to_u64()]
+            if to == RE_NONE { break }
+            p += 1
+            at = to
+            moved = true
+            if to == 0 || r.dfa.ends[to] != 0 { break }
+        }
+        if !moved {
+            let (to, n) = r.move_on(l, at, s, p)
+            at = r.tidy(to)
+            p += n
+        }
+    }
+}
+
+/// Finds the leftmost longest match in `s` from `from` on. `at` gets its start and end, then those of
+/// every group, -1 for one that took no part. `want` false: the groups may be left out.
+/// `inside`: `s` does not begin where the text begins; `open`: it does not end where the text ends.
+pub fn Regex.search(mut r: Regex, l: Letters, s: [u8], from: u64, mut at: Vec<i64>, want: bool = true, inside: bool = false, open: bool = false) -> bool needs { Chars } {
+    if r.backs && r.opt.ignore_case && l.wide {
+        // `\1` compares and counts in capitals, and one may be longer or shorter than the letter (`ı`).
+        if in_capitals(l, s) is .Some((text, places)) {
+            let start: u64 = 0
+            while start < text.len() && places[start] < from { start += 1 }
+            let found: bool = r.search_as_is(l, text.view_of(), start, mut at, want, inside, open)
+            for i in 0..at.len() { if at[i] >= 0 { at[i] = places[at[i].to_u64()].to_i64() } }
+            return found
+        }
+    }
+    r.search_as_is(l, s, from, mut at, want, inside, open)
+}
+
+/// `s` in capitals, and where each of its bytes comes from; none when every letter keeps its length.
+priv fn in_capitals(l: Letters, s: [u8]) -> Option<(std.bytes.Bytes, Vec<u64>)> needs { Chars } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    let places: Vec<u64> = []
+    let changed: bool = false
+    let i: u64 = 0
+    while i < s.len {
+        let c: Letter = l.read(s, i)
+        let had: u64 = out.len()
+        push_folded(l, s, i, c, mut out)
+        let n: u64 = out.len() - had
+        changed = changed || n != c.len
+        for k in 0..n { places.push(i + std.num.min(k, c.len - 1)) }
+        i += c.len
+    }
+    places.push(s.len)
+    if changed { .Some((out, places)) } else { .None }
+}
+
+fn Regex.search_as_is(mut r: Regex, l: Letters, s: [u8], from: u64, mut at: Vec<i64>, want: bool, inside: bool, open: bool) -> bool needs { Chars } {
+    at.clear()
+    for _ in 0..2 * (if r.opt.groups { r.groups + 1 } else { 1 }) { at.push(-1) }
+    let p: u64 = from
+    if l.wide && !r.bytes && p > 0 && p < s.len && (s[p] >= 128 || (l.set is .System)) { while p < s.len && char_start(l, s, p) < p { p += 1 } }
+    let stop: u64 = s.len
+    if r.pinned { if from != 0 { return false }; stop = 0 }
+    else {
+        if r.lead >= 0 { p = std.bytes.find_byte(s, p, s.len, r.lead.to_u8()); if p == s.len { return false } }
+        if !r.backs { let .Some(end) = r.run(l, s, p, inside, open, true) else { return false }; stop = end }
+    }
+    let text: ReText2 = ReText2 { from: p, c: [] }
+    let inverse: Vec<Vec<u32>> = if r.backs { r.inverse() } else { [] }
+    let heads: bool = r.heads.len() > 0 && from != s.len
+    loop {
+        if heads && (p == s.len || !r.heads[s[p].to_u64()]) { stop = s.len }
+        else if r.backs { let got: u8 = r.back_match(l, s, p, inside, open, mut text, inverse, mut at); if got > 0 { return got == 1 } }
+        else if r.run(l, s, p, inside, open, false) is .Some(end) {
+            at[0] = p.to_i64()
+            at[1] = end.to_i64()
+            if !r.opt.groups || r.groups == 0 || (!want && !r.odd_end(s[p..end])) { return true }
+            let got: u8 = r.fill(l, s, p, end, inside, open, mut at)
+            if got > 0 { return got == 1 }
+            stop = s.len
+            for i in 0..at.len() { at[i] = -1 }
+        }
+        if p >= stop { return false }
+        p += if r.bytes || s[p] < 128 { 1 } else { l.read(s, p).len }
+        if r.lead >= 0 { p = std.bytes.find_byte(s, p, s.len, r.lead.to_u8()); if p > stop || p == s.len { return false } }
+    }
+}
+
+/// Whether the match only holds because glibc lets `$` match before any newline until it looks for the groups.
+fn Regex.odd_end(r: Regex, m: [u8]) -> bool {
+    if r.opt.line_anchors || std.bytes.find_byte(m, 0, m.len, '\n') == m.len { return false }
+    for n in r.g.n { if n.need & NEXT_NEWLINE != 0 { return true } }
+    false
+}
+
+fn Regex.last_node(r: Regex, nodes: Vec<u32>, after: u64) -> u32 {
+    for n in nodes { if r.g.n[n].kind == RE_END && re_after_ok(r.g.n[n].need, RE_AFTER[after]) { return n } }
+    RE_NONE
+}
+
+priv fn re_in(set: Vec<u32>, x: u32) -> bool {
+    for y in set { if y == x { return true }; if y > x { return false } }
+    false
+}
+
+fn ReDfa.way(mut d: ReDfa, v: Vec<u32>) -> u32 {
+    if d.way_ids.lookup(v) is .Some(id) { return id }
+    let id: u32 = d.ways.len().to_u32()
+    d.ways.push(v.clone())
+    d.way_ids.insert(v.clone(), id)
+    id
+}
+
+/// Where the groups of the match from `p` to `end` are: back from the end over the nodes that lead
+/// there, then forward along the first way (glibc's `sift_states_backward` and `set_regs`).
+/// 1 found; 0 no match from here; 2 none, and glibc looks no further.
+fn Regex.fill(mut r: Regex, l: Letters, s: [u8], p: u64, end: u64, inside: bool, open: bool, mut at: Vec<i64>) -> u8 needs { Chars } {
+    let ps: Vec<u64> = [p]
+    let ss: Vec<u32> = [r.first(r.before(l, s, p, inside), false)]
+    while ps[ps.len() - 1] < end {
+        let i: u64 = ps.len() - 1
+        let (to, n) = r.move_on(l, ss[i], s, ps[i])
+        ps.push(ps[i] + n)
+        ss.push(to)
+    }
+    let m: u64 = ps.len() - 1
+    let last: u32 = r.last_node(r.dfa.states[ss[m]].nodes, r.after(l, s, end, open))
+    if last == RE_NONE { return 0 }
+    let ways: Vec<u32> = Vec.filled<u32>(m + 1, 0)
+    let before: Vec<u32> = []
+    for n in r.dfa.states[ss[m]].nodes { if re_in(r.g.near[n], last) { before.push(n) } }
+    ways[m] = r.dfa.way(before)
+    let i: u64 = m
+    while i > 0 {
+        i -= 1
+        ways[i] = r.way_back(l, s, ps, ss[i], ways, i)
+    }
+    let node: u32 = r.g.start
+    if r.dfa.ways[ways[0]].len() == 0 { return if r.g.plural { 0 } else { 2 } }
+    let old: Vec<i64> = at.clone()
+    let seen: Vec<u32> = []
+    loop {
+        r.mark(node, ps[i], mut at, mut old)
+        if i == m && node == last { break }
+        let n: ReNode = r.g.n[node]
+        if re_goes(n.kind) {
+            if !seen.contains(node) { seen.push(node) }
+            let a: bool = n.one != RE_NONE && re_in(r.dfa.ways[ways[i]], n.one)
+            let b: bool = n.two != RE_NONE && re_in(r.dfa.ways[ways[i]], n.two)
+            if !a && !b { return 2 }
+            node = if a && !(b && seen.contains(n.one)) { n.one } else { n.two }
+        } else {
+            if i == m { return 2 }
+            let c: ReChar = r.read(l, s, ps[i])
+            let k: u64 = r.takes(l, n, s, ps[i], c)
+            if k == 0 || !(re_long_take(n.kind, k) || re_after_ok(n.need, RE_AFTER[r.kind_of(c)])) { return 2 }
+            let to: u64 = ps[i] + k
+            // glibc stops, content, when a character goes on past the end.
+            if to > end { break }
+            while i < m && ps[i] < to { i += 1 }
+            seen.clear()
+            node = n.next
+        }
+    }
+    for k in 0..at.len() / 2 { if at[2 * k] >= 0 && at[2 * k + 1] < 0 { at[2 * k + 1] = p.to_i64() - 1 } }
+    r.spread(mut at)
+    1
+}
+
+/// Whether a node took a character as a whole: glibc then forgets what has to come after.
+priv fn re_long_take(kind: u8, k: u64) -> bool { k > 1 && kind != RE_LETTER }
+
+/// Merged groups get what the group they were merged into got.
+fn Regex.spread(r: Regex, mut at: Vec<i64>) {
+    if !r.opt.groups { return }
+    for i in 0..r.g.groups.len() {
+        let g: u64 = r.g.groups[i].to_u64()
+        if g != i { at[2 * i + 2] = at[2 * g + 2]; at[2 * i + 3] = at[2 * g + 3] }
+    }
+}
+
+/// The nodes of state `state` at place `i` from which the end can be reached.
+fn Regex.way_back(mut r: Regex, l: Letters, s: [u8], ps: Vec<u64>, state: u32, ways: Vec<u32>, i: u64) -> u32 needs { Chars } {
+    let b: u8 = s[ps[i]]
+    let known: bool = !r.pairs && !r.fine && (b < 128 || (!l.wide && !r.bytes))
+    let key: u64 = (state.to_u64() << 40) | (ways[i + 1].to_u64() << 8) | b.to_u64()
+    if known { if r.dfa.back.lookup(key) is .Some(w) { return w } }
+    let c: ReChar = r.read(l, s, ps[i])
+    let goes: Vec<u32> = []
+    for x in r.dfa.states[state].nodes {
+        let n: ReNode = r.g.n[x]
+        if re_goes(n.kind) || n.kind == RE_END { continue }
+        let k: u64 = r.takes(l, n, s, ps[i], c)
+        if k == 0 || !(re_long_take(n.kind, k) || re_after_ok(n.need, RE_AFTER[r.kind_of(c)])) { continue }
+        if re_long_take(n.kind, k) && ps[i] + k > ps[ps.len() - 1] { goes.push(x); continue }
+        let j: u64 = i + 1
+        while j + 1 < ps.len() && ps[j] < ps[i] + k { j += 1 }
+        if ps[j] == ps[i] + k && re_in(r.dfa.ways[ways[j]], n.next) { goes.push(x) }
+    }
+    let set: Vec<u32> = []
+    if goes.len() > 0 {
+        for x in r.dfa.states[state].nodes { for y in goes { if re_in(r.g.near[x], y) { set.push(x); break } } }
+    }
+    let w: u32 = r.dfa.way(set)
+    if known { r.dfa.back.insert(key, w) }
+    w
+}
+
+/// glibc's `update_regs`: `old` is what the groups were when one last took something.
+fn Regex.mark(r: Regex, node: u32, p: u64, mut at: Vec<i64>, mut old: Vec<i64>) {
+    let n: ReNode = r.g.n[node]
+    if n.kind != RE_OPEN && n.kind != RE_CLOSE { return }
+    let g: u64 = 2 * n.val.to_u64() + 2
+    if g >= at.len() { return }
+    let here: i64 = p.to_i64()
+    if n.kind == RE_OPEN { at[g] = here; at[g + 1] = -1; return }
+    if at[g] < here { at[g + 1] = here; for i in 0..at.len() { old[i] = at[i] } }
+    else if n.optional && old[g] != -1 { for i in 0..at.len() { at[i] = old[i] } }
+    else { at[g + 1] = here }
+}

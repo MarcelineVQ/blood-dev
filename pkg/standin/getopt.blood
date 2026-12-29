@@ -60,6 +60,8 @@ pub fn next_item(mut r: Reader, prog: [u8], raw: [std.bytes.Bytes], short: str, 
     r.in_word = 0
     r.apart = k + 1 == w.len
     if !r.apart { return .Some(Item.Opt { code: c.to_u32(), long: .None, value: .Some(bytes_of(w[k + 1..w.len])) }) }
+    // `i::`: a value only when it is in the same word.
+    if at + 2 < short.len && short.byte(at + 2) == ':' { return .Some(Item.Opt { code: c.to_u32(), long: .None, value: .None }) }
     if r.at == raw.len { return .Some(bad(prog, b"option requires an argument -- '", w[k..k + 1], b"'")) }
     r.at += 1
     .Some(Item.Opt { code: c.to_u32(), long: .None, value: .Some(raw[r.at - 1].clone()) })

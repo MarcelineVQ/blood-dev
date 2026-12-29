@@ -152,6 +152,7 @@ priv fn exec_words(words: Vec<str>) -> u8 needs {
     std.os.Libc,
     std.tasks.Tasks,
     DarwinHostMem,
+    standin.Chars,
 } {
     let (code, _) = exec_with_prog_status(CLI_PROG, words)
     code
@@ -170,6 +171,7 @@ priv fn exec_with_prog_status(
     std.os.Libc,
     std.tasks.Tasks,
     DarwinHostMem,
+    standin.Chars,
 } {
     let raw = cli_raw_of_words(words.view_of())
     exec_raw_with_prog_status(prog, raw.view_of())
@@ -315,7 +317,7 @@ priv fn scalar_first_disorder(data: [u8], opts: Options) -> Option<(u64, u64, u6
     .None
 }
 
-priv fn capture_in_tasks(words: Vec<str>, input: str) -> (u8, str, str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+priv fn capture_in_tasks(words: Vec<str>, input: str) -> (u8, str, str) needs { standin.Chars, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     provide { std.sys.Signals.Test, FallbackDarwinHostMem, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
         let code = exec_words(words)
@@ -323,7 +325,7 @@ priv fn capture_in_tasks(words: Vec<str>, input: str) -> (u8, str, str) needs { 
     }
 }
 
-priv fn capture_words(words: Vec<str>, input: str) -> (u8, str, str) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn capture_words(words: Vec<str>, input: str) -> (u8, str, str) needs { standin.Chars, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { capture_in_tasks(words, input) }
 }
 
@@ -332,19 +334,19 @@ priv fn assert_ok_status(code: u8, err: str) needs { std.r#test.Asserts } {
     assert err == ""
 }
 
-priv fn assert_cap_ok(words: Vec<str>, input: str, want: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn assert_cap_ok(words: Vec<str>, input: str, want: str) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let (code, out, err) = capture_words(words, input)
     assert_ok_status(code, err)
     assert out == want
 }
 
-priv fn assert_cap_ok_width(w: u64, words: Vec<str>, input: str, want: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+priv fn assert_cap_ok_width(w: u64, words: Vec<str>, input: str, want: str) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let (code, out, err) = provide { std.tasks.Tasks = FixedWidthTasks(w) } { capture_in_tasks(words, input) }
     assert_ok_status(code, err)
     assert out == want
 }
 
-priv fn assert_cap_err(words: Vec<str>, input: str, want_code: u8, want_err: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn assert_cap_err(words: Vec<str>, input: str, want_code: u8, want_err: str) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let (code, out, err) = capture_words(words, input)
     assert code == want_code
     assert out == ""
@@ -589,7 +591,7 @@ priv fn assert_balance_clamp(workers: u64, mask: u64) needs { std.r#test.Asserts
     assert tot == 65_537
 }
 
-priv fn assert_in_place_run(op: InPlaceOp, out_path: str, in_path: str, want_ino: u64, tmpdir: str, check_path: str, mode_chk: ModeCheck, sorted: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+priv fn assert_in_place_run(op: InPlaceOp, out_path: str, in_path: str, want_ino: u64, tmpdir: str, check_path: str, mode_chk: ModeCheck, sorted: str) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let args: Vec<str> = match op {
         .Spill => ["-S", "64K", "-T", tmpdir.clone(), "-o", out_path.clone(), in_path.clone()],
         .Merge => ["-m", "-T", tmpdir.clone(), "-o", out_path.clone(), in_path.clone()],
@@ -602,7 +604,7 @@ priv fn assert_in_place_run(op: InPlaceOp, out_path: str, in_path: str, want_ino
     assert std.sys.Fs.list(tmpdir)?.len() == 0
 }
 
-priv fn assert_par_ok(args: Vec<str>, out_path: str, want: [u8]) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn assert_par_ok(args: Vec<str>, out_path: str, want: [u8]) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let pw = std.num.max(4, std.tasks.Tasks.width())
     let (code, _, err) = provide { std.tasks.Tasks = FixedWidthTasks(pw) } { capture_in_tasks(args, "") }
     assert_ok_status(code, err)
@@ -610,13 +612,13 @@ priv fn assert_par_ok(args: Vec<str>, out_path: str, want: [u8]) needs { std.r#t
     assert std.bytes.eq(got.view_of(), want)
 }
 
-priv fn assert_par_sort_eq(f_in: str, f_out: str, data: [u8], want: [u8]) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn assert_par_sort_eq(f_in: str, f_out: str, data: [u8], want: [u8]) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     write_raw(f_in, data)?
     std.sys.write_text(f_out, "sentinel\n")?
     assert_par_ok(["--parallel=4", "-o", f_out.clone(), f_in.clone()], f_out, want)?
 }
 
-priv fn assert_par_check_pair(path: str, flags: [str], expect: CheckExpect, want_tag: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+priv fn assert_par_check_pair(path: str, flags: [str], expect: CheckExpect, want_tag: str) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let w1: Vec<str> = ["--parallel=1", "-c"]
     let w4: Vec<str> = ["--parallel=4", "-c"]
     for fl in flags {
@@ -642,7 +644,7 @@ priv fn assert_par_check_pair(path: str, flags: [str], expect: CheckExpect, want
     }
 }
 
-priv fn assert_mutated_check(path: str, base: [u8], i1: u64, i2: u64, val: u8, num_fl: [str], plain_exp: CheckExpect, num_exp: CheckExpect, tag: str) needs { std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn assert_mutated_check(path: str, base: [u8], i1: u64, i2: u64, val: u8, num_fl: [str], plain_exp: CheckExpect, num_exp: CheckExpect, tag: str) needs { standin.Chars, std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let copy = std.slice.to_vec(base)
     copy[i1] = val
     copy[i2] = val
@@ -2279,7 +2281,7 @@ test "engine gather, copy, tile-end, and prefix8 kernels handle boundary lengths
 
 // End-to-end CLI execution, I/O, and parallel fast paths
 test "exec sorts stdin, prints help and version, checks order, and handles -u, -s, -z, -n, -V, and -R" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { standin.Chars, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         assert_cap_ok([], "b\na\nc\n", "a\nb\nc\n")
         for (flag, inp, want) in EXEC_1FLAG_CASES { assert_cap_ok([flag.clone()], inp, want) }
         let (hc, ho, he) = capture_words(["--help"], "")
@@ -2309,7 +2311,7 @@ test "exec sorts stdin, prints help and version, checks order, and handles -u, -
 }
 
 test "exec handles broken pipes, usage faults, missing inputs, late open errors, and host RAM probes" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc, FallbackDarwinHostMem, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc, FallbackDarwinHostMem, standin.Chars, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-faults")?
         defer td.close_quiet()
         let f = td.join("in.txt")?
@@ -2344,7 +2346,7 @@ test "exec handles broken pipes, usage faults, missing inputs, late open errors,
 }
 
 test "file sinks, lazy empty-input -o, preallocate, overlap detection, and output paths handle in-place writes safely" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { standin.Chars, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-io")?
         defer td.close_quiet()
         let empty_out = td.join("empty.out")?
@@ -2410,7 +2412,7 @@ test "file sinks, lazy empty-input -o, preallocate, overlap detection, and outpu
 
 test "streaming -o over input preserves inode, mode, hardlinks, symlinks, and works in read-only parent" {
     if std.os.windows() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { standin.Chars, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-inode")?
         defer td.close_quiet()
         let tmpdir = make_tmp_sub(td, "tmp")?
@@ -2452,7 +2454,7 @@ test "streaming -o over input preserves inode, mode, hardlinks, symlinks, and wo
 }
 
 test "merge and external sort spill match sorted output and leave temp directories clean" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { standin.Chars, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-ext")?
         defer td.close_quiet()
         let ma = td.join("ma.txt")?
@@ -2482,7 +2484,7 @@ test "merge and external sort spill match sorted output and leave temp directori
 }
 
 test "tournament deduplication keeps first occurrence and repeated stdin reads once" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, standin.Chars, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-dedup")?
         defer td.close_quiet()
         let inp40 = std.bytes.Bytes.with_capacity(800_000)
@@ -2503,7 +2505,7 @@ test "tournament deduplication keeps first occurrence and repeated stdin reads o
         }
         let inp40_s = inp40.into_str()?
         let want40_s = want40.into_str()?
-        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert_cap_ok_width(4, ["--parallel=4", "-u", "-t:", "-k1,1"], inp40_s, want40_s) }
+        provide { standin.Chars, std.tasks.Tasks = std.tasks.Tasks.Deterministic } { assert_cap_ok_width(4, ["--parallel=4", "-u", "-t:", "-k1,1"], inp40_s, want40_s) }
         assert_cap_ok(["-S8K", "--batch-size=3", "-u", "-t:", "-k1,1"], inp40_s, want40_s)
         let sin = make_u64_lines(1, 10_001, .Asc, 6, .Final)
         let sin_s = sin.to_str()?
@@ -2552,7 +2554,7 @@ test "signal watcher exit codes, interruption propagation, deferred temp removal
         let sink2 = io_sink_stdout()
         defer io_sink_close_quiet(move sink2)
         assert try {
-            provide { FallbackDarwinHostMem } { ext_sort_external(ext_opts, .None, mut sink2, watch)? }
+            provide { FallbackDarwinHostMem, standin.Chars } { ext_sort_external(ext_opts, .None, mut sink2, watch)? }
             false
         } catch { SortFault.Interrupted { sig } => sig == .Hup, fault => fail fault }
         assert std.sys.Fs.list(tmpdir)?.len() == 0
@@ -2636,7 +2638,7 @@ test "external merge plain loser-tree and reader guards handle dead heads, 0xFF,
 }
 
 test "mapped passthrough handles sparse and oversized -z records and declines before touching output" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem, standin.Chars, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("bsort-map")?
         defer td.close_quiet()
         let input = td.join("input")?
@@ -2725,7 +2727,7 @@ test "mapped passthrough handles sparse and oversized -z records and declines be
 }
 
 test "presorted and reversed fast paths cover 1T, parallel, boundary inversions, and >= 4 MiB reverse emit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { standin.Chars, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("bsort-fast")?
         defer td.close_quiet()
         let fs = td.join("rows")?
@@ -2867,7 +2869,7 @@ test "presorted and reversed fast paths cover 1T, parallel, boundary inversions,
 }
 
 test "parallel check reports earliest disorder line across stripes and parallel search finds earliest delimiter" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { standin.Chars, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("bsort-parchk")?
         defer td.close_quiet()
         let buf = make_key_rows(27_000, "k_", 5, "_0123456789abcdef0123456789abcde", .Asc, .Final)
@@ -3270,7 +3272,7 @@ priv layer CountWidthTasks: std.tasks.Tasks needs { std.tasks.Tasks, WidthCounte
     ..
 }
 
-priv fn run_counting_width(words: Vec<str>, input: str) -> (str, u64) needs {
+priv fn run_counting_width(words: Vec<str>, input: str) -> (str, u64) needs { standin.Chars,
     std.r#test.Asserts, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process,
     std.tasks.Tasks, WidthCounter,
 } {
@@ -3285,7 +3287,7 @@ test "small files, empty inputs, and short stdin defer Tasks.width until the par
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc,
         std.tasks.Tasks = std.tasks.Tasks.Deterministic, WidthCounter.Memory,
     } {
-        provide { std.tasks.Tasks = CountWidthTasks } {
+        provide { standin.Chars, std.tasks.Tasks = CountWidthTasks } {
             let td = std.r#test.TempDir.with_prefix("bsort-lazy-pool")?
             defer { std.r#test.TempDir.close_quiet(move td) }
             let empty_p = td.join("empty.txt")?
@@ -3362,7 +3364,7 @@ priv fn dup_fd_onto(raw: i32, target: i32) -> bool needs { std.os.Libc, std.r#te
 }
 
 priv fn run_stdin_child(in_path: str, out_raw: i32, words: Vec<str>) -> i32
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem, std.r#test.TrapChild } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem, standin.Chars, std.r#test.TrapChild } {
     if std.os.target() is .Windows | .Wasm { return 99 }
     let .Ok(in_fd) = (try std.sys.Fs.open(in_path, .Read)) else { return 97 }
     if !dup_fd_onto(std.os.into_raw(move in_fd), 0) { return 96 }
@@ -3401,7 +3403,7 @@ test "worker caps follow Tasks.width, default RAM stays capped at 512 MiB, and r
     }
     let o_4g = parse_args(["-S", "4G"])?
     let pct_raw = cli_raw_of_words(["-S", "50%"])
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, FallbackDarwinHostMem } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.SystemProcess, std.os.Libc, FallbackDarwinHostMem, standin.Chars } {
         assert DarwinHostMem.memsize() is .None
         if std.os.linux() {
             std.sys.Fs.create_dir("/proc")?
@@ -3459,7 +3461,7 @@ test "worker caps follow Tasks.width, default RAM stays capped at 512 MiB, and r
     if std.os.target() is .Windows | .Wasm { return }
     // Regular-file stdin >= 1 MiB stays buffered: independent `<f 1<>f` descriptors cannot
     // clobber unread records, and truncating `f` after the first emitted bytes cannot SIGBUS.
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc, FallbackDarwinHostMem, std.sys.ProcSys, std.r#test.TrapChild, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Signals.Test, std.os.Libc, FallbackDarwinHostMem, standin.Chars, std.sys.ProcSys, std.r#test.TrapChild, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-fd0")?
         defer td.close_quiet()
         let half = main_MMAP_MIN / 2

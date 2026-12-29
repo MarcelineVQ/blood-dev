@@ -4,7 +4,7 @@
 
 - UTF-8 locales: `.`, bracket classes, `\w`, `\s`, the `I` flag, `\U`/`\L`/`\u`/`\l` and `y` work on
   characters. ASCII text keeps the byte engines and every fast plan.
-- Under the name `sed`, command lines this program refuses are handed to `/usr/bin/sed`.
+- Started under the name `sed`, the program is GNU `sed` 4.10 in every language (`gnu/`), with no other `sed` needed.
 - `q` leaves the unread rest of a seekable standard input to the next program, `sed -n 1p` reads a pipe
   to its end, a closed output pipe ends the program with `SIGPIPE`, and reading a directory exits 4.
 - Added whole-buffer fast plan `E3 AddressedSingleSubst` (regex-addressed `/re/s/.../` or

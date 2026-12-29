@@ -7,7 +7,7 @@ priv fn dbg_say(place: GnuPlace, m: str) needs { std.sys.Stdio } { std.sys.Stdio
 priv fn dbg_warnings(place: GnuPlace, o: Options, keys: Vec<GnuKey>, global: GnuKey, only_global: bool) needs { std.sys.Stdio, std.sys.Env } {
     let l: Lang = place.lang
     if place.missing { dbg_say(place, "failed to set locale") }
-    dbg_say(place, if l.hard { "${gnu_quote("text ordering performed using ", standin.locale("LC_COLLATE"), l.utf8)} sorting rules" } else { "text ordering performed using simple byte comparison" })
+    dbg_say(place, if l.hard { "${gnu_quote("text ordering performed using ", standin.locale("LC_COLLATE"), l.set)} sorting rules" } else { "text ordering performed using simple byte comparison" })
     let u: GnuKey = global
     let (basic, general, basic_span, general_span): (bool, bool, bool, bool) = (false, false, false, false)
     for i in 0..keys.len() {
@@ -19,7 +19,7 @@ priv fn dbg_warnings(place: GnuPlace, o: Options, keys: Vec<GnuKey>, global: Gnu
             let old: str = "+$from"
             let new: str = "-k ${from + 1}"
             if k.end != GNU_NONE { old.push(" -${k.end + 1}"); new.push(",${k.end + 1 + if k.end_char == GNU_NONE { 1 } else { 0 }}") }
-            dbg_say(place, "${gnu_quote("obsolescent key ", old, l.utf8)} used; ${gnu_quote("consider ", new, l.utf8)} instead")
+            dbg_say(place, "${gnu_quote("obsolescent key ", old, l.set)} used; ${gnu_quote("consider ", new, l.set)} instead")
         }
         let empty: bool = k.start != GNU_NONE && k.end < k.start
         if empty { dbg_say(place, "key $n has zero width and will be ignored") }
@@ -51,15 +51,15 @@ priv fn dbg_warnings(place: GnuPlace, o: Options, keys: Vec<GnuKey>, global: Gnu
     let warned: bool = false
     let sep: i32 = if o.sep is .Some(c) { c.to_i32() } else { -1 }
     if basic_span && l.comma >= 0 && (sep == l.comma || (sep < 0 && lang_blank(l, l.comma.to_u8()))) {
-        dbg_say(place, "${gnu_quote("field separator ", [l.comma.to_u8()], l.utf8)} is treated as a group separator in numbers")
+        dbg_say(place, "${gnu_quote("field separator ", [l.comma.to_u8()], l.set)} is treated as a group separator in numbers")
         warned = true
     }
     if basic_span || general_span {
         let what: str = if sep == l.point.to_i32() { "decimal point" } else if sep == '-' { "minus sign" } else if general_span && sep == '+' { "plus sign" } else { "" }
-        if what.len() > 0 { dbg_say(place, "${gnu_quote("field separator ", [sep.to_u8()], l.utf8)} is treated as a $what in numbers") }
+        if what.len() > 0 { dbg_say(place, "${gnu_quote("field separator ", [sep.to_u8()], l.set)} is treated as a $what in numbers") }
         if sep == l.point.to_i32() { warned = true }
     }
-    if (basic || general) && !warned { dbg_say(place, "${gnu_quote("numbers use ", [l.point], l.utf8)} as a decimal point in this locale") }
+    if (basic || general) && !warned { dbg_say(place, "${gnu_quote("numbers use ", [l.point], l.set)} as a decimal point in this locale") }
     if basic && l.long_comma { dbg_say(place, "the multi-byte number group separator in this locale is not supported") }
     let last: bool = !(o.stable || o.unique)
     if !gnu_plain(u) || (u.reverse && !last && keys.len() > 0) {
@@ -72,7 +72,7 @@ priv fn dbg_warnings(place: GnuPlace, o: Options, keys: Vec<GnuKey>, global: Gnu
 }
 
 /// Writes the sorted lines of `data`, tabs as `>`, each with its keys marked below it.
-priv fn dbg_lines(data: [u8], o: Options, mut out: OutSink) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+priv fn dbg_lines(data: [u8], o: Options, mut out: OutSink) needs { standin.Chars, std.sys.Fs, std.sys.Stdio } fails { SortFault } {
     let keys: Vec<KeySpec> = o.keys.clone()
     let whole: bool = keys.len() == 0
     let g: KeyFlags = o.global
@@ -93,7 +93,7 @@ priv fn dbg_lines(data: [u8], o: Options, mut out: OutSink) needs { std.sys.Fs, 
     }
 }
 
-priv fn dbg_mark(l: Lang, line: [u8], lo: u64, hi: u64, mut out: std.bytes.Bytes) {
+priv fn dbg_mark(l: Lang, line: [u8], lo: u64, hi: u64, mut out: std.bytes.Bytes) needs { standin.Chars } {
     for _ in 0..dbg_width(l, line[0..lo]) { out.push_byte(' ') }
     let n: u64 = dbg_width(l, line[lo..hi])
     if n == 0 { out.push_str("^ no match for key") }
@@ -172,14 +172,17 @@ priv fn dbg_digits_end(l: Lang, s: [u8], from: u64, hex: bool) -> u64 {
 }
 
 /// Columns `s` takes on the screen, tabs and what cannot be printed counting one, controls none.
-// ponytail: text in a many-byte set other than UTF-8 counts by the byte until `standin` can read those sets.
-priv fn dbg_width(l: Lang, s: [u8]) -> u64 {
+priv fn dbg_width(l: Lang, s: [u8]) -> u64 needs { standin.Chars } {
     let n: u64 = 0
     let i: u64 = 0
+    if (l.set is .System) && !standin.one_byte() {
+        for c in s { if c == '\t' { n += 1 } }
+        return n + standin.text_columns(s)
+    }
     while i < s.len {
         let c: u8 = s[i]
         if c == '\t' { n += 1; i += 1; continue }
-        if c < 128 || !l.utf8 {
+        if c < 128 || !(l.set is .Utf8) {
             let control: bool = c < 32 || c == 127 || (!l.ctype.is_empty() && (lang_class(l, c) & 2) != 0)
             if !control { n += 1 }
             i += 1

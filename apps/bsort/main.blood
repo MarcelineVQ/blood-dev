@@ -26,7 +26,7 @@ pub fn main() -> u8 {
         DarwinMemSys,
         std.tasks.Tasks = std.tasks.PoolTasks
     } {
-        provide { SystemDarwinHostMem } {
+        provide { SystemDarwinHostMem, standin.Chars } { let set: standin.Charset = standin.charset(); provide { standin.Quoted(set, true) } {
             let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
             let as_sort: bool = standin.called("sort")
             let guard: Option<std.sys.SigpipeGuard> = try {
@@ -55,7 +55,7 @@ pub fn main() -> u8 {
                 return main_EXIT_FAULT
             }
             code
-        }
+        } }
     }
 }
 
@@ -185,7 +185,7 @@ priv fn main_language_file(places: [standin.Place], category: u64) -> std.ReadMa
 
 /// The embedded status and, separately, a signal to re-raise at the
 /// process boundary. Every output, including help, uses the same writer.
-priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], as_sort: bool = false) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
+priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], as_sort: bool = false) -> (u8, Option<i32>) needs { standin.Chars, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
     let (_, seed) = std.sys.Fs.temp_seed(CLI_PROG)
     let places: Vec<standin.Place> = if as_sort { standin.places() } else { [] }
     // The files stay mapped while the sort runs: its comparisons read them in place.
@@ -205,7 +205,7 @@ priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], as_sort: bo
             let place = GnuPlace { prog: prog.clone(), lang, missing: standin.locale_missing(places), seed, memory: main_physical_bytes_raw(raw), files }
             gnu_options(place, raw)?
         } else { cli_parse_raw_args(prog, raw, seed, CliContext { physical: main_physical_bytes_raw(raw), max_batch: cli_max_batch(files) })? }
-        if as_sort { let lang: Lang = opts.lang; lang_apply(lang, mut opts) }
+        if as_sort { let lang: Lang = opts.lang; lang_apply(lang, mut opts); main_closed_input(mut opts)? }
         match opts.action {
             .Help => {
                 io_emit_stdout(cli_help_text())?
@@ -219,13 +219,27 @@ priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], as_sort: bo
         }
         (if opts.debug { main_debug(mut opts)? } else { exec_opts(opts)? }, .None)
     } catch {
+        SortFault.Io { msg } if as_sort && msg.ends_with(": write error") => {
+            // With both closed GNU's last line has the reason as well.
+            if standin.no_stdin() && standin.no_stdout() { msg.push(": Bad file descriptor") }
+            main_report(prog, SortFault.Io { msg })
+        },
         fault => main_report(prog, fault),
     }
 }
 
+/// With standard input closed, GNU's first file takes its number, so that a later `-` is the end of
+/// that file: nothing. Only a `-` that comes first cannot be read.
+priv fn main_closed_input(mut o: Options) needs { standin.Chars } fails { SortFault } {
+    if !standin.no_stdin() || !(o.check is .None) { return }
+    let named: Vec<std.path.OsPath> = o.files.filter { f => !f.is_dash() }
+    if !o.merge && (o.files.len() == 0 || o.files[0].is_dash()) { fail SortFault.Usage { msg: "stat failed: -: Bad file descriptor" } }
+    if named.len() > 0 { o.files = named }
+}
+
 /// Sorts into a temporary file, then shows it line by line with the keys marked.
 // ponytail: `--debug` is for people to read, so it may take a second pass over the disk.
-priv fn main_debug(mut opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+priv fn main_debug(mut opts: Options) -> u8 needs { standin.Chars, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
     let temps = ext_temp_set(opts)
     defer { ext_remove_files(temps) }
     let (path, made) = ext_temp(opts, mut temps)?

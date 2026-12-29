@@ -23,8 +23,8 @@ priv struct Lang {
     priv comma: i32 = -1,
     /// The mark that groups digits is longer than a byte, which `sort` cannot read.
     priv long_comma: bool = false,
-    /// Text is UTF-8.
-    priv utf8: bool = false,
+    /// How text is written.
+    priv set: standin.Charset = .Utf8,
     /// The order of text is not named `C` or `POSIX`: `-R` then hashes each text with a zero after it.
     priv hard: bool = false,
     /// `--random-source`'s bytes; without them `-R` hashes with the run's own seed.
@@ -63,8 +63,8 @@ priv fn lang_new(ctype: standin.Data, numeric: standin.Data, time: standin.Data,
     l.hard = !collate.is_empty()
     l.ctype = ctype
     l.time = time
+    l.set = standin.charset_of(ctype)
     if !ctype.is_empty() {
-        l.utf8 = std.bytes.eq(ctype.text(14), b"UTF-8")
         for i in 128..256 {
             let c: u8 = i.to_u8()
             if (lang_class(l, c) & (CTYPE_PRINT | CTYPE_BLANK | CTYPE_ALNUM)) != 0 { l.own_bytes = true }

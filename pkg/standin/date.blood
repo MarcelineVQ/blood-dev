@@ -1,37 +1,198 @@
-/// `strftime` as GNU's tools extend it: `%N`, `%:z`, padding flags and widths, in English.
+/// `strftime` as GNU's tools extend it (gnulib's `strftime.c`): `%N`, `%:z`, `%q`, padding flags and
+/// widths, in the language of `LC_TIME`.
 namespace standin
 
-/// A date layout, the locale's own forms of `%x`, `%X` and `%c`, and the zone names it needs.
-pub struct Dates { format: std.bytes.Bytes, en: bool, zone: Option<time.TimeZone> }
+/// The words and layouts of a language.
+priv struct Words {
+    /// Items 0 to 49 of its `LC_TIME` data: day and month names, am and pm, the layouts.
+    priv items: Vec<std.bytes.Bytes>,
+    /// Months named by themselves, long then short.
+    priv alone: Vec<std.bytes.Bytes> = [],
+    priv digits: Vec<std.bytes.Bytes> = [],
+    priv eras: Vec<Era> = [],
+}
 
-/// Reads the local time zone's file only when `format` prints zone names. A `TZ` that is a rule
-/// (`MST7MDT,M3.2.0`), not a zone, leaves the name out, and [[Dates.nameless]] says so.
-pub fn Dates.new(format: [u8], en: bool) -> Dates needs { std.sys.Fs, std.sys.Env } {
+/// A span of years counted by itself, as Japan's Reiwa.
+priv struct Era { priv up: bool, priv offset: i64, priv from: (i64, i64, i64), priv to: (i64, i64, i64), priv name: std.bytes.Bytes, priv layout: std.bytes.Bytes }
+
+priv const AM: u64 = 38
+priv const DATE_TIME: u64 = 40
+priv const DATE: u64 = 41
+priv const TIME: u64 = 42
+priv const TIME_12: u64 = 43
+priv const ERAS: u64 = 44
+priv const ERA_DATE: u64 = 46
+priv const DIGITS: u64 = 47
+priv const ERA_DATE_TIME: u64 = 48
+priv const ERA_TIME: u64 = 49
+priv const ERA_COUNT: u64 = 50
+priv const ALONE: u64 = 111
+priv const SHORT_ALONE: u64 = 135
+
+priv const ENGLISH: str = "Sun Mon Tue Wed Thu Fri Sat Sunday Monday Tuesday Wednesday Thursday Friday Saturday Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec January February March April May June July August September October November December AM PM"
+
+fn Words.new(t: Data) -> Words {
+    let w: Words = Words { items: [] }
+    if t.is_empty() {
+        for s in ENGLISH.split(" ") { w.items.push(bytes_of(s)) }
+        for s in ["%a %b %e %H:%M:%S %Y", "%m/%d/%y", "%H:%M:%S", "%I:%M:%S %p", "", "", "", "", "", ""] { w.items.push(bytes_of(s)) }
+        for i in 0..24 { w.alone.push(w.items[if i < 12 { 26 + i } else { 2 + i }].clone()) }
+        return w
+    }
+    for i in 0..50 { w.items.push(bytes_of(t.text(i))) }
+    for i in 0..24 { w.alone.push(bytes_of(t.text(if i < 12 { ALONE + i } else { SHORT_ALONE + i - 12 }))) }
+    let rest: [u8] = t.from(DIGITS)
+    let at: u64 = 0
+    for _ in 0..100 {
+        let end: u64 = std.bytes.find_byte(rest, at, rest.len, 0)
+        if end == at { break }
+        w.digits.push(bytes_of(rest[at..end]))
+        at = end + 1
+    }
+    rest = t.from(ERAS)
+    at = 0
+    for _ in 0..t.word(ERA_COUNT) {
+        let end: u64 = std.bytes.find_byte(rest, at, rest.len, 0)
+        if read_era(rest[at..end]) is .Some(e) { w.eras.push(e.clone()) }
+        at = end + 1
+    }
+    w
+}
+
+/// `+:2:2020/01/01:+*:name:layout`
+priv fn read_era(s: [u8]) -> Option<Era> {
+    let part: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while part.len() < 5 {
+        let end: u64 = std.bytes.find_byte(s, at, s.len, ':')
+        if end >= s.len { return .None }
+        part.push(bytes_of(s[at..end]))
+        at = end + 1
+    }
+    let from: (i64, i64, i64) = era_day(part[2].view_of())
+    let to: (i64, i64, i64) = era_day(part[3].view_of())
+    let forward: bool = std.bytes.eq(part[0].view_of(), b"+")
+    .Some(Era { up: if no_later(from, to) { forward } else { !forward }, offset: era_number(part[1].view_of()), from, to, name: part[4].clone(), layout: bytes_of(s[at..s.len]) })
+}
+
+priv fn era_number(s: [u8]) -> i64 {
+    let v: i64 = 0
+    for c in s { if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_i64() } }
+    if s.len > 0 && s[0] == '-' { -v } else { v }
+}
+
+priv fn era_day(s: [u8]) -> (i64, i64, i64) {
+    if std.bytes.eq(s, b"+*") { return (std.i64.MAX, 0, 0) }
+    if std.bytes.eq(s, b"-*") { return (std.i64.MIN, 0, 0) }
+    let a: u64 = std.bytes.find_byte(s, 0, s.len, '/')
+    let b: u64 = std.bytes.find_byte(s, std.num.min(a + 1, s.len), s.len, '/')
+    if b >= s.len { return (0, 0, 0) }
+    (era_number(s[0..a]), era_number(s[a + 1..b]), era_number(s[b + 1..s.len]))
+}
+
+priv fn no_later(a: (i64, i64, i64), b: (i64, i64, i64)) -> bool {
+    let (ay, am, ad): (i64, i64, i64) = a
+    let (by, bm, bd): (i64, i64, i64) = b
+    ay < by || (ay == by && (am < bm || (am == bm && ad <= bd)))
+}
+
+/// A date layout, the language it speaks, and the zone names it needs.
+pub struct Dates { format: std.bytes.Bytes, priv words: Words, priv calendar: Option<Calendar>, priv upper: Vec<u8>, priv lower: Vec<u8>, priv zone: Option<time.TimeZone>, priv rule: Rule }
+
+/// The names in a `TZ` that is no zone but a rule, such as `MST7MDT,M3.2.0,M11.1.0`.
+@derive(std.Default)
+priv struct Rule { priv winter: str, priv off: i64, priv summer: str }
+
+/// The layout `format` in the language of this process's `LC_TIME`. Reads the local time zone's file
+/// only when the layout prints zone names.
+pub fn Dates.new(format: [u8]) -> Dates needs { Chars, std.sys.Fs, std.sys.Env } {
+    let found: Vec<Place> = places()
+    let map: std.ReadMap = found[LC_TIME].map()
+    let words: Words = Words.new(found[LC_TIME].data(map.view_of()))
+    close_map(move map)
+    let set: Charset = charset()
+    let types: std.ReadMap = found[LC_CTYPE].map()
+    let l: Letters = Letters.new(found[LC_CTYPE].data(types.view_of()), Data.empty())
+    let upper: Vec<u8> = [l.byte_case(b.to_u8(), 0) for b in 0..256]
+    let lower: Vec<u8> = [l.byte_case(b.to_u8(), 1) for b in 0..256]
+    close_map(move types)
     let zone: Option<time.TimeZone> = .None
-    if needs_zone(format, en) {
+    let rule: Rule = Rule { winter: "", off: 0, summer: "" }
+    if needs_zone(format, words) {
         zone = match std.sys.Env.var("TZ") {
             .None => read_zone("/etc/localtime"),
             .Some(v) => {
                 let name: str = if v.starts_with(":") { v[1..v.len()].clone() } else { v }
                 if name.is_empty() { .Some(time.TimeZone.utc()) } else if name.starts_with("/") { read_zone(name) }
-                else { (try time.load_system(name)).ok() }
+                else { rule = Rule.new(std.bytes.of_str(name)); (try time.load_system(name)).ok() }
             },
         }
     }
-    Dates { format: bytes_of(format), en, zone }
+    Dates { format: bytes_of(format), words, calendar: if set is .Utf8 { calendar_of(locale("LC_TIME")) } else { .None }, upper, lower, zone, rule }
 }
 
-/// Whether the layout asks for a zone name that could not be found.
-pub fn Dates.nameless(d: Dates) -> bool { needs_zone(d.format.view_of(), d.en) && (d.zone is .None) }
+/// As the C library reads it (`tzset.c`): what follows a good first name counts only when it is right.
+fn Rule.new(s: [u8]) -> Rule {
+    let none: Rule = Rule { winter: "", off: 0, summer: "" }
+    let (winter, at): (str, u64) = zone_name(s, 0)
+    if winter.is_empty() { return none }
+    let west: bool = at < s.len && s[at] == '-'
+    if at < s.len && (west || s[at] == '+') { at += 1 }
+    // Hours, minutes and seconds.
+    let parts: [i64; 3] = [0, 0, 0]
+    let n: u64 = 0
+    let start: u64 = at
+    while n < 3 && at < s.len && std.text.is_ascii_digit(s[at]) {
+        while at < s.len && std.text.is_ascii_digit(s[at]) { parts[n] = std.num.min(parts[n] * 10 + (s[at] - '0').to_i64(), 100); at += 1 }
+        n += 1
+        if n < 3 && at + 1 < s.len && s[at] == ':' && std.text.is_ascii_digit(s[at + 1]) { at += 1 } else { break }
+    }
+    let off: i64 = std.num.min(parts[0], 24) * 3600 + std.num.min(parts[1], 59) * 60 + std.num.min(parts[2], 59)
+    if !west { off = -off }
+    if at == start || at == s.len { return Rule { winter: winter.clone(), off, summer: winter } }
+    let (summer, _) = zone_name(s, at)
+    if summer.is_empty() { none } else { Rule { winter, off, summer } }
+}
 
-priv fn needs_zone(f: [u8], en: bool) -> bool {
+/// The zone name at `s[from]`, three letters or more or anything in `<>`, and where it ends.
+priv fn zone_name(s: [u8], from: u64) -> (str, u64) {
+    let quoted: bool = from < s.len && s[from] == '<'
+    let start: u64 = if quoted { from + 1 } else { from }
+    let at: u64 = start
+    while at < s.len && ((s[at] | 32) >= 'a' && (s[at] | 32) <= 'z' || (quoted && (std.text.is_ascii_digit(s[at]) || s[at] == '+' || s[at] == '-'))) { at += 1 }
+    if at < start + 3 || (quoted && (at == s.len || s[at] != '>')) { return ("", at) }
+    (std.text.from_utf8_lossy(s[start..at]), if quoted { at + 1 } else { at })
+}
+
+test "zone names in a rule" {
+    let shown: fn(str) -> str = { v => let r: Rule = Rule.new(std.bytes.of_str(v)); "${r.winter} ${r.off} ${r.summer}" }
+    assert shown("MST7MDT,M3.2.0,M11.1.0") == "MST -25200 MDT" && shown("<-03>3") == "-03 10800 -03".replace("10800", "-10800")
+    assert shown("Foo/Bar") == "Foo 0 Foo" && shown("FO5") == " 0 " && shown("EST5ED") == " 0 " && shown("AAA-14:30:20") == "AAA 52220 AAA" && shown("EST99") == "EST -86400 EST"
+}
+
+priv fn needs_zone(f: [u8], w: Words) -> bool {
     let after: bool = false
-    for c in f { if after { if c == 'Z' || (c == 'c' && en) { return true }; after = has("-_0^#+:123456789EO", c) } else { after = c == '%' } }
+    for c in f {
+        if !after { after = c == '%'; continue }
+        if c == 'Z' { return true }
+        if c == 'c' && (holds_z(w.items[DATE_TIME].view_of()) || holds_z(w.items[ERA_DATE_TIME].view_of())) { return true }
+        if (c == 'X' || c == 'r') && (holds_z(w.items[TIME].view_of()) || holds_z(w.items[TIME_12].view_of())) { return true }
+        after = has("-_0^#+:123456789EO", c)
+    }
     false
 }
 
+priv fn holds_z(s: [u8]) -> bool { std.bytes.find_byte(s, 0, s.len, 'Z') < s.len }
+
 priv fn read_zone(path: str) -> Option<time.TimeZone> needs { std.sys.Fs } {
-    try { .Some(time.TimeZone.parse(std.sys.Fs.read(path)?)?) } catch { _ => .None }
+    try { .Some(time.TimeZone.parse(std.sys.Fs.read(path)?)?) } catch { std.sys.IoError { .. } | time.TzError { .. } => .None }
+}
+
+/// An instant in local time.
+priv struct Moment {
+    priv sec: i64, priv nsec: u32, priv off: i64, priv zone: str,
+    priv year: u64, priv month: u64, priv day: u64, priv yday: u64, priv wday: u64, priv tod: u64, priv days: i64,
+    priv other: Option<CalendarDate>,
 }
 
 /// Appends the instant `sec.nsec` in local time; a year GNU's `localtime` or this one cannot hold prints as seconds.
@@ -39,90 +200,205 @@ pub fn push_date(mut out: std.bytes.Bytes, d: Dates, sec: i64, nsec: u32) needs 
     if sec > 253_402_300_799 || sec < -62_135_596_800 { out.push_i64(sec); return }
     let t: std.time.Timestamp = std.time.Timestamp { ns: std.num.clamp(sec, -9_223_372_035, 9_223_372_035) * 1_000_000_000 }
     let off: i64 = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
-    let name: str = if d.zone is .Some(z) { z.offset_at(sec).abbrev.clone() } else { "" }
-    push_date_at(mut out, d.format.view_of(), sec, nsec, off, d.en, name)
+    let m: Moment = moment(sec, nsec, off, if d.zone is .Some(z) { z.offset_at(sec).abbrev.clone() } else if off == d.rule.off { d.rule.winter.clone() } else { d.rule.summer.clone() })
+    if d.calendar is .Some(c) { m.other = Calendar.date(c, m.year, m.month, m.day) }
+    push_layout(mut out, d.format.view_of(), d, m, false, 0)
 }
 
-priv fn push_date_at(mut out: std.bytes.Bytes, fmt: [u8], sec: i64, nsec: u32, off: i64, en: bool, zone: str) {
+priv fn moment(sec: i64, nsec: u32, off: i64, zone: str) -> Moment {
     let days: i64 = std.i64.div_floor(sec + off, 86400)
-    let tod: u64 = std.i64.rem_floor(sec + off, 86400).to_u64()
     let date: std.time.Date = std.time.civil_from_days(days)
-    let hour: u64 = tod / 3600
-    let h12: u64 = (hour + 11) % 12 + 1
-    let yday: u64 = (days - std.time.days_from_civil(std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) })).to_u64()
-    let wday: u64 = std.i64.rem_floor(days + 4, 7).to_u64()
-    let year: i64 = date.year.to_i64()
+    Moment {
+        sec, nsec, off, zone: zone.clone(), year: date.year.to_u64(), month: date.month.to_u64(), day: date.day.to_u64(),
+        yday: (days - first_day(date.year)).to_u64(), wday: std.i64.rem_floor(days + 4, 7).to_u64(), tod: std.i64.rem_floor(sec + off, 86400).to_u64(), days, other: .None,
+    }
+}
+
+priv fn first_day(year: i32) -> i64 { std.time.days_from_civil(std.time.Date { year, month: std.time.Month(1), day: std.time.Day(1) }) }
+
+/// Writes `m` by the layout `fmt`. `inner` is inside a layout of the language itself, where the C
+/// library reads and not GNU's tool: no other calendar, and `%O` means the language's own digits.
+/// `years` is the padding for years that ask for none.
+priv fn push_layout(mut out: std.bytes.Bytes, fmt: [u8], d: Dates, m: Moment, inner: bool, years: u8) {
     let i: u64 = 0
     while i < fmt.len {
-        if fmt[i] != '%' || i + 1 >= fmt.len { out.push_byte(fmt[i]); i += 1; continue }
+        if fmt[i] != '%' { out.push_byte(fmt[i]); i += 1; continue }
+        let from: u64 = i
         i += 1
-        let pad: u8 = 0u8
-        let from: u64 = i - 1
+        let pad: u8 = 0
         let upper: bool = false
         let swap: bool = false
-        let colons: u64 = 0
+        let lower: bool = false
         while i < fmt.len && has("-_0^#+", fmt[i]) { if fmt[i] == '^' { upper = true } else if fmt[i] == '#' { swap = true } else { pad = fmt[i] }; i += 1 }
-        let width: u64 = 0
-        while i < fmt.len && fmt[i] >= '0' && fmt[i] <= '9' && width < 1000 { width = width * 10 + (fmt[i] - '0').to_u64(); i += 1 }
-        while i < fmt.len && fmt[i] == ':' { colons += 1; i += 1 }
-        if i < fmt.len && (fmt[i] == 'E' || fmt[i] == 'O') { i += 1 }
-        if i >= fmt.len { out.push_bytes(fmt[from..fmt.len]); return }
-        let c: u8 = fmt[i]
-        i += 1
-        let num: Option<(u64, u64, u8)> = match c {
-            'Y' => .Some((year.to_u64(), 1, '0')), 'y' => .Some((year.to_u64() % 100, 2, '0')), 'C' => .Some((year.to_u64() / 100, 2, '0')),
-            'm' => .Some((date.month.to_u64(), 2, '0')), 'd' => .Some((date.day.to_u64(), 2, '0')), 'e' => .Some((date.day.to_u64(), 2, '_')),
-            'H' => .Some((hour, 2, '0')), 'k' => .Some((hour, 2, '_')), 'I' => .Some((h12, 2, '0')), 'l' => .Some((h12, 2, '_')),
-            'M' => .Some((tod / 60 % 60, 2, '0')), 'S' => .Some((tod % 60, 2, '0')),
-            'j' => .Some((yday + 1, 3, '0')), 'u' => .Some(((wday + 6) % 7 + 1, 1, '0')), 'w' => .Some((wday, 1, '0')),
-            'U' => .Some(((yday + 7 - wday) / 7, 2, '0')), 'W' => .Some(((yday + 7 - (wday + 6) % 7) / 7, 2, '0')),
-            'q' => .Some(((date.month.to_u64() + 2) / 3, 1, '0')),
-            'V' | 'G' | 'g' => {
-                // The ISO week belongs to the year of its Thursday.
-                let thu: std.time.Date = std.time.civil_from_days(days - ((wday + 6) % 7).to_i64() + 3)
-                let jan1: i64 = std.time.days_from_civil(std.time.Date { year: thu.year, month: std.time.Month(1), day: std.time.Day(1) })
-                if c == 'V' { .Some(((std.time.days_from_civil(thu) - jan1).to_u64() / 7 + 1, 2, '0')) }
-                else if c == 'G' { .Some((thu.year.to_u64(), 1, '0')) } else { .Some((thu.year.to_u64() % 100, 2, '0')) }
-            },
-            _ => .None,
-        }
-        if num is .Some((v, w, p)) {
-            if pad == '-' { out.push_u64(v); continue }
-            let d: str = "$v"
-            let want: u64 = if width > 0 { width } else { w }
-            let fill: u8 = if pad == '_' || (pad == 0u8 && p == '_') { ' ' } else { '0' }
-            for _ in d.len()..std.num.max(want, d.len()) { out.push_byte(fill) }
-            out.push_str(d)
-            continue
-        }
-        let inner: str = match c {
-            'F' => if width > 6 { "%0${width - 6}Y-%m-%d" } else { "%Y-%m-%d" }, 'T' => "%H:%M:%S", 'R' => "%H:%M", 'D' => "%m/%d/%y", 'r' => "%I:%M:%S %p",
-            'X' => if en { "%r" } else { "%T" }, 'x' => if en { "%m/%d/%Y" } else { "%D" },
-            'c' => if en { "%a %d %b %Y %r %Z" } else { "%a %b %e %H:%M:%S %Y" }, _ => "",
-        }
+        let width: Option<u64> = .None
+        while i < fmt.len && fmt[i] >= '0' && fmt[i] <= '9' { width = .Some(std.num.min((width ?? 0) * 10 + (fmt[i] - '0').to_u64(), 100_000)); i += 1 }
+        let way: u8 = 0
+        if i < fmt.len && (fmt[i] == 'E' || fmt[i] == 'O') { way = fmt[i]; i += 1 }
+        let colons: u64 = 0
+        while i + colons < fmt.len && fmt[i + colons] == ':' { colons += 1 }
+        if colons > 0 && i + colons < fmt.len && fmt[i + colons] == 'z' { i += colons } else { colons = 0 }
         let s: std.bytes.Bytes = std.bytes.Bytes.new()
-        if inner.len() > 0 { push_date_at(mut s, inner, sec, nsec, off, en, zone) }
-        else if c == 'n' { s.push_byte('\n') } else if c == 't' { s.push_byte('\t') } else if c == '%' { s.push_byte('%') }
-        else if c == 's' { s.push_i64(sec) }
-        else if c == 'a' || c == 'A' || c == 'b' || c == 'h' || c == 'B' {
-            let noon: std.time.DateTime = std.time.DateTime { date, time: std.time.TimeOfDay { hour: 12u8, minute: 0u8, second: 0u8, nano: 0u32 } }
-            s.push_str(std.time.format_civil(noon, if c == 'a' { "%a" } else if c == 'A' { "%A" } else if c == 'B' { "%B" } else { "%b" }))
-        } else if c == 'Z' { s.push_str(zone) }
-        else if c == 'p' || c == 'P' { s.push_str(if c == 'P' { if hour < 12 { "am" } else { "pm" } } else if hour < 12 { "AM" } else { "PM" }) }
-        else if c == 'N' {
-            let d: str = "${1_000_000_000u64 + nsec.to_u64()}"
-            let digits: u64 = if width > 0 { width } else { 9 }
-            for k in 0..digits { s.push_byte(if k < 9 { d.byte(k + 1) } else { '0' }) }
+        let c: u8 = if i < fmt.len { fmt[i] } else { 0 }
+        i += 1
+        let bad: bool = if way == 'E' { has("%aAbhBDdeFHIkljMmNSUVgGWw", c) } else if way == 'O' { has("%aADcxXF", c) } else { false }
+        if c == 0 || (c == '%' && i - 1 != from + 1) {
+            // The layout ends too early; a `%` here starts anew.
+            i = std.num.min(i - 1, fmt.len)
+            s.push_bytes(fmt[from..i])
+        } else if bad || colons > 3 {
+            // GNU looks at the `#` before it finds that there is no such field.
+            if swap && way == 'E' && (c == 'b' || c == 'h') { upper = true }
+            s.push_bytes(fmt[from..i])
+        } else if !inner && way == 'E' && has("CYy", c) { push_layout(mut s, if c == 'C' { "%EC" } else if c == 'Y' { "%EY" } else { "%Ey" }, d, m, true, 0) }
+        else if number_of(c, way, d, m, inner) is .Some(n) {
+            push_number(mut out, n, pad, width, years, if way == 'O' { 1u8 } else { 0u8 }, d, m, inner)
+            continue
         } else if c == 'z' {
-            let a: u64 = (if off < 0 { -off } else { off }).to_u64()
-            s.push_byte(if off < 0 { '-' } else { '+' })
-            s.push_u64(a / 36000); s.push_u64(a / 3600 % 10)
-            if colons > 0 { s.push_byte(':') }
-            s.push_u64(a / 600 % 6); s.push_u64(a / 60 % 10)
-            if colons > 1 { s.push_byte(':'); s.push_u64(a / 10 % 6); s.push_u64(a % 10) }
-        } else { s.push_bytes(fmt[from..i]) }
-        let lower: bool = swap && (c == 'Z' || c == 'p')
-        if pad != '-' && c != 'N' { for _ in s.len()..std.num.max(width, s.len()) { out.push_byte(if pad == '0' || pad == '+' { '0' } else { ' ' }) } }
-        for b in s.view_of() { out.push_byte(if (upper || (swap && !lower)) && b >= 'a' && b <= 'z' { b - 32u8 } else if lower && b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) }
+            push_offset(mut out, m.off, colons, pad, width)
+            continue
+        } else if c == 's' {
+            let t: str = "${if m.sec < 0 { -m.sec } else { m.sec }}"
+            push_padded(mut out, t, m.sec < 0, false, pad, width ?? 1)
+            continue
+        } else if c == 'N' {
+            let wide: u64 = if (width ?? 0) == 0 { 9 } else { width ?? 9 }
+            let t: str = "${1_000_000_000u64 + m.nsec.to_u64()}"
+            let n: u64 = 9
+            while n > wide || (n > 1 && t.byte(n) == '0') { n -= 1 }
+            out.push_str(t[1..n + 1])
+            if pad != '-' { for _ in n..wide { out.push_byte(if pad == '_' { ' ' } else { '0' }) } }
+            continue
+        } else {
+            let month: bool = c == 'b' || c == 'h' || c == 'B'
+            if swap && (month || c == 'a' || c == 'A') { upper = true }
+            if c == 'P' || (swap && (c == 'p' || c == 'Z')) { lower = true }
+            let item: Option<u64> = .None
+            let plain: str = match c { 'T' => "%H:%M:%S", 'R' => "%H:%M", 'D' => "%m/%d/%y", _ => "" }
+            match c {
+                'T' | 'R' | 'D' => {}, '%' => s.push_byte('%'), 'n' => s.push_byte('\n'), 't' => s.push_byte('\t'),
+                'a' => s.push_bytes(d.words.items[m.wday].view_of()), 'A' => s.push_bytes(d.words.items[7 + m.wday].view_of()),
+                'p' | 'P' => s.push_bytes(d.words.items[if m.tod < 43200 { AM } else { AM + 1 }].view_of()),
+                'Z' => s.push_str(m.zone),
+                'b' | 'h' | 'B' => {
+                    if !inner && d.calendar is .Some(k) && m.other is .Some(o) { s.push_str(Calendar.month_name(k, o.name, c == 'B')) }
+                    else if way == 'O' { s.push_bytes(d.words.alone[m.month - 1 + (if c == 'B' { 0 } else { 12 })].view_of()) }
+                    else { s.push_bytes(d.words.items[m.month - 1 + (if c == 'B' { 26 } else { 14 })].view_of()) }
+                },
+                'F' => {
+                    if pad == 0 && (width is .None) { plain = "%+4Y-%m-%d" } else {
+                        let w: u64 = width ?? 0
+                        let year: u64 = if !inner && m.other is .Some(o) { o.year } else { m.year }
+                        plain = if w <= 6 { if pad == '+' && year > 9999 { "%+Y-%m-%d" } else { "%-Y-%m-%d" } }
+                            else { "%${if pad == 0 { "" } else { std.text.from_scalar(pad.to_u32()) }}${w - 6}Y-%m-%d" }
+                    }
+                },
+                'c' => item = .Some(if way == 'E' && d.words.items[ERA_DATE_TIME].len() > 0 { ERA_DATE_TIME } else { DATE_TIME }),
+                'X' => item = .Some(if way == 'E' && d.words.items[ERA_TIME].len() > 0 { ERA_TIME } else { TIME }),
+                'r' => if d.words.items[TIME_12].len() > 0 { item = .Some(TIME_12) } else { plain = "%I:%M:%S %p" },
+                'x' => {
+                    if !inner && d.calendar is .Some(k) && (m.other is .Some(_)) { plain = if k is .Persian { "%OY/%Om/%Od" } else { "%d/%m/%Y" } }
+                    else { item = .Some(if way == 'E' && d.words.items[ERA_DATE].len() > 0 { ERA_DATE } else { DATE }) }
+                },
+                'C' => if era_at(d.words, m) is .Some(e) { s.push_bytes(e.name.view_of()) },
+                'Y' => if era_at(d.words, m) is .Some(e) { push_layout(mut s, e.layout.view_of(), d, m, true, pad) },
+                _ => s.push_bytes(fmt[from..i]),
+            }
+            if plain.len() > 0 { push_layout(mut s, plain, d, m, inner, 0) }
+            if item is .Some(k) { push_layout(mut s, d.words.items[k].view_of(), d, m, true, 0) }
+        }
+        if pad != '-' { for _ in s.len()..std.num.max(width ?? 0, s.len()) { out.push_byte(if pad == '0' || pad == '+' { '0' } else { ' ' }) } }
+        for b in s.view_of() { out.push_byte(if lower { d.lower[b.to_u64()] } else if upper { d.upper[b.to_u64()] } else { b }) }
     }
+}
+
+priv fn era_at(w: Words, m: Moment) -> Option<Era> {
+    let day: (i64, i64, i64) = (m.year.to_i64(), m.month.to_i64(), m.day.to_i64())
+    for e in w.eras { if (no_later(e.from, day) && no_later(day, e.to)) || (no_later(e.to, day) && no_later(day, e.from)) { return .Some(e.clone()) } }
+    .None
+}
+
+/// A number to print: at least `digits` of them, filled with `fill`. `year` numbers can take a sign.
+@derive(Copy)
+priv struct Count { priv v: u64, priv digits: u64, priv fill: u8 = '0', priv year: bool = false, priv era: bool = false }
+
+priv fn number_of(c: u8, way: u8, d: Dates, m: Moment, inner: bool) -> Option<Count> {
+    let hour: u64 = m.tod / 3600
+    let h12: u64 = (hour + 11) % 12 + 1
+    let mine: Option<CalendarDate> = if inner { .None } else { m.other }
+    let (year, month, day): (u64, u64, u64) = if mine is .Some(o) { (o.year, o.month, o.day) } else { (m.year, m.month, m.day) }
+    if way == 'E' && has("CYy", c) && era_at(d.words, m) is .Some(e) {
+        if c != 'y' { return .None }
+        let (from, _month, _day): (i64, i64, i64) = e.from
+        // There was no year 0.
+        let past: i64 = m.year.to_i64() - (if from < 0 { from + 1 } else { from })
+        return .Some(Count { v: (e.offset + (if e.up { past } else { -past })).to_u64(), digits: 2, era: true })
+    }
+    match c {
+        // The C library itself writes a year as short as it is.
+        'Y' => .Some(Count { v: year, digits: if inner { 1 } else { 4 }, year: true }),
+        'y' => .Some(Count { v: m.year % 100, digits: 2, year: true }), 'C' => .Some(Count { v: m.year / 100, digits: if inner { 1 } else { 2 }, year: true }),
+        'm' => .Some(Count { v: month, digits: 2 }), 'd' => .Some(Count { v: day, digits: 2 }), 'e' => .Some(Count { v: day, digits: 2, fill: ' ' }),
+        'H' => .Some(Count { v: hour, digits: 2 }), 'k' => .Some(Count { v: hour, digits: 2, fill: ' ' }),
+        'I' => .Some(Count { v: h12, digits: 2 }), 'l' => .Some(Count { v: h12, digits: 2, fill: ' ' }),
+        'M' => .Some(Count { v: m.tod / 60 % 60, digits: 2 }), 'S' => .Some(Count { v: m.tod % 60, digits: 2 }),
+        'j' => .Some(Count { v: m.yday + 1, digits: 3 }), 'u' => .Some(Count { v: (m.wday + 6) % 7 + 1, digits: 1 }), 'w' => .Some(Count { v: m.wday, digits: 1 }),
+        'U' => .Some(Count { v: (m.yday + 7 - m.wday) / 7, digits: 2 }), 'W' => .Some(Count { v: (m.yday + 7 - (m.wday + 6) % 7) / 7, digits: 2 }),
+        'q' => .Some(Count { v: (m.month + 2) / 3, digits: 1 }),
+        'V' | 'G' | 'g' => {
+            // The ISO week belongs to the year of its Thursday.
+            let thu: i64 = m.days - ((m.wday + 6) % 7).to_i64() + 3
+            let y: i32 = std.time.civil_from_days(thu).year
+            if c == 'V' { .Some(Count { v: (thu - first_day(y)).to_u64() / 7 + 1, digits: 2 }) }
+            else if c == 'G' { .Some(Count { v: y.to_u64(), digits: if inner { 1 } else { 4 }, year: true }) } else { .Some(Count { v: y.to_u64() % 100, digits: 2, year: true }) }
+        },
+        _ => .None,
+    }
+}
+
+/// `own` is 1 after `%O`: the language's digits inside its own layouts, Persian ones in that calendar.
+priv fn push_number(mut out: std.bytes.Bytes, n: Count, flag: u8, width: Option<u64>, years: u8, own: u8, d: Dates, m: Moment, inner: bool) {
+    let pad: u8 = if flag == 0 && (n.year || n.era) { years } else { flag }
+    if pad == 0 { pad = n.fill }
+    if pad == ' ' { pad = '_' }
+    if own == 1 && inner && n.v < d.words.digits.len() {
+        let t: std.bytes.Bytes = d.words.digits[n.v].clone()
+        for _ in t.len()..std.num.max(width ?? 0, t.len()) { if pad != '-' { out.push_byte(if pad == '_' { ' ' } else { '0' }) } }
+        out.push_bytes(t.view_of())
+        return
+    }
+    let want: u64 = width ?? n.digits
+    let plus: bool = n.year && pad == '+' && ((if n.digits == 2 { 99u64 } else { 9999u64 }) < n.v || n.digits < want)
+    if own == 1 && !inner && (d.calendar is .Some(.Persian)) && (m.other is .Some(_)) {
+        let t: str = "${n.v}"
+        for _ in t.len()..std.num.max(want, t.len()) { if pad != '-' { out.push_byte(if pad == '_' { ' ' } else { '0' }) } }
+        for k in 0..t.len() { out.push_byte(0xDB); out.push_byte(0xB0 + (t.byte(k) - '0')) }
+        return
+    }
+    push_padded(mut out, "${n.v}", false, plus, pad, want)
+}
+
+/// Digits, filled up to `width` with spaces before the sign or zeros after it.
+priv fn push_padded(mut out: std.bytes.Bytes, t: str, minus: bool, plus: bool, pad: u8, width: u64) {
+    let have: u64 = t.len() + (if minus || plus { 1 } else { 0 })
+    let fill: u64 = if pad == '-' || have > width { 0 } else { width - have }
+    if pad == '_' { for _ in 0..fill { out.push_byte(' ') } }
+    if minus { out.push_byte('-') } else if plus { out.push_byte('+') }
+    if pad != '_' { for _ in 0..fill { out.push_byte('0') } }
+    out.push_str(t)
+}
+
+/// The distance from Greenwich: `+hhmm`, with one colon `+hh:mm`, with two `+hh:mm:ss`, with three as short as it can be.
+priv fn push_offset(mut out: std.bytes.Bytes, off: i64, colons: u64, pad: u8, width: Option<u64>) {
+    let a: u64 = (if off < 0 { -off } else { off }).to_u64()
+    let kind: u64 = if colons < 3 { colons } else if a % 60 != 0 { 2 } else if a / 60 % 60 != 0 { 1 } else { 3 }
+    let parts: Vec<u64> = match kind { 3 => [a / 3600], 2 => [a / 3600, a / 60 % 60, a % 60], _ => [a / 3600, a / 60 % 60] }
+    let t: str = ""
+    for k in 0..parts.len() {
+        if k > 0 && kind != 0 { t.push(":") }
+        // Leading zeros are padding, not digits.
+        if parts[k] < 10 && (k > 0 && (kind != 0 || parts[0] > 0)) { t.push("0") }
+        if kind == 0 && k == 0 && parts[0] == 0 { continue }
+        t.push("${parts[k]}")
+    }
+    push_padded(mut out, t, off < 0, true, pad, width ?? (match kind { 0 => 5, 1 => 6, 2 => 9, _ => 3 }))
 }

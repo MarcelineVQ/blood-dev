@@ -69,17 +69,17 @@ priv fn gnu_longs() -> Vec<standin.Long> {
     ]
 }
 
-priv fn gnu_str(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+priv fn gnu_str(b: std.bytes.Bytes) -> str { standin.held(b.view_of()) }
 
 /// `before`, then `s` in quotes as GNU's `quote` writes them.
-priv fn gnu_quote(before: str, s: [u8], utf8: bool) -> str { "$before${gnu_str(standin.quote(s, utf8))}" }
+priv fn gnu_quote(before: str, s: [u8], set: standin.Charset) -> str { "$before${gnu_str(standin.quote(s, set))}" }
 
-priv fn gnu_bad_key(def: [u8], why: str, utf8: bool) -> SortFault { SortFault.Usage { msg: gnu_quote("$why: invalid field specification ", def, utf8) } }
+priv fn gnu_bad_key(def: [u8], why: str, set: standin.Charset) -> SortFault { SortFault.Usage { msg: gnu_quote("$why: invalid field specification ", def, set) } }
 
 /// The number at `at`; one too large to hold counts as the largest.
-priv fn gnu_count(def: [u8], mut at: u64, why: str, utf8: bool) -> u64 fails { SortFault } {
+priv fn gnu_count(def: [u8], mut at: u64, why: str, set: standin.Charset) -> u64 fails { SortFault } {
     let from: u64 = at
-    let .Some(n) = cli_digits(def, mut at) else { fail SortFault.Usage { msg: gnu_quote("$why: invalid count at start of ", def[from..def.len], utf8) } }
+    let .Some(n) = cli_digits(def, mut at) else { fail SortFault.Usage { msg: gnu_quote("$why: invalid count at start of ", def[from..def.len], set) } }
     n.value
 }
 
@@ -100,29 +100,29 @@ priv fn gnu_letters(s: [u8], mut at: u64, mut k: GnuKey, start: bool, end: bool)
 }
 
 /// `-k`'s `F[.C][OPTS][,F[.C][OPTS]]`.
-priv fn gnu_key(def: [u8], utf8: bool) -> GnuKey fails { SortFault } {
+priv fn gnu_key(def: [u8], set: standin.Charset) -> GnuKey fails { SortFault } {
     let k: GnuKey = GnuKey {}
     let at: u64 = 0
-    k.start = gnu_count(def, mut at, "invalid number at field start", utf8)?
-    if k.start == 0 { fail gnu_bad_key(def, "field number is zero", utf8) }
+    k.start = gnu_count(def, mut at, "invalid number at field start", set)?
+    if k.start == 0 { fail gnu_bad_key(def, "field number is zero", set) }
     k.start -= 1
     if at < def.len && def[at] == '.' {
         at += 1
-        k.skip = gnu_count(def, mut at, "invalid number after '.'", utf8)?
-        if k.skip == 0 { fail gnu_bad_key(def, "character offset is zero", utf8) }
+        k.skip = gnu_count(def, mut at, "invalid number after '.'", set)?
+        if k.skip == 0 { fail gnu_bad_key(def, "character offset is zero", set) }
         k.skip -= 1
     }
     if k.start == 0 && k.skip == 0 { k.start = GNU_NONE }
     gnu_letters(def, mut at, mut k, true, false)
     if at < def.len && def[at] == ',' {
         at += 1
-        k.end = gnu_count(def, mut at, "invalid number after ','", utf8)?
-        if k.end == 0 { fail gnu_bad_key(def, "field number is zero", utf8) }
+        k.end = gnu_count(def, mut at, "invalid number after ','", set)?
+        if k.end == 0 { fail gnu_bad_key(def, "field number is zero", set) }
         k.end -= 1
-        if at < def.len && def[at] == '.' { at += 1; k.end_char = gnu_count(def, mut at, "invalid number after '.'", utf8)? }
+        if at < def.len && def[at] == '.' { at += 1; k.end_char = gnu_count(def, mut at, "invalid number after '.'", set)? }
         gnu_letters(def, mut at, mut k, false, true)
     }
-    if at < def.len { fail gnu_bad_key(def, "stray character in field spec", utf8) }
+    if at < def.len { fail gnu_bad_key(def, "stray character in field spec", set) }
     k
 }
 
@@ -143,13 +143,13 @@ priv fn gnu_old_key(w: [u8]) -> Option<GnuKey> {
 }
 
 /// `-F[.C][OPTS]` after an old key: where it ends.
-priv fn gnu_old_end(w: [u8], mut k: GnuKey, utf8: bool) fails { SortFault } {
+priv fn gnu_old_end(w: [u8], mut k: GnuKey, set: standin.Charset) fails { SortFault } {
     let at: u64 = 1
-    k.end = gnu_count(w, mut at, "invalid number after '-'", utf8)?
-    if at < w.len && w[at] == '.' { at += 1; k.end_char = gnu_count(w, mut at, "invalid number after '.'", utf8)? }
+    k.end = gnu_count(w, mut at, "invalid number after '-'", set)?
+    if at < w.len && w[at] == '.' { at += 1; k.end_char = gnu_count(w, mut at, "invalid number after '.'", set)? }
     if k.end_char == 0 && k.end > 0 { k.end -= 1 }
     gnu_letters(w, mut at, mut k, false, true)
-    if at < w.len { fail gnu_bad_key(w, "stray character in field spec", utf8) }
+    if at < w.len { fail gnu_bad_key(w, "stray character in field spec", set) }
 }
 
 /// Whether the key orders lines the default way, forwards or backwards.
@@ -182,7 +182,7 @@ priv fn gnu_spec(k: GnuKey) -> KeySpec {
 
 /// `-S`: KiB unless a letter says otherwise, `b` for bytes, `%` of this computer's memory.
 priv fn gnu_size(v: [u8], option: str, place: GnuPlace) -> u64 fails { SortFault } {
-    let utf8: bool = place.lang.utf8
+    let set: standin.Charset = place.lang.set
     let last: u8 = if v.len > 0 { v[v.len - 1] } else { 0 }
     let why: standin.NumberFault = .Suffix
     if last == 'b' || last == '%' {
@@ -203,30 +203,30 @@ priv fn gnu_size(v: [u8], option: str, place: GnuPlace) -> u64 fails { SortFault
             .Err(e) => { why = e },
         }
     }
-    fail SortFault.Usage { msg: gnu_str(standin.number_message(why, option, v, utf8)) }
+    fail SortFault.Usage { msg: gnu_str(standin.number_message(why, option, v, set)) }
 }
 
 priv fn gnu_batch(v: [u8], place: GnuPlace) -> u64 fails { SortFault } {
-    let utf8: bool = place.lang.utf8
+    let set: standin.Charset = place.lang.set
     let most: u64 = place.files.saturating_sub(3)
     match standin.number(v, "", std.u64.MAX, false, true) {
-        .Ok(n) if n.value < 2 => fail SortFault.Usage { msg: "${gnu_quote("invalid --batch-size argument ", v, utf8)}\n${place.prog}: ${gnu_quote("minimum --batch-size argument is ", b"2", utf8)}" },
+        .Ok(n) if n.value < 2 => fail SortFault.Usage { msg: "${gnu_quote("invalid --batch-size argument ", v, set)}\n${place.prog}: ${gnu_quote("minimum --batch-size argument is ", b"2", set)}" },
         .Ok(n) if n.value <= most => std.num.clamp<u64>(n.value, 2, std.num.max(2, cli_max_batch(place.files))),
-        .Ok(_) | .Err(.TooLarge) => fail SortFault.Usage { msg: "${gnu_quote("--batch-size argument ", v, utf8)} too large\n${place.prog}: maximum --batch-size argument with current rlimit is $most" },
-        .Err(e) => fail SortFault.Usage { msg: gnu_str(standin.number_message(e, "--batch-size", v, utf8)) },
+        .Ok(_) | .Err(.TooLarge) => fail SortFault.Usage { msg: "${gnu_quote("--batch-size argument ", v, set)} too large\n${place.prog}: maximum --batch-size argument with current rlimit is $most" },
+        .Err(e) => fail SortFault.Usage { msg: gnu_str(standin.number_message(e, "--batch-size", v, set)) },
     }
 }
 
-priv fn gnu_separator(v: [u8], utf8: bool) -> u8 fails { SortFault } {
+priv fn gnu_separator(v: [u8], set: standin.Charset) -> u8 fails { SortFault } {
     if v.len == 0 { fail SortFault.Usage { msg: "empty tab" } }
     if v.len == 1 { return v[0] }
-    if !std.bytes.eq(v, b"\\0") { fail SortFault.Usage { msg: gnu_quote("multi-character tab ", v, utf8) } }
+    if !std.bytes.eq(v, b"\\0") { fail SortFault.Usage { msg: gnu_quote("multi-character tab ", v, set) } }
     0
 }
 
 /// `--sort`'s and `--check`'s words, or GNU's list of them.
-priv fn gnu_word(option: str, v: [u8], words: Vec<str>, letters: Vec<u8>, utf8: bool) -> u8 fails { SortFault } {
-    match standin.choice(option, v, words, letters, utf8) {
+priv fn gnu_word(option: str, v: [u8], words: Vec<str>, letters: Vec<u8>, set: standin.Charset) -> u8 fails { SortFault } {
+    match standin.choice(option, v, words, letters, set) {
         .Ok(c) => c,
         .Err(m) => {
             let text: str = gnu_str(m)
@@ -244,13 +244,13 @@ priv fn gnu_same(old: Option<std.bytes.Bytes>, v: [u8], what: str) fails { SortF
 /// `_POSIX2_VERSION`, or the version GNU is built for; between 2001 and 2008 the old keys were no longer read.
 priv fn gnu_old_keys() -> bool needs { std.sys.Env } {
     let v: str = std.sys.Env.var("_POSIX2_VERSION") ?? ""
-    let n: i64 = std.num.parse_i64(v) catch { _ => 200809 }
+    let n: i64 = std.num.parse_i64(v) catch { std.Malformed { .. } | std.Overflow { .. } => 200809 }
     n < 200112 || n >= 200809
 }
 
 /// Reads the whole command line into what the sort needs, or fails with GNU's message for the first mistake.
 priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } fails { SortFault } {
-    let utf8: bool = place.lang.utf8
+    let set: standin.Charset = place.lang.set
     let o: Options = Options {
         prog_name: place.prog.clone(), global: KeyFlags {}, keys: [], sep: .None, unique: false, stable: false, check: .None, merge: false,
         zero_terminated: false, output_path: .None, buffer_size: 0, temp_dirs: [], parallel: 0, batch_size: 0,
@@ -295,21 +295,21 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
                 match key {
                     .Some(found) => {
                         let k: GnuKey = found
-                        if pair { r.at += 1; gnu_old_end(raw[r.at - 1].view_of(), mut k, utf8)? }
+                        if pair { r.at += 1; gnu_old_end(raw[r.at - 1].view_of(), mut k, set)? }
                         keys.push(k)
                     },
                     .None => o.files.push(std.path.OsPath.from_bytes(v)),
                 }
             },
             GNU_SORT => {
-                let c: u8 = gnu_word("--sort", v, ["general-numeric", "human-numeric", "month", "numeric", "random", "version"], ['g', 'h', 'M', 'n', 'R', 'V'], utf8)?
+                let c: u8 = gnu_word("--sort", v, ["general-numeric", "human-numeric", "month", "numeric", "random", "version"], ['g', 'h', 'M', 'n', 'R', 'V'], set)?
                 let at: u64 = 0
                 gnu_letters([c], mut at, mut global, true, true)
             },
             'b' | 'd' | 'f' | 'g' | 'h' | 'i' | 'M' | 'n' | 'r' | 'R' | 'V' => { let at: u64 = 0; gnu_letters([code.to_u8()], mut at, mut global, true, true) },
             GNU_CHECK | 'c' | 'C' => {
                 let c: u8 = if code != GNU_CHECK { code.to_u8() } else if !given { 'c' }
-                    else { gnu_word("--check", v, ["quiet", "silent", "diagnose-first"], ['C', 'C', 'c'], utf8)? }
+                    else { gnu_word("--check", v, ["quiet", "silent", "diagnose-first"], ['C', 'C', 'c'], set)? }
                 if checking != 0 && checking != c { fail SortFault.Usage { msg: "options '-cC' are incompatible" } }
                 checking = c
                 o.check = if c == 'c' { .Diagnose } else { .Quiet }
@@ -317,7 +317,7 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
             GNU_COMPRESS => { gnu_same(o.compress, v, "compress programs")?; o.compress = value.clone() },
             GNU_DEBUG => { o.debug = true },
             GNU_FILES0 => { from = value.clone() },
-            'k' => keys.push(gnu_key(v, utf8)?),
+            'k' => keys.push(gnu_key(v, set)?),
             'm' => { o.merge = true },
             GNU_BATCH => { o.batch_size = gnu_batch(v, place)? },
             'o' => { gnu_same(output, v, "output files")?; output = value.clone() },
@@ -325,7 +325,7 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
             's' => { o.stable = true },
             'S' => { o.buffer_size = std.num.max(std.num.max(1, gnu_size(v, if long { "--buffer-size" } else { "-S" }, place)?), o.buffer_size) },
             't' => {
-                let c: u8 = gnu_separator(v, utf8)?
+                let c: u8 = gnu_separator(v, set)?
                 if o.sep is .Some(old) && old != c { fail SortFault.Usage { msg: "incompatible tabs" } }
                 o.sep = .Some(c)
             },
@@ -333,7 +333,7 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
             GNU_PARALLEL => {
                 o.parallel = match standin.number(v, "", std.u64.MAX, false, true) {
                     .Ok(n) => n.value, .Err(.TooLarge) => std.u64.MAX,
-                    .Err(e) => fail SortFault.Usage { msg: gnu_str(standin.number_message(e, "--parallel", v, utf8)) },
+                    .Err(e) => fail SortFault.Usage { msg: gnu_str(standin.number_message(e, "--parallel", v, set)) },
                 }
                 if o.parallel == 0 { fail SortFault.Usage { msg: "number in parallel must be nonzero" } }
             },
@@ -345,7 +345,7 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
             _ => { o.action = .Version; return o },
         }
     }
-    if from is .Some(list) { gnu_files_from(list.view_of(), mut o, utf8)? }
+    if from is .Some(list) { gnu_files_from(list.view_of(), mut o, set)? }
     for k in mut keys {
         if gnu_plain(k) && !k.reverse {
             let g: GnuKey = global
@@ -372,7 +372,7 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
     }
     let random: bool = false
     for k in keys { random = random || k.random }
-    if random && source is .Some(name) { o.lang.salt = .Some(gnu_random_bytes(name.view_of(), utf8)?) }
+    if random && source is .Some(name) { o.lang.salt = .Some(gnu_random_bytes(name.view_of(), set)?) }
     if only_global { keys.clear() }
     let flags: KeyFlags = gnu_spec(global).flags
     flags.has_local_opts = false
@@ -380,15 +380,23 @@ priv fn gnu_options(place: GnuPlace, raw: [std.bytes.Bytes]) -> Options needs { 
     for k in keys { o.keys.push(gnu_spec(k)) }
     if o.batch_size == 0 { o.batch_size = cli_default_batch(std.num.max(2, cli_max_batch(place.files)), o.prog_name)? }
     if checking != 0 {
-        if o.files.len() > 1 { fail SortFault.Usage { msg: "extra operand ${gnu_str(standin.quoteaf(o.files[1].view_of(), utf8))} not allowed with -${if checking == 'c' { "c" } else { "C" }}" } }
+        if o.files.len() > 1 { fail SortFault.Usage { msg: "extra operand ${gnu_str(standin.quoteaf(o.files[1].view_of(), set))} not allowed with -${if checking == 'c' { "c" } else { "C" }}" } }
         if output is .Some(_) { fail SortFault.Usage { msg: if checking == 'c' { "options '-co' are incompatible" } else { "options '-Co' are incompatible" } } }
     }
-    gnu_check_inputs(o.files, if checking != 0 { "open failed" } else { "cannot read" }, utf8)?
+    gnu_check_inputs(o.files, if checking != 0 { "open failed" } else { "cannot read" }, set)?
     if output is .Some(name) {
-        gnu_check_output(name.view_of(), utf8)?
+        gnu_check_output(name.view_of(), set)?
         o.output_path = .Some(std.path.OsPath.from_bytes(name.view_of()))
     }
-    for f in o.files { if gnu_is_dir(f) { fail SortFault.Usage { msg: "read failed: ${gnu_str(standin.quotef(f.view_of(), utf8))}: Is a directory" } } }
+    for f in o.files {
+        if !gnu_is_dir(f) { continue }
+        // GNU's `-m` has emptied the output by the time it reads the folder.
+        // ponytail: with more files than --batch-size GNU merges some of them first; that order is not followed.
+        if o.merge && o.files.len() <= o.batch_size && o.output_path is .Some(out) {
+            if (try std.sys.Fs.open_os(out, .Truncate)).ok() is .Some(fd) { std.sys.close_quiet(move fd) }
+        }
+        fail SortFault.Usage { msg: "read failed: ${gnu_str(standin.quotef(f.view_of(), set))}: Is a directory" }
+    }
     o
 }
 
@@ -398,62 +406,62 @@ priv fn gnu_is_dir(p: std.path.OsPath) -> bool needs { std.sys.Fs } {
 }
 
 /// `what: NAME: why`.
-priv fn gnu_file_fault(what: str, name: [u8], why: str, utf8: bool) -> SortFault {
-    SortFault.Usage { msg: "$what: ${gnu_str(standin.quotef(name, utf8))}: $why" }
+priv fn gnu_file_fault(what: str, name: [u8], why: str, set: standin.Charset) -> SortFault {
+    SortFault.Usage { msg: "$what: ${gnu_str(standin.quotef(name, set))}: $why" }
 }
 
 /// Every file has to be readable before anything is written.
-priv fn gnu_check_inputs(files: Vec<std.path.OsPath>, what: str, utf8: bool) needs { std.sys.Fs, std.os.Libc } fails { SortFault } {
+priv fn gnu_check_inputs(files: Vec<std.path.OsPath>, what: str, set: standin.Charset) needs { std.sys.Fs, std.os.Libc } fails { SortFault } {
     let here: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
     defer { let _: i32 = std.os.DirFd.into_raw(move here) }
     for f in files {
         if f.is_dash() || here.access_bytes(f.view_of(), 4) { continue }
         let why: str = match try std.sys.Fs.stat_follow_os(f) { .Ok(_) => "Permission denied", .Err(e) => e.kind.message() }
-        fail gnu_file_fault(what, f.view_of(), why, utf8)
+        fail gnu_file_fault(what, f.view_of(), why, set)
     }
 }
 
 /// Makes the output file if there is none, and finds out whether it can be written, without emptying it.
-priv fn gnu_check_output(name: [u8], utf8: bool) needs { std.sys.Fs } fails { SortFault } {
+priv fn gnu_check_output(name: [u8], set: standin.Charset) needs { std.sys.Fs } fails { SortFault } {
     let path: std.path.OsPath = std.path.OsPath.from_bytes(name)
     if (try std.sys.Fs.stat_follow_os(path)).ok() is .Some(st) && !(st.kind is .File || st.kind is .Dir) { return }
-    let fd: std.os.Fd = try { std.sys.Fs.open_os(path, .Append)? } catch { std.sys.IoError { kind, .. } => fail gnu_file_fault("open failed", name, kind.message(), utf8) }
+    let fd: std.os.Fd = try { std.sys.Fs.open_os(path, .Append)? } catch { std.sys.IoError { kind, .. } => fail gnu_file_fault("open failed", name, kind.message(), set) }
     std.sys.close_quiet(move fd)
 }
 
 /// `--files0-from`: the files are the zero-separated names in `list`.
-priv fn gnu_files_from(list: [u8], mut o: Options, utf8: bool) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+priv fn gnu_files_from(list: [u8], mut o: Options, set: standin.Charset) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
     if o.files.len() > 0 {
-        fail SortFault.OptionError { msg: "extra operand ${gnu_str(standin.quoteaf(o.files[0].view_of(), utf8))}\nfile operands cannot be combined with --files0-from" }
+        fail SortFault.OptionError { msg: "extra operand ${gnu_str(standin.quoteaf(o.files[0].view_of(), set))}\nfile operands cannot be combined with --files0-from" }
     }
-    let shown: str = gnu_str(standin.quoteaf(list, utf8))
+    let shown: str = gnu_str(standin.quoteaf(list, set))
     let text: Vec<u8> = match standin.read_all(list) {
         .Ok(t) => t,
-        .Err(why) => if gnu_is_dir(std.path.OsPath.from_bytes(list)) { fail SortFault.Usage { msg: "cannot read file names from $shown" } }
-            else { fail gnu_file_fault("open failed", list, why, utf8) },
+        .Err(why) => if std.bytes.eq(list, b"-") || gnu_is_dir(std.path.OsPath.from_bytes(list)) { fail SortFault.Usage { msg: "cannot read file names from $shown" } }
+            else { fail gnu_file_fault("open failed", list, why, set) },
     }
     let names: Vec<std.bytes.Bytes> = standin.names0(text)
     if names.len() == 0 { fail SortFault.Usage { msg: "no input from $shown" } }
     for i in 0..names.len() {
         let name: [u8] = names[i].view_of()
         if std.bytes.eq(name, b"-") { fail SortFault.Usage { msg: "when reading file names from standard input, no file name of '-' allowed" } }
-        if name.len == 0 { fail SortFault.Usage { msg: "${gnu_str(standin.quotef(list, utf8))}:${i + 1}: invalid zero-length file name" } }
+        if name.len == 0 { fail SortFault.Usage { msg: "${gnu_str(standin.quotef(list, set))}:${i + 1}: invalid zero-length file name" } }
         o.files.push(std.path.OsPath.from_bytes(name))
     }
 }
 
 /// The first 16 bytes of `--random-source`'s file.
-priv fn gnu_random_bytes(name: [u8], utf8: bool) -> [u8; 16] needs { std.sys.Fs } fails { SortFault } {
+priv fn gnu_random_bytes(name: [u8], set: standin.Charset) -> [u8; 16] needs { std.sys.Fs } fails { SortFault } {
     let fd: std.os.Fd = try { std.sys.Fs.open_os(std.path.OsPath.from_bytes(name), .Read)? } catch {
-        std.sys.IoError { kind, .. } => fail gnu_file_fault("open failed", name, kind.message(), utf8),
+        std.sys.IoError { kind, .. } => fail gnu_file_fault("open failed", name, kind.message(), set),
     }
     defer { std.sys.close_quiet(move fd) }
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     while buf.len() < 16 {
         let got: u64 = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
-            std.sys.IoError { kind, .. } => fail SortFault.Usage { msg: "${gnu_str(standin.quote(name, utf8))}: read error: ${kind.message()}" },
+            std.sys.IoError { kind, .. } => fail SortFault.Usage { msg: "${gnu_str(standin.quote(name, set))}: read error: ${kind.message()}" },
         }
-        if got == 0 { fail SortFault.Usage { msg: "${gnu_str(standin.quote(name, utf8))}: end of file" } }
+        if got == 0 { fail SortFault.Usage { msg: "${gnu_str(standin.quote(name, set))}: end of file" } }
     }
     let out: [u8; 16] = [0; 16]
     for i in 0..16 { out[i] = buf.byte(i) }

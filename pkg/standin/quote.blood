@@ -1,30 +1,35 @@
-/// GNU's three ways to name a file or a word in a message (`lib/quotearg.c`).
+/// GNU's three ways to name a file or a word in a message (`lib/quotearg.c`). In a [[Charset.System]]
+/// set the name stays as it is, between marks, until [[Quoted]] prints the message.
 namespace standin
 
 /// `quote`: always in quotes, curly ones in UTF-8, with C escapes for what cannot be printed.
-pub fn quote(s: [u8], utf8: bool) -> std.bytes.Bytes {
-    let close: str = if utf8 { "’" } else { "'" }
-    let out: std.bytes.Bytes = bytes_of(if utf8 { "‘" } else { "'" })
+pub fn quote(s: [u8], set: Charset) -> std.bytes.Bytes { if set is .System { marked(s, 'q') } else { quote_with(s, set is .Utf8, lengths(s, set)) } }
+
+priv fn quote_with(s: [u8], curly: bool, lens: Vec<u8>) -> std.bytes.Bytes {
+    let close: str = if curly { "’" } else { "'" }
+    let out: std.bytes.Bytes = bytes_of(if curly { "‘" } else { "'" })
     let i: u64 = 0
     while i < s.len {
         if std.bytes.starts_with(s[i..s.len], close) { out.push_byte('\\'); out.push_str(close); i += close.len; continue }
-        let n: u64 = printable_len(s, i, utf8)
+        let n: u64 = in_view(lens, i)
         if n > 0 {
             if s[i] == '\\' { out.push_byte('\\') }
             out.push_bytes(s[i..i + n]); i += n
-        } else { push_escape(mut out, s[i], true); i += 1 }
+        } else { for _ in 0..unshown(lens, i) { push_escape(mut out, s[i], true); i += 1 } }
     }
     out.push_str(close)
     out
 }
 
 /// `quoteaf`: always quoted for the shell.
-pub fn quoteaf(s: [u8], utf8: bool) -> std.bytes.Bytes {
+pub fn quoteaf(s: [u8], set: Charset) -> std.bytes.Bytes { if set is .System { marked(s, 'a') } else { quoteaf_with(s, lengths(s, set)) } }
+
+priv fn quoteaf_with(s: [u8], lens: Vec<u8>) -> std.bytes.Bytes {
     let single: bool = std.bytes.find_byte(s, 0, s.len, '\'') < s.len
     let plain: bool = single
     let i: u64 = 0
     while i < s.len && plain {
-        let n: u64 = printable_len(s, i, utf8)
+        let n: u64 = in_view(lens, i)
         plain = n > 0 && !(n == 1 && (has("\"$$`\\!&()*;<=>[^|?{}", s[i]) || (i > 0 && (s[i] == '#' || s[i] == '~'))))
         i += if n > 0 { n } else { 1 }
     }
@@ -34,11 +39,10 @@ pub fn quoteaf(s: [u8], utf8: bool) -> std.bytes.Bytes {
     let dollar: bool = false
     i = 0
     while i < s.len {
-        let n: u64 = printable_len(s, i, utf8)
+        let n: u64 = in_view(lens, i)
         if n == 0 {
             if !dollar { out.push_bytes(b"'$'"); dollar = true }
-            push_escape(mut out, s[i], false)
-            i += 1
+            for _ in 0..unshown(lens, i) { push_escape(mut out, s[i], false); i += 1 }
             continue
         }
         if s[i] == '\'' { out.push_bytes(b"'\\''"); dollar = false; i += 1; continue }
@@ -51,27 +55,90 @@ pub fn quoteaf(s: [u8], utf8: bool) -> std.bytes.Bytes {
 }
 
 /// `quotef`: quoted only when the shell would need it, or a `:` would confuse the message.
-pub fn quotef(s: [u8], utf8: bool, colon: bool = true) -> std.bytes.Bytes {
+pub fn quotef(s: [u8], set: Charset, colon: bool = true) -> std.bytes.Bytes {
+    if set is .System { marked(s, if colon { 'f' } else { 'n' }) } else { quotef_with(s, colon, lengths(s, set)) }
+}
+
+priv fn quotef_with(s: [u8], colon: bool, lens: Vec<u8>) -> std.bytes.Bytes {
     let bare: bool = s.len > 0 && s[0] != '#' && s[0] != '~' && !(s.len == 1 && (s[0] == '{' || s[0] == '}'))
     let i: u64 = 0
     while i < s.len && bare {
-        let n: u64 = printable_len(s, i, utf8)
-        bare = n > 0 && !(n == 1 && (has(" '\"$$`\\!&()*;<=>[^|?", s[i]) || (colon && s[i] == ':')))
+        let n: u64 = in_view(lens, i)
+        // The later bytes of a character may look like one of these to the shell.
+        for k in 1..n { if has("[\\^`|", s[i + k]) { bare = false } }
+        bare = bare && n > 0 && !(n == 1 && (has(" '\"$$`\\!&()*;<=>[^|?", s[i]) || (colon && s[i] == ':')))
         i += if n > 0 { n } else { 1 }
     }
-    if bare { bytes_of(s) } else { quoteaf(s, utf8) }
+    if bare { bytes_of(s) } else { quoteaf_with(s, lens) }
 }
 
-/// Bytes of the printable character at `i`, or 0 when it has to be escaped.
-// ponytail: every assigned-looking character above U+009F counts as printable; glibc also refuses
-// unassigned ones. Use its table if a message about such a name ever has to match.
-priv fn printable_len(s: [u8], i: u64, utf8: bool) -> u64 {
-    let c: u8 = s[i]
-    if c < 128u8 { return if c >= ' ' && c != 127u8 { 1 } else { 0 } }
-    if !utf8 { return 0 }
-    let n: u64 = if c < 0xE0u8 { 2 } else if c < 0xF0u8 { 3 } else { 4 }
-    if i + n > s.len || !std.bytes.is_valid_utf8(s[i..i + n]) || (c == 0xC2u8 && s[i + 1] < 0xA0u8) { 0 } else { n }
+priv fn in_view(lens: Vec<u8>, i: u64) -> u64 { if lens[i] < 128 { lens[i].to_u64() } else { 0 } }
+/// How many bytes belong to the character at `i` that cannot be shown.
+priv fn unshown(lens: Vec<u8>, i: u64) -> u64 { if lens[i] > 128 { (lens[i] - 128).to_u64() } else { 1 } }
+
+/// For each byte, how many the printable character that starts there has, or 0 when it has to be escaped,
+/// or 128 and more when all of its bytes have to be.
+priv fn lengths(s: [u8], set: Charset) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(s.len)
+    for i in 0..s.len {
+        let c: u8 = s[i]
+        v.push(if c < 128 { if c >= ' ' && c != 127 { 1 } else { 0 } } else if set is .Ascii { 0 }
+            else { match utf8_at(s, i) { .Some((x, n)) if (class_bits(x, true) & PRINT) != 0 => n.to_u8(), _ => 0 } })
+    }
+    v
 }
+
+priv fn system_lengths(s: [u8]) -> Vec<u8> needs { Chars } {
+    let one: bool = one_byte()
+    let v: Vec<u8> = Vec.with_capacity<u8>(s.len)
+    for i in 0..s.len {
+        let c: u8 = s[i]
+        v.push(if c < 128 { if c >= ' ' && c != 127 { 1 } else { 0 } } else if one { if byte_prints(c) { 1 } else { 0 } }
+            else { match read_char(s, i) { .Char { len, code } => if char_prints(code) { len.to_u8() } else { 128 | len.to_u8() }, _ => 0 } })
+    }
+    v
+}
+
+/// No name and no message has a zero byte of its own.
+priv fn marked(s: [u8], how: u8) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 3)
+    out.push_byte(0); out.push_byte(how); out.push_bytes(s); out.push_byte(0)
+    out
+}
+
+/// `m` with the names in it quoted that were still waiting for it.
+pub fn settled(m: [u8], set: Charset) -> std.bytes.Bytes needs { Chars } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m.len)
+    let at: u64 = 0
+    loop {
+        let from: u64 = std.bytes.find_byte(m, at, m.len, 0)
+        out.push_bytes(m[at..from])
+        if from + 1 >= m.len { return out }
+        let end: u64 = std.bytes.find_byte(m, from + 2, m.len, 0)
+        let s: [u8] = m[from + 2..end]
+        let lens: Vec<u8> = if set is .System { system_lengths(s) } else { lengths(s, set) }
+        out.push_bytes((match m[from + 1] { 'q' => quote_with(s, set is .Utf8, lens), 'a' => quoteaf_with(s, lens), 'f' => quotef_with(s, true, lens), _ => quotef_with(s, false, lens) }).view_of())
+        at = std.num.min(end + 1, m.len)
+    }
+}
+
+/// Finishes the names in messages, for text in `set`: see [[settled]] and [[held]]. `lines`: messages
+/// written as bytes are lines of the input, which may have zero bytes of their own.
+pub layer Quoted(set: Charset, lines: bool): std.sys.Stdio needs { std.sys.Stdio, Chars } {
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        if lines || std.bytes.find_byte(bytes, 0, bytes.len, 0) == bytes.len { std.sys.Stdio.write_err_bytes(bytes)?; return }
+        std.sys.Stdio.write_err_bytes(settled(bytes, set).view_of())?
+    }
+    fn eprintln(s: str) {
+        let line: std.bytes.Bytes = settled(let_go(s).view_of(), set)
+        line.push_byte('\n')
+        let _ = try std.sys.Stdio.write_err_bytes(line.view_of())
+    }
+    ..
+}
+
+/// `print` in [[CLASS_NAMES]].
+priv const PRINT: u32 = 512
 
 priv fn push_escape(mut out: std.bytes.Bytes, c: u8, _in_c: bool) {
     let at: u64 = std.bytes.find_byte(b"\x07\x08\x09\x0a\x0b\x0c\x0d", 0, 7, c)

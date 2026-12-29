@@ -1,0 +1,769 @@
+/// GNU `sed`'s scripts, read as its `compile.c` reads them: the same commands, limits and complaints.
+namespace bsed
+
+@derive(std.Eq, Copy)
+enum GnuMode { Extended, Correct, Basic }
+
+/// What the command line has asked for so far. A script is read under the options before it.
+struct GnuOptions {
+    priv quiet: bool = false,
+    priv sep: u8 = '\n',
+    priv unbuffered: bool = false,
+    priv separate: bool = false,
+    priv follow: bool = false,
+    priv sandbox: bool = false,
+    priv debug: bool = false,
+    priv extended: bool = false,
+    priv mode: GnuMode = .Extended,
+    /// `POSIXLY_CORRECT` is set.
+    priv correct: bool = false,
+    priv wrap: i64 = 70,
+    /// The name of a backup, `*` for the file's own name; empty when files are not edited in place.
+    priv backup: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+@derive(std.Eq, Copy)
+enum GnuAt { Absent, Null, Pattern, Line, Every, Plus, Multiple, Last }
+
+@derive(Copy)
+struct GnuAddr { priv kind: GnuAt = .Absent, priv line: i64 = -1, priv step: i64 = 0, priv re: u32 = 0 }
+
+/// The pattern of `//`: the last one used.
+priv const GNU_LAST_RE: u32 = std.u32.MAX
+priv const GNU_NONE: u64 = std.u64.MAX
+
+struct GnuRe { priv text: Vec<u8>, priv fold: bool, priv lines: bool, priv groups: bool, priv re: standin.Regex }
+
+// How a part of a replacement changes case.
+priv const CASE_UPPER: u8 = 1
+priv const CASE_LOWER: u8 = 2
+priv const CASE_UPPER_FIRST: u8 = 4
+priv const CASE_LOWER_FIRST: u8 = 8
+priv const CASE_FIRST: u8 = 12
+
+/// Text, and the group after it (-1 for none).
+struct GnuPart { priv text: std.bytes.Bytes, priv group: i64, priv case: u8 }
+
+struct GnuSubst {
+    priv re: u32,
+    priv parts: Vec<GnuPart>,
+    priv most: u64,
+    priv number: i64 = 0,
+    priv out: u64 = GNU_NONE,
+    priv global: bool = false,
+    priv eval: bool = false,
+    /// 1 before the `e`, 2 after it.
+    priv print: u8 = 0,
+}
+
+/// `y`: a table when every character is one byte, and the pairs otherwise.
+struct GnuSwap { priv table: Vec<u8>, priv from: Vec<std.bytes.Bytes>, priv to: Vec<std.bytes.Bytes> }
+
+struct GnuCmd {
+    priv a1: GnuAddr = GnuAddr {},
+    priv a2: GnuAddr = GnuAddr {},
+    priv not: bool = false,
+    priv op: u8 = 0,
+    /// Where to go, or which of `substs`, `swaps`, `outs` or `reads` is meant.
+    priv to: u64 = 0,
+    priv number: i64 = -1,
+    /// Text, a label or a file name.
+    priv text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// An `a`, `i` or `c` has text.
+    priv has_text: bool = false,
+    /// `0rFILE`: before the line.
+    priv before: bool = false,
+}
+
+struct GnuLabel { priv at: u64, priv name: std.bytes.Bytes }
+/// Where a `{` stood, for the complaint about it.
+struct GnuBlock { priv at: u64, priv file: Option<std.bytes.Bytes>, priv line: i64, priv number: i64 }
+
+struct GnuScript {
+    priv opt: GnuOptions,
+    priv cmds: Vec<GnuCmd>,
+    priv res: Vec<GnuRe>,
+    priv substs: Vec<GnuSubst>,
+    priv swaps: Vec<GnuSwap>,
+    /// The files `R` reads.
+    priv reads: Vec<GnuIn>,
+    priv labels: Vec<GnuLabel>,
+    priv jumps: Vec<GnuLabel>,
+    priv blocks: Vec<GnuBlock>,
+    /// Text of an `a`, `i` or `c` that ended in a backslash; the next `-e` goes on with it.
+    priv pending: Option<std.bytes.Bytes>,
+    priv pending_at: u64,
+    // What is being read. `file` is absent for a `-e`.
+    priv text: Vec<u8>,
+    priv at: u64,
+    priv file: Option<std.bytes.Bytes>,
+    priv line: i64,
+    priv number: i64,
+    priv first: bool,
+}
+
+priv fn gnu_script(opt: GnuOptions) -> GnuScript {
+    GnuScript {
+        opt: opt.clone(), cmds: [], res: [], substs: [], swaps: [], reads: [], labels: [], jumps: [], blocks: [],
+        pending: .None, pending_at: 0, text: [], at: 0, file: .None, line: 0, number: 0, first: true,
+    }
+}
+
+priv const GNU_EOF: i32 = -1
+
+/// A mistake in the script, with the place it is at.
+fn GnuScript.wrong(s: GnuScript, f: GnuFiles, why: [u8]) -> GnuStop {
+    let m: std.bytes.Bytes = standin.bytes_of(f.prog.view_of())
+    match s.file {
+        .Some(name) => { m.push_str(": file "); m.push_bytes(name.view_of()); m.push_str(" line "); m.push_i64(s.line) },
+        .None => { m.push_str(": -e expression #"); m.push_i64(s.number); m.push_str(", char "); m.push_u64(s.at) },
+    }
+    m.push_str(": ")
+    m.push_bytes(why)
+    GnuStop { message: m, code: 1 }
+}
+
+@inline
+fn GnuScript.next(mut s: GnuScript) -> i32 {
+    if s.at >= s.text.len() { return GNU_EOF }
+    let c: u8 = s.text[s.at]
+    s.at += 1
+    if c == '\n' { s.line += 1 }
+    c.to_i32()
+}
+
+fn GnuScript.back(mut s: GnuScript, c: i32) {
+    if c == GNU_EOF { return }
+    if c == '\n' && s.line > 0 { s.line -= 1 }
+    s.at -= 1
+}
+
+fn GnuScript.skip_blanks(mut s: GnuScript) -> i32 {
+    loop { let c: i32 = s.next(); if c != ' ' && c != '\t' { return c } }
+}
+
+fn GnuScript.finish(mut s: GnuScript, f: GnuFiles) fails { GnuStop } {
+    let c: i32 = s.skip_blanks()
+    if c == '}' || c == '#' { s.back(c) }
+    else if c != GNU_EOF && c != '\n' && c != ';' { fail s.wrong(f, b"extra characters after command") }
+}
+
+priv fn is_digit(c: i32) -> bool { c >= '0' && c <= '9' }
+
+/// A number that starts with `c`; one that is too big stays at the most there is.
+fn GnuScript.integer(mut s: GnuScript, first: i32) -> i64 {
+    let c: i32 = first
+    let n: i64 = 0
+    while is_digit(c) {
+        let d: i64 = (c - '0').to_i64()
+        n = if n > (std.i64.MAX - d) / 10 { std.i64.MAX } else { n * 10 + d }
+        c = s.next()
+    }
+    s.back(c)
+    n
+}
+
+/// Which bytes, read one after the other, belong to longer characters (GNU's `is_mb_char`).
+struct GnuBytes { priv kept: std.bytes.Bytes }
+
+/// 0 no character, 1 the beginning of one, 2 a whole one.
+priv fn char_state(l: standin.Letters, d: [u8]) -> u8 needs { standin.Chars } {
+    if l.set is .Utf8 {
+        let b: u8 = d[0]
+        if b < 128 { return 2 }
+        let n: u64 = if b < 0xC2 || b > 0xF4 { return 0 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        if d.len > 1 {
+            if d[1] < (if b == 0xE0 { 0xA0 } else if b == 0xF0 { 0x90 } else { 0x80 }) || d[1] > (if b == 0xED { 0x9F } else if b == 0xF4 { 0x8F } else { 0xBF }) { return 0 }
+            for k in 2..std.num.min(d.len, n) { if d[k] & 0xC0 != 0x80 { return 0 } }
+        }
+        return if d.len < n { 1 } else { 2 }
+    }
+    match standin.read_char(d, 0) { .Char { .. } => 2, .Cut => 1, .Bad => 0 }
+}
+
+fn GnuBytes.long(mut m: GnuBytes, l: standin.Letters, c: i32) -> bool needs { standin.Chars } {
+    if !l.wide { return false }
+    let on: bool = m.kept.len() > 0
+    if !on && c == 0 { return true }
+    m.kept.push_byte(if c < 0 { 255 } else { c.to_u8() })
+    match char_state(l, m.kept.view_of()) {
+        1 => true,
+        2 => { m.kept.clear(); on },
+        _ => { m.kept.clear(); false },
+    }
+}
+
+/// Reads a `[...]` list up to its `]`, which it returns; anything else is where it broke off.
+fn GnuScript.list(mut s: GnuScript, mut b: std.bytes.Bytes, l: standin.Letters, mut m: GnuBytes) -> i32 needs { standin.Chars } {
+    let c: i32 = s.next()
+    if c == '^' { b.push_byte('^'); c = s.next() }
+    if c == ']' { b.push_byte(']'); c = s.next() }
+    // 1 after `[`, 2 after `[.`, `[:` or `[=`, 3 after the second mark of these.
+    let state: u8 = 0
+    let mark: i32 = 0
+    loop {
+        let long: bool = m.long(l, c)
+        if c == GNU_EOF || c == '\n' { return c }
+        let settle: bool = true
+        if c == '.' || c == ':' || c == '=' {
+            if long { settle = false }
+            else if state == 1 { mark = c; state = 2; settle = false }
+            else if state == 2 && c == mark { state = 3; settle = false }
+        } else if c == '[' {
+            if !long && state == 0 { state = 1 }
+            settle = false
+        } else if c == ']' {
+            if long { settle = false }
+            else if state == 0 || state == 1 { return c }
+            else if state == 3 { state = 0 }
+        }
+        if settle { state &= ~1u8 }
+        b.push_byte(c.to_u8())
+        c = s.next()
+    }
+}
+
+/// Text up to the next `slash`; none when the script ends first.
+fn GnuScript.until(mut s: GnuScript, f: GnuFiles, l: standin.Letters, slash: i32, regex: bool, subst: bool) -> Option<std.bytes.Bytes> needs { std.os.FdAtSys, standin.Chars } fails { GnuStop } {
+    let m: GnuBytes = GnuBytes { kept: std.bytes.Bytes.new() }
+    if m.long(l, slash) { fail s.wrong(f, b"delimiter character is not a single-byte character") }
+    m.kept.clear()
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: i32 = 0
+    loop {
+        c = s.next()
+        if c == GNU_EOF || c == '\n' { break }
+        if !m.long(l, c) {
+            if c == slash { return .Some(b) }
+            if c == '\\' {
+                c = s.next()
+                if c == GNU_EOF { break }
+                if c != '\n' && (c != slash || (!regex && c == '&')) { b.push_byte('\\') }
+                if regex && c == 'c' && s.opt.mode != .Basic {
+                    b.push_byte('c')
+                    let after: i32 = s.next()
+                    if after == GNU_EOF { break }
+                    b.push_byte(after.to_u8())
+                    continue
+                }
+                if subst && s.opt.mode != .Extended && c != '&' && c != '\\' && !is_digit(c) && c != '\n' && c != slash {
+                    let w: std.bytes.Bytes = standin.bytes_of(f.prog.view_of())
+                    w.push_str(": warning: using \"\\")
+                    w.push_byte(c.to_u8())
+                    w.push_str("\" in the 's' command is not portable\n")
+                    gnu_say(w.view_of())
+                }
+            } else if c == '[' && regex {
+                b.push_byte('[')
+                c = s.list(mut b, l, mut m)
+                if c != ']' { break }
+            }
+        }
+        b.push_byte(c.to_u8())
+    }
+    if c == '\n' { s.back(c) }
+    .None
+}
+
+/// Writes to standard error, whatever comes of it.
+priv fn gnu_say(m: [u8]) needs { std.os.FdAtSys } { let _ok: bool = try { write_whole(2, m)?; true } catch { std.os.Errno { .. } => false } }
+
+@derive(std.Eq, Copy)
+enum GnuText { Plain, Replacement, Pattern }
+
+priv fn digit_of(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() } else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() } else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() } else { 99 }
+}
+
+/// GNU's `normalize_text`: `\n`, `\t`, `\x41` and the like become what they stand for.
+fn GnuScript.normal(s: GnuScript, f: GnuFiles, l: standin.Letters, t: [u8], kind: GnuText) -> std.bytes.Bytes needs { standin.Chars } fails { GnuStop } {
+    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.len)
+    // Inside `[...]`: 1, or the mark of a `[.`, `[:` or `[=`.
+    let list: u8 = 0
+    let p: u64 = 0
+    while p < t.len {
+        let n: u64 = l.read(t, p).len
+        if n > 1 { q.push_bytes(t[p..p + n]); p += n; continue }
+        if t[p] == '\\' && p + 1 < t.len && list == 0 {
+            p += 1
+            let c: u8 = t[p]
+            let plain: u8 = match c { 'a' => 7, 'f' => 12, '\n' => '\n', 'n' => '\n', 'r' => '\r', 't' => '\t', 'v' => 11, _ => 0 }
+            if plain != 0 { q.push_byte(plain); p += 1; continue }
+            let base: u32 = match c { 'd' => 10, 'x' => 16, 'o' => 8, _ => 0 }
+            if base != 0 {
+                let v: u32 = 0
+                let most: u32 = 1
+                p += 1
+                let start: u64 = p
+                while p < t.len && most <= 255 && digit_of(t[p]) < base { v = v * base + digit_of(t[p]); most *= base; p += 1 }
+                let made: u8 = if p == start { c } else { (v & 255).to_u8() }
+                if kind == .Replacement && (made == '&' || made == '\\') { q.push_byte('\\') }
+                q.push_byte(made)
+                continue
+            }
+            if c == 'c' {
+                p += 1
+                if p < t.len {
+                    q.push_byte(l.byte_case(t[p], 0) ^ 0x40)
+                    if t[p] == '\\' { p += 1; if p >= t.len || t[p] != '\\' { fail s.wrong(f, b"recursive escaping after \\c not allowed") } }
+                    p += 1
+                } else if kind != .Plain { q.push_byte('\\') }
+                continue
+            }
+            if kind != .Plain { q.push_byte('\\') }
+        } else if kind == .Pattern && s.opt.mode != .Extended {
+            let m: u64 = q.len()
+            match t[p] {
+                '[' => if list == 0 { list = 1 },
+                ':' | '.' | '=' => if list == 1 && q.byte(m - 1) == '[' { list = t[p] },
+                ']' => if list == 1 { list = 0 } else if list != 0 && q.byte(m - 2) != list && q.byte(m - 1) == list { list = 1 },
+                _ => (),
+            }
+        }
+        q.push_byte(t[p])
+        p += 1
+    }
+    q
+}
+
+fn GnuScript.file_name(mut s: GnuScript, f: GnuFiles) -> std.bytes.Bytes fails { GnuStop } {
+    if s.opt.sandbox { fail s.wrong(f, b"e/r/w commands disabled in sandbox mode") }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: i32 = s.skip_blanks()
+    while c != GNU_EOF && c != '\n' { b.push_byte(c.to_u8()); c = s.next() }
+    let name: std.bytes.Bytes = standin.bytes_of(to_nul(b.view_of()))
+    if name.len() == 0 { fail s.wrong(f, b"missing filename in r/R/w/W commands") }
+    name
+}
+
+fn GnuScript.label(mut s: GnuScript) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: i32 = s.skip_blanks()
+    while c != GNU_EOF && c != '\n' && c != ' ' && c != '\t' && c != ';' && c != '}' && c != '#' { b.push_byte(c.to_u8()); c = s.next() }
+    s.back(c)
+    standin.bytes_of(to_nul(b.view_of()))
+}
+
+/// The pattern `b`, or [[GNU_LAST_RE]] for an empty one. `needs_groups` is one more than the highest `\1` asked for.
+fn GnuScript.pattern(mut s: GnuScript, f: GnuFiles, l: standin.Letters, b: [u8], fold: bool, lines: bool, needs_groups: u64) -> u32 needs { standin.Chars } fails { GnuStop } {
+    if b.len == 0 {
+        if fold || lines { fail s.wrong(f, b"cannot specify modifiers on empty regexp") }
+        return GNU_LAST_RE
+    }
+    let text: std.bytes.Bytes = s.normal(f, l, b, .Pattern)?
+    let re: standin.Regex = s.regex(f, l, text.view_of(), fold, lines, needs_groups)?
+    s.res.push(GnuRe { text: text.into_vec(), fold, lines, groups: needs_groups > 0, re })
+    (s.res.len() - 1).to_u32()
+}
+
+fn GnuScript.regex(s: GnuScript, f: GnuFiles, l: standin.Letters, text: [u8], fold: bool, lines: bool, needs_groups: u64) -> standin.Regex needs { standin.Chars } fails { GnuStop } {
+    let opt: standin.RegexOptions = standin.RegexOptions {
+        extended: s.opt.extended, ignore_case: fold, lines, line_anchors: lines && s.opt.sep == '\n',
+        strict: s.opt.mode == .Basic, lone_paren: s.opt.mode != .Extended, groups: needs_groups > 0,
+    }
+    let re: standin.Regex = try { standin.Regex.new(text, opt, l)? } catch { standin.RegexError { message } => fail s.wrong(f, message) }
+    if needs_groups > re.groups + 1 && s.opt.mode == .Extended { fail s.wrong(f, "invalid reference \\${needs_groups - 1} on 's' command's RHS") }
+    let why: str = second_opinion(text, s.opt.extended, l)
+    if why != "" && !(s.opt.correct && why == LIST_WORDS) { fail f.panic([why]) }
+    re
+}
+
+/// What GNU's second matcher (`dfa.c`) says about a pattern the first one took: about a list such as
+/// `[:space:]`, and about `\{` after an anchor (`a\'\{1`). Empty when it is content.
+priv fn second_opinion(p: [u8], extended: bool, l: standin.Letters) -> str needs { standin.Chars } {
+    let i: u64 = 0
+    // At the start of an expression a `\{` is plain text.
+    let start: bool = true
+    while i < p.len {
+        let n: u64 = l.read(p, i).len
+        if n > 1 { i += n; start = false; continue }
+        let slash: bool = p[i] == '\\' && i + 1 < p.len
+        if slash { i += 1 }
+        let c: u8 = p[i]
+        i += 1
+        if c == '{' && slash != extended {
+            if start && !extended { continue }
+            let (end, why) = braces(p, i, slash)
+            if why != "" { return why }
+            i = end
+            start = false
+        } else if (c == '(' || c == '|') && slash != extended { start = true }
+        else if !((slash && std.bytes.find_byte(b"`'<>bB", 0, 6, c) < 6) || (!slash && (c == '^' || c == '$'))) { start = false }
+        if c != '[' || slash { continue }
+        if i < p.len && p[i] == '^' { i += 1 }
+        // 1 begins with a colon, 2 ends with one, 4 has something else, 8 has more than plain characters.
+        let state: u8 = if i < p.len && p[i] == ':' { 1 } else { 0 }
+        let first: bool = true
+        while i < p.len && (first || p[i] != ']') {
+            first = false
+            state &= ~2u8
+            let c: u8 = p[i]
+            i += l.read(p, i).len
+            if c == '[' && i < p.len && (p[i] == ':' || p[i] == '.' || p[i] == '=') {
+                let mark: u8 = p[i]
+                i += 1
+                while i + 1 < p.len && !(p[i] == mark && p[i + 1] == ']') { i += 1 }
+                i += 2
+                state |= 8
+            } else if i + 1 < p.len && p[i] == '-' && p[i + 1] != ']' {
+                i += 1
+                i += l.read(p, i).len
+                state |= 8
+            } else { state |= if c == ':' { 2 } else { 4 } }
+        }
+        i += 1
+        if state == 7 { return LIST_WORDS }
+    }
+    ""
+}
+
+priv const LIST_WORDS: str = "character class syntax is [[:space:]], not [:space:]"
+
+/// The place after `1,2\}`, and what is wrong with it.
+priv fn braces(p: [u8], at: u64, slash: bool) -> (u64, str) {
+    let i: u64 = at
+    let least: i64 = -1
+    while i < p.len && is_digit(p[i].to_i32()) { least = std.num.min(32768i64, std.num.max(least, 0i64) * 10 + (p[i] - '0').to_i64()); i += 1 }
+    let most: i64 = least
+    if i < p.len && p[i] == ',' {
+        least = std.num.max(least, 0i64)
+        most = -1
+        i += 1
+        while i < p.len && is_digit(p[i].to_i32()) { most = std.num.min(32768i64, std.num.max(most, 0i64) * 10 + (p[i] - '0').to_i64()); i += 1 }
+    }
+    let end: [u8] = if slash { b"\\}"[0..2] } else { b"}"[0..1] }
+    if !std.bytes.starts_with(p[i..], end) || least < 0 || (most >= 0 && least > most) { return (i, "invalid content of \\{\\}") }
+    (i + end.len, if most > 32767 { "regular expression too big" } else { "" })
+}
+
+/// An address that starts with `c`; [[GnuAt.Absent]] when none does.
+fn GnuScript.address(mut s: GnuScript, f: GnuFiles, l: standin.Letters, first: i32) -> GnuAddr needs { std.os.FdAtSys, standin.Chars } fails { GnuStop } {
+    let a: GnuAddr = GnuAddr {}
+    let c: i32 = first
+    if c == '/' || c == '\\' {
+        if c == '\\' { c = s.next() }
+        let .Some(b) = s.until(f, l, c, true, false)? else { fail s.wrong(f, b"unterminated address regex") }
+        let fold: bool = false
+        let lines: bool = false
+        loop {
+            c = s.skip_blanks()
+            if s.opt.mode != .Basic && c == 'I' { fold = true } else if s.opt.mode != .Basic && c == 'M' { lines = true } else { break }
+        }
+        s.back(c)
+        a.kind = .Pattern
+        a.re = s.pattern(f, l, b.view_of(), fold, lines, 0)?
+    } else if is_digit(c) {
+        a.kind = .Line
+        a.line = s.integer(c)
+        c = s.skip_blanks()
+        if c != '~' || s.opt.mode == .Basic { s.back(c) }
+        else { let d: i32 = s.skip_blanks(); let step: i64 = s.integer(d); if step > 0 { a.step = step; a.kind = .Every } }
+    } else if (c == '+' || c == '~') && s.opt.mode != .Basic {
+        let d: i32 = s.skip_blanks()
+        a.step = s.integer(d)
+        a.kind = if a.step == 0 { .Null } else if c == '+' { .Plus } else { .Multiple }
+    } else if c == '$' { a.kind = .Last }
+    a
+}
+
+/// The text of an `a`, `i`, `c` or `e`. `at` absent: more of the text that a backslash left open.
+fn GnuScript.read_text(mut s: GnuScript, f: GnuFiles, l: standin.Letters, at: Option<u64>, lead: i32) needs { standin.Chars } fails { GnuStop } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if at is .Some(k) { s.pending_at = k } else { b = std.mem.replace(mut s.pending, .None) ?? std.bytes.Bytes.new() }
+    if lead == GNU_EOF { s.pending = .Some(b); return }
+    if lead != '\n' { b.push_byte(lead.to_u8()) }
+    let c: i32 = s.next()
+    while c != GNU_EOF && c != '\n' {
+        if c == '\\' { c = s.next(); if c != GNU_EOF { b.push_byte('\\') } }
+        if c == GNU_EOF { b.push_byte('\n'); s.pending = .Some(b); return }
+        b.push_byte(c.to_u8())
+        c = s.next()
+    }
+    b.push_byte('\n')
+    let text: std.bytes.Bytes = s.normal(f, l, b.view_of(), .Plain)?
+    s.cmds[s.pending_at].text = text
+    s.cmds[s.pending_at].has_text = true
+}
+
+fn GnuScript.replacement(s: GnuScript, f: GnuFiles, l: standin.Letters, raw: [u8]) -> (Vec<GnuPart>, u64) needs { standin.Chars } fails { GnuStop } {
+    let t: std.bytes.Bytes = s.normal(f, l, raw, .Replacement)?
+    let d: [u8] = t.view_of()
+    let parts: Vec<GnuPart> = []
+    let most: u64 = 0
+    let kind: u8 = 0
+    let kept: u8 = 0
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let p: u64 = 0
+    while p < d.len {
+        if d[p] != '\\' && d[p] != '&' { text.push_byte(d[p]); p += 1; continue }
+        let part: GnuPart = GnuPart { text: std.mem.replace(mut text, std.bytes.Bytes.new()), group: -1, case: kind }
+        kind = kept
+        if d[p] == '&' { part.group = 0 }
+        else {
+            p += 1
+            if p == d.len { part.text.push_byte('\\') }
+            else if is_digit(d[p].to_i32()) { part.group = (d[p] - '0').to_i64(); most = std.num.max(most, part.group.to_u64()) }
+            else if s.opt.mode == .Basic { part.text.push_byte(d[p]) }
+            else {
+                match d[p] {
+                    'L' => { kind = CASE_LOWER; kept = CASE_LOWER },
+                    'U' => { kind = CASE_UPPER; kept = CASE_UPPER },
+                    'E' => { kind = 0; kept = 0 },
+                    'l' => { kept = kind; kind |= CASE_LOWER_FIRST },
+                    'u' => { kept = kind; kind |= CASE_UPPER_FIRST },
+                    _ => part.text.push_byte(d[p]),
+                }
+            }
+        }
+        parts.push(part)
+        p += 1
+    }
+    if text.len() > 0 { parts.push(GnuPart { text, group: -1, case: kind }) }
+    (parts, most)
+}
+
+/// The options after `s/a/b/`; returns whether case counts not, and whether lines are apart.
+fn GnuScript.flags(mut s: GnuScript, mut f: GnuFiles, mut sub: GnuSubst) -> (bool, bool) needs { GnuSys } fails { GnuStop } {
+    let fold: bool = false
+    let lines: bool = false
+    let gnu: bool = s.opt.mode != .Basic
+    loop {
+        let c: i32 = s.skip_blanks()
+        if (c == 'i' || c == 'I') && gnu { fold = true }
+        else if (c == 'm' || c == 'M') && gnu { lines = true }
+        else if c == 'e' && gnu { sub.eval = true }
+        else if c == 'p' {
+            if sub.print != 0 { fail s.wrong(f, b"multiple 'p' options to 's' command") }
+            sub.print = if sub.eval { 2 } else { 1 }
+        } else if c == 'g' {
+            if sub.global { fail s.wrong(f, b"multiple 'g' options to 's' command") }
+            sub.global = true
+        } else if c == 'w' {
+            let name: std.bytes.Bytes = s.file_name(f)?
+            sub.out = f.output(name.view_of(), s.opt.mode == .Extended)?
+            break
+        } else if is_digit(c) {
+            if sub.number != 0 { fail s.wrong(f, b"multiple number options to 's' command") }
+            sub.number = s.integer(c)
+            if sub.number == 0 { fail s.wrong(f, b"number option to 's' command may not be zero") }
+        } else if c == '}' || c == '#' { s.back(c); break }
+        else if c == GNU_EOF || c == '\n' || c == ';' { break }
+        else {
+            if c == '\r' && s.next() == '\n' { break }
+            fail s.wrong(f, b"unknown option to 's'")
+        }
+    }
+    (fold, lines)
+}
+
+/// The characters of `t`; what is none is a byte of its own.
+priv fn split_chars(l: standin.Letters, t: [u8]) -> Vec<std.bytes.Bytes> needs { standin.Chars } {
+    let out: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0
+    while i < t.len { let n: u64 = l.read(t, i).len; out.push(standin.bytes_of(t[i..i + n])); i += n }
+    out
+}
+
+fn GnuScript.swap(mut s: GnuScript, f: GnuFiles, l: standin.Letters) -> GnuSwap needs { std.os.FdAtSys, standin.Chars } fails { GnuStop } {
+    let slash: i32 = s.next()
+    let .Some(a) = s.until(f, l, slash, false, false)? else { fail s.wrong(f, b"unterminated 'y' command") }
+    let from: std.bytes.Bytes = s.normal(f, l, a.view_of(), .Plain)?
+    let .Some(b) = s.until(f, l, slash, false, false)? else { fail s.wrong(f, b"unterminated 'y' command") }
+    let to: std.bytes.Bytes = s.normal(f, l, b.view_of(), .Plain)?
+    let w: GnuSwap = GnuSwap { table: [], from: split_chars(l, from.view_of()), to: split_chars(l, to.view_of()) }
+    if w.from.len() != w.to.len() { fail s.wrong(f, b"'y' command strings have different lengths") }
+    let bytes: bool = true
+    if l.wide { for i in 0..w.from.len() { if w.from[i].len() > 1 || w.to[i].len() > 1 || w.from[i].byte(0) >= 128 { bytes = false } } }
+    if bytes && (!l.wide || !(l.set is .System)) {
+        for i in 0..256 { w.table.push(i.to_u8()) }
+        for k in 0..w.from.len() {
+            // With longer characters about GNU takes the first pair that fits, otherwise the last.
+            let i: u64 = if l.wide { w.from.len() - 1 - k } else { k }
+            w.table[w.from[i].byte(0).to_u64()] = w.to[i].byte(0)
+        }
+    }
+    w
+}
+
+/// Reads one `-e` or `-f` script and adds its commands.
+fn GnuScript.read(mut s: GnuScript, mut f: GnuFiles, l: standin.Letters) needs { std.os.FdAtSys, GnuSys, standin.Chars } fails { GnuStop } {
+    if s.pending is .Some(_) { s.read_text(f, l, .None, '\n')? }
+    loop {
+        let c: i32 = s.next()
+        while c == ';' || c == ' ' || (c >= 9 && c <= 13) { c = s.next() }
+        if c == GNU_EOF { break }
+        let cmd: GnuCmd = GnuCmd {}
+        cmd.a1 = s.address(f, l, c)?
+        if cmd.a1.kind != .Absent {
+            if cmd.a1.kind == .Plus || cmd.a1.kind == .Multiple { fail s.wrong(f, b"invalid usage of +N or ~N as first address") }
+            c = s.skip_blanks()
+            if c == ',' {
+                c = s.skip_blanks()
+                cmd.a2 = s.address(f, l, c)?
+                if cmd.a2.kind == .Absent { fail s.wrong(f, b"unexpected ','") }
+                c = s.skip_blanks()
+            }
+            if cmd.a1.kind == .Line && cmd.a1.line == 0 && ((cmd.a2.kind == .Absent && c != 'r') || (cmd.a2.kind != .Absent && cmd.a2.kind != .Pattern) || s.opt.mode == .Basic) {
+                fail s.wrong(f, b"invalid usage of line address 0")
+            }
+        }
+        if c == '!' {
+            cmd.not = true
+            c = s.skip_blanks()
+            if c == '!' { fail s.wrong(f, b"multiple '!'s") }
+        }
+        if c == GNU_EOF { fail s.wrong(f, b"missing command") }
+        let op: u8 = c.to_u8()
+        let unknown: [u8; 1] = [op]
+        if s.opt.mode == .Basic {
+            if std.bytes.find_byte(b"eFvzQTRW", 0, 8, op) < 8 { fail s.unknown(f, unknown) }
+            if std.bytes.find_byte(b"ail=r", 0, 5, op) < 5 && cmd.a2.kind != .Absent { fail s.wrong(f, b"command only uses one address") }
+        }
+        cmd.op = op
+        let here: u64 = s.cmds.len()
+        match op {
+            '#' => {
+                if cmd.a1.kind != .Absent { fail s.wrong(f, b"comments don't accept any addresses") }
+                c = s.next()
+                if c == 'n' && s.first && s.line < 2 && s.at == 2 { s.opt.quiet = true }
+                while c != GNU_EOF && c != '\n' { c = s.next() }
+                continue
+            },
+            'v' => {
+                let version: std.bytes.Bytes = s.label()
+                if version.len() == 0 { version.push_str("4.0") }
+                if newer(version.view_of(), b"4.10") { fail s.wrong(f, b"expected newer version of sed") }
+                s.opt.mode = .Extended
+                continue
+            },
+            '{' => {
+                s.blocks.push(GnuBlock { at: here, file: s.file.clone(), line: s.line, number: s.number })
+                cmd.not = !cmd.not
+            },
+            '}' => {
+                if s.blocks.len() == 0 { fail s.wrong(f, b"unexpected '}'") }
+                if cmd.a1.kind != .Absent { fail s.wrong(f, b"'}' doesn't want any addresses") }
+                s.finish(f)?
+                let k: u64 = s.blocks.len() - 1
+                s.cmds[s.blocks[k].at].to = here
+                s.blocks.truncate(k)
+            },
+            'e' | 'a' | 'i' | 'c' => {
+                if op == 'e' && s.opt.sandbox { fail s.wrong(f, b"e/r/w commands disabled in sandbox mode") }
+                c = s.skip_blanks()
+                if op != 'e' || (c != GNU_EOF && c != '\n') {
+                    if c == GNU_EOF { fail s.wrong(f, b"expected \\ after 'a', 'c' or 'i'") }
+                    if c == '\\' { c = s.next() }
+                    else {
+                        if s.opt.mode == .Basic { fail s.wrong(f, b"expected \\ after 'a', 'c' or 'i'") }
+                        s.back(c)
+                        c = '\n'
+                    }
+                    s.cmds.push(cmd)
+                    s.read_text(f, l, .Some(here), c)?
+                    continue
+                }
+            },
+            ':' => {
+                if cmd.a1.kind != .Absent { fail s.wrong(f, b": doesn't want any addresses") }
+                cmd.text = s.label()
+                if cmd.text.len() == 0 { fail s.wrong(f, b"\":\" lacks a label") }
+                s.labels.push(GnuLabel { at: here, name: cmd.text.clone() })
+            },
+            'T' | 'b' | 't' => { let name: std.bytes.Bytes = s.label(); s.jumps.push(GnuLabel { at: here, name }) },
+            'Q' | 'q' | 'l' => {
+                if op != 'l' && cmd.a2.kind != .Absent { fail s.wrong(f, b"command only uses one address") }
+                c = s.skip_blanks()
+                if is_digit(c) && s.opt.mode != .Basic { cmd.number = s.integer(c) } else { s.back(c) }
+                s.finish(f)?
+            },
+            '=' | 'd' | 'D' | 'F' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'z' | 'x' => s.finish(f)?,
+            'r' => {
+                cmd.text = s.file_name(f)?
+                if cmd.a1.kind == .Line && cmd.a1.line == 0 && cmd.a2.kind == .Absent { cmd.a1.line = 1; cmd.before = true }
+            },
+            'R' => { cmd.text = s.file_name(f)?; cmd.to = s.input(cmd.text.view_of()) },
+            'W' | 'w' => { cmd.text = s.file_name(f)?; cmd.to = f.output(cmd.text.view_of(), s.opt.mode == .Extended)? },
+            's' => {
+                let slash: i32 = s.next()
+                let .Some(a) = s.until(f, l, slash, true, true)? else { fail s.wrong(f, b"unterminated 's' command") }
+                let .Some(b) = s.until(f, l, slash, false, true)? else { fail s.wrong(f, b"unterminated 's' command") }
+                let (parts, most) = s.replacement(f, l, b.view_of())?
+                let sub: GnuSubst = GnuSubst { re: GNU_LAST_RE, parts, most }
+                let (fold, lines) = s.flags(mut f, mut sub)?
+                sub.re = s.pattern(f, l, a.view_of(), fold, lines, most + 1)?
+                if sub.eval && s.opt.sandbox { fail s.wrong(f, b"e/r/w commands disabled in sandbox mode") }
+                s.substs.push(sub)
+                cmd.to = s.substs.len() - 1
+            },
+            'y' => { let w: GnuSwap = s.swap(f, l)?; s.finish(f)?; s.swaps.push(w); cmd.to = s.swaps.len() - 1 },
+            _ => fail s.unknown(f, unknown),
+        }
+        s.cmds.push(cmd)
+    }
+    if s.opt.mode == .Basic && (s.pending is .Some(_)) { fail s.wrong(f, b"incomplete command") }
+    s.first = false
+}
+
+fn GnuScript.unknown(s: GnuScript, f: GnuFiles, op: [u8]) -> GnuStop {
+    let m: std.bytes.Bytes = standin.bytes_of(b"unknown command: '")
+    m.push_bytes(op)
+    m.push_byte('\'')
+    s.wrong(f, m.view_of())
+}
+
+/// The file an `R` reads lines from, opened once. `/dev/stdin` is the input itself.
+fn GnuScript.input(mut s: GnuScript, name: [u8]) -> u64 needs { GnuSys } {
+    if s.opt.mode == .Extended && std.bytes.eq(name, b"/dev/stdin") { return GNU_NONE }
+    for i in 0..s.reads.len() { if std.bytes.eq(s.reads[i].name.view_of(), name) { return i } }
+    let fd: i32 = try { gnu_open(name, std.os.O_RDONLY)? } catch { std.os.Errno { .. } => -1 }
+    // GNU knows its own output streams by name, and cannot read from them.
+    if s.opt.mode == .Extended && (std.bytes.eq(name, b"/dev/stdout") || std.bytes.eq(name, b"/dev/stderr")) { gnu_close(fd); fd = -2 }
+    s.reads.push(gnu_in(name, fd, GNU_BLOCK))
+    s.reads.len() - 1
+}
+
+/// All scripts are read: joins jumps and labels.
+fn GnuScript.link(mut s: GnuScript, f: GnuFiles) fails { GnuStop } {
+    if s.blocks.len() > 0 {
+        let b: view GnuBlock = s.blocks[s.blocks.len() - 1]
+        let (file, line, number) = (b.file.clone(), b.line, b.number)
+        s.file = file
+        s.line = line
+        s.number = number
+        s.at = 0
+        fail s.wrong(f, b"unmatched '{'")
+    }
+    if std.mem.replace(mut s.pending, .None) is .Some(text) {
+        s.cmds[s.pending_at].has_text = text.len() > 0
+        s.cmds[s.pending_at].text = text
+    }
+    let end: u64 = s.cmds.len()
+    for k in 0..s.jumps.len() {
+        let j: u64 = s.jumps.len() - 1 - k
+        let to: Option<u64> = .None
+        for x in s.labels { if std.bytes.eq(x.name.view_of(), s.jumps[j].name.view_of()) { to = .Some(x.at) } }
+        if to is .None && s.jumps[j].name.len() > 0 { fail f.panic([b"can't find label for jump to '", s.jumps[j].name.view_of(), b"'"]) }
+        let at: u64 = s.jumps[j].at
+        s.cmds[at].to = to ?? end
+    }
+    s.at = 0
+}
+
+/// Whether version `a` comes after `b`, as `strverscmp` orders them. Neither has a number that begins with 0.
+// ponytail: numbers with leading zeros compare by value; port the C table if `v 4.010` ever matters.
+priv fn newer(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len && k < b.len {
+        if is_digit(a[i].to_i32()) && is_digit(b[k].to_i32()) {
+            let i0: u64 = i
+            let k0: u64 = k
+            while i < a.len && is_digit(a[i].to_i32()) { i += 1 }
+            while k < b.len && is_digit(b[k].to_i32()) { k += 1 }
+            if i - i0 != k - k0 { return i - i0 > k - k0 }
+            for n in 0..i - i0 { if a[i0 + n] != b[k0 + n] { return a[i0 + n] > b[k0 + n] } }
+        } else { if a[i] != b[k] { return a[i] > b[k] }; i += 1; k += 1 }
+    }
+    i < a.len
+}

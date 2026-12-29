@@ -11,7 +11,7 @@ priv fn item(mut t: std.Tape) -> str {
         4 | 5 | 6 => { let a: str = letter(mut t); let b: str = letter(mut t); "$a-$b" },
         7 => { let c: str = CLASSES[t.pick(13)].clone(); "[:$c:]" },
         8 => { let a: str = letter(mut t); "\\$a" },
-        _ => ["[.a.]", "[.b.]-z", "a-[.z.]", "[:", "]", "-"][t.pick(6)].clone(),
+        _ => ["[.a.]", "[.b.]-z", "a-[.z.]", "[:", "]", "-", "[=a=]", "[=e=]", "[=B=]", "[.ch.]", "[.cs.]", "[.ch.]-i", "b-[.ch.]", "[=ß=]"][t.pick(14)].clone(),
     }
 }
 
@@ -42,27 +42,37 @@ priv fn wild(p: [u8]) -> bool {
     false
 }
 
-priv fn agree(p: [u8], s: [u8], utf8: bool, en: bool) -> bool needs { Glibc } {
+priv fn agree(p: [u8], s: [u8], set: standin.Charset, o: standin.Data) -> bool needs { Glibc, standin.Chars } {
     let want: bool = matches(p, s)
     for i in 0..s.len { if !want && s[i] == '/' && i + 1 < s.len && s[i + 1] != '/' { want = matches(p, s[i + 1..s.len]) } }
-    standin.Pattern.new(p, utf8, en).hits(s) == want
+    standin.Pattern.new(p, set).hits(s, o) == want
 }
 
 test "random patterns match what the C library's fnmatch matches" {
-    provide { Glibc } {
-        for (locale, utf8, en) in [("en_US.UTF-8", true, true), ("C.UTF-8", true, false), ("C", false, false)] {
+    provide { Glibc, standin.Chars, std.sys.Host } {
+        for locale in (std.sys.Env.var("STANDIN_LOCALES") ?? "en_US.UTF-8 C.UTF-8 C").split(" ") {
+            let names: Vec<str> = []
+            for _i in 0..13 { names.push(locale.clone()) }
+            let places: Vec<standin.Place> = standin.places_named(names, std.sys.Env.var("LOCPATH") ?? "")
+            let types: std.ReadMap = places[standin.LC_CTYPE].map()
+            let map: std.ReadMap = places[standin.LC_COLLATE].map()
+            let set: standin.Charset = standin.charset_of(places[standin.LC_CTYPE].data(types.view_of()))
+            let o: standin.Data = places[standin.LC_COLLATE].data(map.view_of())
             assert use_locale(locale)
             verify.property(seed: 11, trials: 20000, shrink_replays: 5000, name: locale.clone()) { mut t =>
                 let p: Vec<u8> = std.bytes.of_str(pattern(mut t))
                 let s: Vec<u8> = []
+                if t.pick(6) == 5 { for b in b"ch" { s.push(b) } }
                 for _i in 0..t.pick(4) { for b in std.bytes.of_str(letter(mut t)) { s.push(b) } }
                 // Now and then text that is not all characters.
                 match t.pick(12) { 10 => s.push(0xff), 11 => p.push(0xc3), _ => {} }
                 t.show("pattern", "${std.text.from_utf8_lossy(p.view_of())}")
                 t.show("text", "${std.text.from_utf8_lossy(s.view_of())}")
                 // glibc 2.44 reads past the end of `[a-[.z.]`, so its answer there means nothing.
-                !wild(p.view_of()) || (en && std.bytes.ends_with(p.view_of(), b".]")) || agree(p.view_of(), s.view_of(), utf8, en)
+                !wild(p.view_of()) || std.bytes.ends_with(p.view_of(), b".]") || agree(p.view_of(), s.view_of(), set, o)
             }
+            standin.close_map(move types)
+            standin.close_map(move map)
         }
     }
 }

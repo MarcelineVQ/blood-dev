@@ -1,0 +1,111 @@
+/// Reads the folders for [[DuWalk]] before it gets to them, many at a time: one level of the tree after
+/// another. The walk then goes over what was read in its own order, so its answers and messages do not
+/// change. A folder that could not be read is left out, and the walk reads it itself.
+namespace bdu
+
+/// What `statx` says of one entry; `err` when it failed, and then whether the name is a link.
+@derive(Copy)
+struct DuStat {
+    off: u64, len: u64, err: i32 = 0, link: bool = false,
+    mode: u16 = 0, nlink: u32 = 0, dev: u64 = 0, ino: u64 = 0, size: u64 = 0, blocks: u64 = 0, sec: i64 = 0, nsec: u32 = 0,
+}
+
+/// A folder's names, each with a zero byte at its end, and its entries in the order `du` takes them.
+struct DuList { names: std.bytes.Bytes, list: Vec<DuStat> }
+
+struct DuJob { path: std.bytes.Bytes, id: std.sys.FileId, root_dev: u64, root: bool }
+
+/// What is kept at most; beyond that the walk reads for itself.
+priv const AHEAD_ENTRIES: u64 = 3_000_000
+/// Paths this long may not fit in one system call.
+priv const AHEAD_PATH: u64 = 3800
+
+fn DuStat.id(s: DuStat) -> std.sys.FileId { std.sys.FileId { dev: s.dev, low: s.ino } }
+fn DuStat.is_dir(s: DuStat) -> bool { s.err == 0 && s.mode & 0xF000u16 == 0x4000u16 }
+
+/// Looks at the entry `names[off..off + len]` of `dir`.
+fn du_stat(dir: std.os.DirFd, names: std.bytes.Bytes, off: u64, len: u64, follow: bool, time: TimeKind, mut stx: std.os.StatxBuf) -> DuStat needs { std.os.Libc } {
+    let out: DuStat = DuStat { off, len }
+    out.err = try { dir.statx_in(names, off, len, if follow { 0 } else { std.os.AT_SYMLINK_NOFOLLOW }, STATX_BASIC, mut stx)?; 0 } catch { std.os.Errno { code } => code }
+    if out.err != 0 {
+        out.link = follow && try { dir.statx_in(names, off, len, std.os.AT_SYMLINK_NOFOLLOW, STATX_BASIC, mut stx)?; true } catch { std.os.Errno { .. } => false }
+        return out
+    }
+    out.mode = stx.mode
+    out.nlink = stx.nlink
+    out.dev = stx.dev()
+    out.ino = stx.ino
+    out.size = stx.size
+    out.blocks = stx.blocks
+    match time {
+        .Modified => { out.sec = stx.mtime_sec; out.nsec = stx.mtime_nsec },
+        .Accessed => { out.sec = stx.atime_sec; out.nsec = stx.atime_nsec },
+        .Changed => { out.sec = stx.ctime_sec; out.nsec = stx.ctime_nsec },
+    }
+    out
+}
+
+priv fn du_read_one(job: DuJob, follow: bool, time: TimeKind) -> Option<DuList> needs { std.os.Libc } {
+    let dir: std.os.DirFd = try {
+        let cwd: std.os.DirFd = std.os.DirFd.open_path_bytes(".", true)?
+        defer std.os.DirFd.close_quiet(move cwd)
+        let n: u64 = job.path.len() - 1
+        if follow || job.root { cwd.open_dir_at_in(job.path, 0, n)? } else { cwd.open_dir_at_nofollow_in(job.path, 0, n)? }
+    } catch { std.os.Errno { .. } => return .None }
+    defer std.os.DirFd.close_quiet(move dir)
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: DuList = DuList { names: std.bytes.Bytes.new(), list: [] }
+    let more: bool = true
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    while more {
+        let list: Vec<DuName> = []
+        try { du_batch(dir, mut cur, mut buf, mut out.names, mut more, mut list)? } catch { std.os.Errno { .. } => return .None }
+        du_order(dir, mut list)
+        for n in list { out.list.push(du_stat(dir, out.names, n.off.to_u64(), n.len.to_u64(), follow, time, mut stx)) }
+    }
+    .Some(out)
+}
+
+/// Reads ahead everything under `operands`. Folders are known by device and inode, so none is read twice.
+fn DuWalk.read_ahead(mut w: DuWalk, operands: Vec<std.bytes.Bytes>) needs { std.os.Libc, std.tasks.Tasks } {
+    // What is left out would be read for nothing.
+    if w.args.excludes.len() > 0 { return }
+    let follow: bool = w.args.follow
+    let time: TimeKind = w.args.time ?? .Modified
+    let jobs: Vec<DuJob> = []
+    let stx: std.os.StatxBuf = std.os.zero_statx()
+    let cwd: std.os.DirFd = std.os.DirFd.open_path_bytes(".", true) catch { std.os.Errno { .. } => return }
+    defer std.os.DirFd.close_quiet(move cwd)
+    let claimed: Set<std.sys.FileId> = Set.new()
+    for o in operands {
+        if o.len() == 0 || o.len() > AHEAD_PATH { continue }
+        let path: std.bytes.Bytes = standin.bytes_of(du_root_name(o.view_of()))
+        path.push_byte(0u8)
+        let s: DuStat = du_stat(cwd, path, 0, path.len() - 1, follow || w.args.follow_args, time, mut stx)
+        if s.is_dir() && claimed.insert(s.id()) { jobs.push(DuJob { path, id: s.id(), root_dev: s.dev, root: true }) }
+    }
+    let kept: u64 = 0
+    while jobs.len() > 0 && kept < AHEAD_ENTRIES {
+        let one_fs: bool = w.args.one_fs
+        let read: Vec<Option<DuList>> = if jobs.len() < 4 { [du_read_one(j, follow, time) for j in jobs] }
+            else { std.tasks.par_map_dynamic(jobs.view_of(), 1) { j => du_read_one(j, follow, time) } }
+        let next: Vec<DuJob> = []
+        for i in 0..read.len() {
+            if std.mem.replace(mut read[i], .None) is .Some(got) {
+                let list: DuList = move got
+                kept += list.list.len()
+                for s in list.list {
+                    if !s.is_dir() || (one_fs && s.dev != jobs[i].root_dev) { continue }
+                    let path: std.bytes.Bytes = standin.bytes_of(jobs[i].path.view_of()[0..jobs[i].path.len() - 1])
+                    if path.byte(path.len() - 1) != '/' { path.push_byte('/') }
+                    path.push_bytes(list.names.view_range(s.off, s.off + s.len + 1))
+                    if path.len() > AHEAD_PATH || !claimed.insert(s.id()) { continue }
+                    next.push(DuJob { path, id: s.id(), root_dev: jobs[i].root_dev, root: false })
+                }
+                w.ahead.insert(jobs[i].id, list)
+            }
+        }
+        jobs = next
+    }
+}

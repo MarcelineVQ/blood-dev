@@ -1,9 +1,9 @@
-/// `standin`: lets a Blood tool installed under a system tool's name (`wc`, `du`, `sort`) pass the
-/// command lines it does not answer identically to the system's own program.
+/// `standin`: what a Blood tool installed under a system tool's name (`wc`, `du`, `sort`, `sed`) needs to
+/// answer as that tool does in every language: options, messages, characters, sort order and patterns.
 Package {
     name: "standin"
     src: "."
     caps: [.Env, .Clock, .Fs]
     deps: [Dep { name: "time", caps: [.Fs] }]
-    ffi: Ffi { common: Link { c_sources: ["closed.c"] } }
+    ffi: Ffi { symbols: ["setlocale", "mbrtowc", "__ctype_get_mb_cur_max", "btowc", "isprint", "isspace", "iswprint", "iswspace", "wcwidth", "toupper", "tolower", "fnmatch", "iswcntrl", "wcrtomb", "standin_was_closed"], common: Link { c_sources: ["closed.c"] } }
 }

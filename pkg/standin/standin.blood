@@ -11,15 +11,6 @@ pub fn called(name: str) -> bool needs { std.sys.Env } {
     match std.os.argv0_bytes() { .Some(a) => names(a.view_of(), name), .None => false }
 }
 
-/// Becomes `/usr/bin/NAME` with the same arguments. Returns only if that is not possible.
-/// Call it before ignoring `SIGPIPE` or reading standard input: the new program inherits both.
-// ponytail: `exec_replace` takes text only, so an argument that is not UTF-8 stays with our tool.
-pub fn hand_over(name: str, args: [std.bytes.Bytes]) needs { std.sys.Env, std.sys.ProcSys } {
-    let argv: Vec<str> = [name.clone()]
-    for a in args { argv.push(try { a.to_str()? } catch { std.Malformed { .. } => return }) }
-    let _ok: bool = try { std.sys.exec_replace("/usr/bin/$name", argv, std.sys.Env.snapshot())?; true } catch { std.os.Errno { .. } => false }
-}
-
 /// The locale in force for `category`: `LC_ALL`, then `category`, then `LANG`.
 pub fn locale(category: str) -> str needs { std.sys.Env } {
     for name in ["LC_ALL", category.clone(), "LANG"] {
@@ -31,16 +22,10 @@ pub fn locale(category: str) -> str needs { std.sys.Env } {
 /// Whether `locale` is the C locale: bytes order as bytes, and digits are not grouped.
 pub fn is_c(locale: str) -> bool { locale == "C" || locale == "POSIX" || locale.starts_with("C.") }
 
-/// Whether `locale` is US English in UTF-8, the only other one the tools were checked against.
-pub fn is_en(locale: str) -> bool { locale == "en_US.UTF-8" || locale == "en_US.utf8" }
-
-/// Whether text is UTF-8 in `locale`.
-pub fn is_utf8(locale: str) -> bool { locale.ends_with(".UTF-8") || locale.ends_with(".utf8") }
-
 /// Drops the `b` from a tool's own name at the start of each message: `bwc: x` becomes `wc: x`.
 pub layer Named: std.sys.Stdio needs { std.sys.Stdio } {
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(renamed(bytes))? }
-    fn eprintln(s: str) { std.sys.Stdio.eprintln(if renamed(s).len < s.len { s[1..s.len] } else { s }) }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(if renamed(s).len < s.len { s[1..s.len].clone() } else { s.clone() }) }
     ..
 }
 

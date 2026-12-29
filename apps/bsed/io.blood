@@ -9,8 +9,6 @@ pub service SedHost {
     fn chmod_temp(fd: std.os.Fd, mode: u32);
     /// Moves standard input back over `n` bytes, if it is a file.
     fn unread_stdin(n: u64);
-    /// Replaces this process with `/usr/bin/sed`. Returns only if that failed.
-    fn exec_original(argv: Vec<str>, env: std.sys.EnvMap);
 }
 
 /// Pure no-op [[SedHost]] for in-memory slice runners that never touch host descriptors.
@@ -18,7 +16,6 @@ pub layer NullSedHost: SedHost {
     fn write_err(_bytes: [u8]) fails { std.sys.IoError } {}
     fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
     fn unread_stdin(_n: u64) {}
-    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
 }
 
 // ---------------------------------------------------------------------------

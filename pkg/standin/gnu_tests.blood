@@ -38,15 +38,15 @@ test "options are read as getopt_long reads them" {
 priv fn text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
 
 test "names are quoted as GNU quotes them" {
-    assert text(quote("a b", true)) == "‘a b’" && text(quote("a'b", false)) == "'a\\'b'"
-    assert text(quoteaf("a b", true)) == "'a b'" && text(quoteaf("it's", true)) == "\"it's\""
-    assert text(quoteaf("a\nb", true)) == "'a'$'\\n''b'"
-    assert text(quotef("plain", true)) == "plain" && text(quotef("a:b", true)) == "'a:b'"
+    assert text(quote("a b", .Utf8)) == "‘a b’" && text(quote("a'b", .Ascii)) == "'a\\'b'"
+    assert text(quoteaf("a b", .Utf8)) == "'a b'" && text(quoteaf("it's", .Utf8)) == "\"it's\""
+    assert text(quoteaf("a\nb", .Utf8)) == "'a'$'\\n''b'"
+    assert text(quotef("plain", .Utf8)) == "plain" && text(quotef("a:b", .Utf8)) == "'a:b'"
 }
 
 priv fn human(n: u64, spec: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    match block_size(spec) { .Ok(h) => push_human(mut out, n, h, true), .Err(e) => out.push_str("$e") }
+    match block_size(spec) { .Ok(h) => push_human(mut out, n, h, Marks { between: ',', groups: 3 }), .Err(e) => out.push_str("$e") }
     text(out)
 }
 
@@ -57,12 +57,43 @@ test "sizes print as GNU prints them" {
     assert human(1048575, "human") == "1.0M" && human(1, "0") == "NumberFault.Invalid" && human(1, "5x") == "NumberFault.Suffix"
 }
 
-test "patterns match as fnmatch matches them" {
-    for (p, s) in [("*.py", "a/b.py"), ("c*", "cat/x"), ("a?c", "a/c"), ("[a-c]x", "bx"), ("[!a-c]x", "dx"), ("\\*", "*"), ("[", "["), ("é?", "éß"), ("[[:digit:]]*", "9z"), ("a*b*c", "aXbXbYc"), ("[]x]", "]"), ("{a,b}", "{a,b}"), ("a\\", "a\\"), ("[à-ü]x", "bx"), ("[[:alpha:]]", "é"), ("b", "a/b"), ("[[.a.]-c]", "b"), ("[a-[.c.]x]", "b"), ("[a", "[a")] {
-        assert Pattern.new(p, true, true).hits(s)
+test "patterns match as fnmatch matches them" { provide { Chars } {
+    for (p, s) in [("*.py", "a/b.py"), ("c*", "cat/x"), ("a?c", "a/c"), ("[a-c]x", "bx"), ("[!a-c]x", "dx"), ("\\*", "*"), ("[", "["), ("é?", "éß"), ("[[:digit:]]*", "9z"), ("a*b*c", "aXbXbYc"), ("[]x]", "]"), ("{a,b}", "{a,b}"), ("a\\", "a\\"), ("[[:alpha:]]", "é"), ("b", "a/b"), ("[[.a.]-c]", "b"), ("[a-[.c.]]", "b"), ("[a", "[a"), ("[[=a=]]", "a")] {
+        assert hit(p, s)
     }
-    for (p, s) in [("*.py", "a.pyc"), ("[a-c]x", "dx"), ("", "a"), ("[[:digit:]]", "a"), ("?", ""), ("{a,b}", "a"), ("?\\", "a\\"), ("[a-c]", "B"), ("[[:foo:]]", "a"), ("b", "ab")] { assert !Pattern.new(p, true, true).hits(s) }
-    assert !Pattern.new("[à-ü]x", true, false).hits("bx")
-    assert Pattern.new("??", false, false).hits("é")
-    assert Pattern.new("??\u{e9}", true, true).hits("abé") && Pattern.new(b"?\xff", true, true).hits(b"a\xff")
+    for (p, s) in [("*.py", "a.pyc"), ("[a-c]x", "dx"), ("", "a"), ("[[:digit:]]", "a"), ("?", ""), ("{a,b}", "a"), ("?\\", "a\\"), ("[a-c]", "B"), ("[[:foo:]]", "a"), ("b", "ab"), ("[à-ü]x", "bx")] { assert !hit(p, s) }
+    assert Pattern.new("??", .Ascii).hits("é", Data.empty())
+    assert hit("??\u{e9}", "abé") && Pattern.new(b"?\xff", .Utf8).hits(b"a\xff", Data.empty())
+} }
+
+priv fn hit(p: str, s: str) -> bool needs { Chars } { Pattern.new(p, .Utf8).hits(s, Data.empty()) }
+
+/// 2026-12-28 22:43:48.05 in a zone seven hours behind Greenwich.
+priv fn dated(layout: str, edit: fn(mut Words) -> ()) -> str needs { Chars } {
+    let words: Words = Words.new(Data.empty())
+    edit(mut words)
+    let m: Moment = moment(1_798_523_028, 50_000_000, -25200, "MST")
+    let d: Dates = Dates { format: bytes_of(layout), words, calendar: .Some(.Thai), upper: cased(0), lower: cased(1), zone: .None, rule: Rule { winter: "", off: 0, summer: "" } }
+    if layout.starts_with("*") { m.other = Calendar.date(.Thai, m.year, m.month, m.day) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_layout(mut out, layout, d, m, false, 0)
+    text(out)
+}
+
+test "dates print as GNU prints them" { provide { Chars } {
+    let none: fn(mut Words) -> () = { mut _w => {} }
+    assert dated("%F %T.%N %z", none) == "2026-12-28 22:43:48.050000000 -0700"
+    assert dated("%c|%x|%r|%Z", none) == "Mon Dec 28 22:43:48 2026|12/28/26|10:43:48 PM|MST"
+    assert dated("%^a %#p %P %5n%-d %_5m %+6Y %3N %:z %:::z %5% %Q", none) == "MON pm pm     \n28    12 +02026 050 -07:00 -07    %5% %Q"
+    assert dated("*%Y %F %D %B %x", none) == "*2569 2569-12-28 12/28/26 ธันวาคม 28/12/2569"
+    let reiwa: fn(mut Words) -> () = { mut w =>
+        if read_era("+:2:2020/01/01:+*:令和:%EC%Ey年") is .Some(e) { w.eras.push(e.clone()) }
+        w.items[ERA_DATE] = bytes_of("%EY%m月")
+    }
+    assert dated("%EY %Ey %Ex %EC", reiwa) == "令和08年 08 令和08年12月 令和"
+} }
+
+priv fn cased(which: u64) -> Vec<u8> needs { Chars } {
+    let l: Letters = Letters.new(Data.empty(), Data.empty())
+    [l.byte_case(b.to_u8(), which) for b in 0..256]
 }

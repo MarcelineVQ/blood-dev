@@ -669,7 +669,7 @@ priv fn ext_finish_temp(move out: OutSink, path: std.path.OsPath, opts: Options,
     let name: std.bytes.Bytes = standin.bytes_of(path.view_of())
     name.push_bytes(EXT_PACKED)
     let packed: std.path.OsPath = std.path.OsPath.from_bytes(name.view_of())
-    let shown: str = std.text.from_utf8_lossy(standin.quoteaf(program.view_of(), true).view_of())
+    let shown: str = gnu_str(standin.quoteaf(program.view_of(), io_quoting(program.view_of())))
     let inherit: std.sys.SpawnOptions = ext_inherit()
     let cmd: std.sys.RawCommand = ext_shell(b"command -v \"$0\" >/dev/null || exit 127; umask 077; exec \"$0\" <\"$1\" >\"$2\"", [program.view_of(), path.view_of(), name.view_of()])
     let code: i64 = match try std.sys.run_raw_inherit(cmd, inherit) { .Ok(.Code(c)) => c.to_i64(), .Ok(_) => 1, .Err(_) => 127 }
@@ -698,7 +698,7 @@ priv fn ext_shell(script: [u8], words: [[u8]]) -> std.sys.RawCommand {
 }
 
 priv fn ext_unpack(path: std.path.OsPath, program: [u8]) -> ExtIn needs { std.sys.Process } fails { SortFault } {
-    let shown: str = std.text.from_utf8_lossy(standin.quoteaf(program, true).view_of())
+    let shown: str = gnu_str(standin.quoteaf(program, io_quoting(program)))
     let cmd: std.sys.RawCommand = ext_shell(b"exec \"$0\" -d <\"$1\"", [program, path.view_of()])
     let child: std.sys.ReadPipeChild = try { std.sys.spawn_stdout_raw(cmd, ext_inherit())? } catch {
         std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: could not run compress program $shown -d: ${kind.message()}" },

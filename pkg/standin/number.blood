@@ -61,14 +61,14 @@ priv fn digit(c: u8) -> u64 {
 }
 
 /// `xstrtol_fatal`'s message, without the program name.
-pub fn number_message(e: NumberFault, option: str, arg: [u8], utf8: bool) -> std.bytes.Bytes {
+pub fn number_message(e: NumberFault, option: str, arg: [u8], set: Charset) -> std.bytes.Bytes {
     let m: std.bytes.Bytes = std.bytes.Bytes.new()
     match e {
         .Invalid => { m.push_str("invalid "); m.push_str(option); m.push_str(" argument ") },
         .Suffix => { m.push_str("invalid suffix in "); m.push_str(option); m.push_str(" argument ") },
         .TooLarge => { m.push_str(option); m.push_str(" argument ") },
     }
-    m.push_bytes(quote(arg, utf8).view_of())
+    m.push_bytes(quote(arg, set).view_of())
     if e is .TooLarge { m.push_str(" too large") }
     m
 }
@@ -112,8 +112,36 @@ pub fn env_block_size(spec: [u8], fallback: Human) -> Human {
     Human { block: 1 }
 }
 
+/// The marks a language writes numbers with, each packed with its first byte lowest: the decimal
+/// point, what stands between groups of digits, and the lengths of those groups from the right.
+@derive(std.Eq, std.Show, Copy)
+pub struct Marks { priv point: u64 = 46, priv between: u64 = 0, priv groups: u32 = 0 }
+
+/// The marks of this process's `LC_NUMERIC`.
+pub fn marks() -> Marks needs { std.sys.Env, std.sys.Fs } {
+    let found: Vec<Place> = places()
+    let map: std.ReadMap = found[LC_NUMERIC].map()
+    let t: Data = found[LC_NUMERIC].data(map.view_of())
+    let m: Marks = if t.is_empty() { Marks {} } else { Marks { point: packed(t.text(0)), between: packed(t.text(1)), groups: packed(t.text(2)).to_u32() } }
+    if m.point == 0 { m.point = 46 }
+    close_map(move map)
+    m
+}
+
+// ponytail: up to eight bytes, and four for the groups; no installed language has a longer mark.
+priv fn packed(s: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..std.num.min(s.len, 8) { v |= s[i].to_u64() << (8 * i).to_u32() }
+    v
+}
+
+priv fn push_mark(mut out: std.bytes.Bytes, m: u64) {
+    let left: u64 = m
+    while left != 0 { out.push_byte((left & 255).to_u8()); left = left >> 8 }
+}
+
 /// Appends `n` bytes in the units of `h`, rounded up.
-pub fn push_human(mut out: std.bytes.Bytes, n: u64, h: Human, commas: bool) {
+pub fn push_human(mut out: std.bytes.Bytes, n: u64, h: Human, marks: Marks) {
     let base: u64 = if h.base1024 { 1024 } else { 1000 }
     let amt: u64 = n / h.block
     let rest: bool = n % h.block != 0
@@ -138,12 +166,22 @@ pub fn push_human(mut out: std.bytes.Bytes, n: u64, h: Human, commas: bool) {
         amt += 1
         if h.auto && amt == base && exp < 10 { exp += 1; amt = 1; tenth = .Some(0) }
     }
-    if h.group && commas {
-        let d: std.bytes.Bytes = std.bytes.Bytes.new()
-        d.push_u64(amt)
-        for i in 0..d.len() { if i > 0 && (d.len() - i) % 3 == 0 { out.push_byte(',') }; out.push_byte(d.byte(i)) }
+    if h.group && marks.groups != 0 && marks.between != 0 {
+        let d: str = "$amt"
+        // Lengths of the groups from the right, the last one again and again.
+        let ends: Vec<u64> = []
+        let at: u64 = d.len()
+        let groups: u32 = marks.groups
+        loop {
+            let g: u64 = (groups & 255).to_u64()
+            if g >= 127 || g >= at { break }
+            at -= g
+            ends.push(at)
+            if groups > 255 { groups = groups >> 8 }
+        }
+        for i in 0..d.len() { if ends.contains(i) { push_mark(mut out, marks.between) }; out.push_byte(d.byte(i)) }
     } else { out.push_u64(amt) }
-    if tenth is .Some(t) { out.push_byte('.'); out.push_u64(t) }
+    if tenth is .Some(t) { push_mark(mut out, marks.point); out.push_u64(t) }
     if !h.si { return }
     if !h.auto {
         let p: u64 = 1

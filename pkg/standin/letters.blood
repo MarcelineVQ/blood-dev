@@ -1,0 +1,104 @@
+/// The characters of a language as the C library sees them: reading, writing, case and classes.
+namespace standin
+
+/// What `towupper`, `iswalnum`, `mbrtowc` and `strcoll` know. `ctype` and `order` are the data in force.
+@derive(Copy)
+pub struct Letters {
+    set: Charset,
+    /// Characters may take more than one byte.
+    wide: bool,
+    ctype: Data,
+    collate: Data,
+    priv order: Order,
+}
+
+/// A character: its bytes and its number. What is no character is one byte with [[NO_CHAR]].
+@derive(Copy)
+pub struct Letter { len: u64, code: u32 }
+
+pub const NO_CHAR: u32 = std.u32.MAX
+
+pub fn Letters.new(ctype: Data, collate: Data) -> Letters needs { Chars } {
+    let set: Charset = charset_of(ctype)
+    Letters { set, wide: (set is .Utf8) || ((set is .System) && !one_byte()), ctype, collate, order: Order.new(collate) }
+}
+
+/// The character at `s[i]`.
+@inline
+pub fn Letters.read(l: Letters, s: [u8], i: u64) -> Letter needs { Chars } {
+    if s[i] < 128 || !l.wide { return Letter { len: 1, code: s[i].to_u32() } }
+    l.read_long(s, i)
+}
+
+fn Letters.read_long(l: Letters, s: [u8], i: u64) -> Letter needs { Chars } {
+    if l.set is .Utf8 { return if utf8_at(s, i) is .Some((c, n)) { Letter { len: n, code: c } } else { Letter { len: 1, code: NO_CHAR } } }
+    match read_char(s, i) { .Char { len, code } => Letter { len, code }, _ => Letter { len: 1, code: NO_CHAR } }
+}
+
+/// The wide character of the single byte `b`, if it is one.
+pub fn Letters.wide_of(l: Letters, b: u8) -> u32 needs { Chars } {
+    if b < 128 || (l.set is .Ascii) { b.to_u32() } else if l.set is .Utf8 { NO_CHAR } else { Chars.btowc(b.to_i32()) }
+}
+
+fn Letters.mapped(l: Letters, c: u32, which: u64) -> u32 {
+    if l.ctype.is_empty() {
+        if c >= 128 { return c }
+        return if which == 0 && c >= 'a' && c <= 'z' { c - 32 } else if which == 1 && c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    }
+    let t: Data = Data.of(l.ctype.from(l.ctype.word(18).to_u64() + which))
+    match t.lookup_in(c) { .Some(d) => (c.to_i64() + signed(d)).to_u32(), .None => c }
+}
+pub fn Letters.upper(l: Letters, c: u32) -> u32 { l.mapped(c, 0) }
+pub fn Letters.lower(l: Letters, c: u32) -> u32 { l.mapped(c, 1) }
+
+/// The byte `b` as `toupper` (`which` 0) or `tolower` (1) gives it.
+pub fn Letters.byte_case(l: Letters, b: u8, which: u64) -> u8 {
+    // The C locale has no file.
+    if l.ctype.d.len == 0 { return if which == 0 && b >= 'a' && b <= 'z' { b - 32 } else if which == 1 && b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+    // In Turkish the capital of `i` is no single byte, so there `i` stays.
+    let t: [u8] = l.ctype.from(1 + 2 * which)
+    word_at(t, 4 * (b.to_u64() + 128)).to_u8()
+}
+
+/// Appends the character `c`.
+pub fn Letters.push(l: Letters, mut out: std.bytes.Bytes, c: u32) needs { Chars } {
+    if c < 128 || !l.wide && !(l.set is .System) { out.push_byte(c.to_u8()); return }
+    if l.set is .Utf8 { out.push_str(std.text.from_scalar(c)); return }
+    let b: [u8; 16] = [0; 16]
+    let state: ShiftState = ShiftState {}
+    let n: u64 = Chars.wcrtomb(mut b, c, mut state)
+    if n <= 16 { out.push_bytes(b[0..n]) }
+}
+
+/// The classes of character `c`, as bits in the order of `CLASS_NAMES`.
+pub fn Letters.classes(l: Letters, c: u32) -> u32 {
+    if !(l.set is .System) { return if c > 0x10FFFF { 0 } else { class_bits(c, l.set is .Utf8) } }
+    let bits: u32 = 0
+    let first: u64 = l.ctype.word(17).to_u64()
+    for k in 0..12 { if in_table(l.ctype.from(first + k), c) { bits |= 1u32 << GLIBC_CLASSES[k] } }
+    bits
+}
+
+/// The place in `CLASS_NAMES` of glibc's classes: upper, lower, alpha, digit, xdigit, space, print, graph, blank, cntrl, punct, alnum.
+priv const GLIBC_CLASSES: [u32; 12] = [3, 4, 0, 1, 11, 5, 9, 8, 6, 10, 7, 2]
+
+/// The same for a single byte (`isalpha` and so on).
+pub fn Letters.byte_classes(l: Letters, b: u8) -> u32 {
+    if !(l.set is .System) { return if b < 128 { class_bits(b.to_u32(), false) } else { 0 } }
+    let t: [u8] = l.ctype.from(0)
+    let at: u64 = 2 * (b.to_u64() + 128)
+    let have: u32 = at_or_zero(t, at + 1).to_u32() | (at_or_zero(t, at).to_u32() << 8)
+    let bits: u32 = 0
+    for k in 0..12 { if (have >> k.to_u32()) & 1 == 1 { bits |= 1u32 << GLIBC_CLASSES[k] } }
+    bits
+}
+
+/// glibc's `wctype_table_lookup`.
+priv fn in_table(d: [u8], c: u32) -> bool {
+    let i: u32 = if d.len < 20 { return false } else { c >> (word_at(d, 0) & 31) }
+    if i >= word_at(d, 4) { return false }
+    let two: u32 = word_at(d, 20 + 4 * i.to_u64())
+    if two == 0 { return false }
+    let three: u32 = word_at(d, two.to_u64() + 4 * ((c >> (word_at(d, 8) & 31)) & word_at(d, 12)).to_u64())
+    three != 0 && (word_at(d, three.to_u64() + 4 * ((c >> 5) & word_at(d, 16)).to_u64()) >> (c & 31)) & 1 == 1
+}

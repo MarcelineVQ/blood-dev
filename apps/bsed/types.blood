@@ -176,8 +176,6 @@ pub struct CompiledRegex {
     src: Vec<u8> = [],
     src_dialect: RegexDialect = .Bre,
     src_flags: RegexFlags = RegexFlags {},
-    /// The original `sed` reads this pattern differently (`has_foreign_class`, half a character in a class).
-    foreign: bool = false,
     /// This is a Unicode-mode regex: an empty match steps over one character.
     wide: bool = false,
 }

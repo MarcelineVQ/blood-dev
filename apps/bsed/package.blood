@@ -3,6 +3,7 @@ Package {
     name: "bsed"
     src: "."
     entry: "bsed.main"
-    deps: [Dep { name: "regex" }]
-    ffi: Ffi {}
+    deps: [Dep { name: "regex" }, Dep { name: "standin", caps: [.Env, .Clock, .Fs], allow_ffi: true }]
+    test_deps: [Dep { name: "verify" }]
+    ffi: Ffi { symbols: ["open", "close", "rename", "unlink", "readlink", "fchown", "fchmod", "isatty", "fgetxattr", "fsetxattr", "fremovexattr"] }
 }

@@ -7,6 +7,7 @@ pub extern service Glibc {
     fn wcwidth(c: i32) -> i32 = "wcwidth"
     priv fn strcoll(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strcoll"
     priv fn strxfrm(@ptr mut out: [u8], @ptr text: [u8], room: u64) -> u64 = "strxfrm"
+    priv fn regex(p: [u8], s: [u8], from: u64, flags: i32, @ptr mut out: [i64], room: u64, @ptr mut why: [u8]) -> i32 = "standin_regex"
 }
 
 /// Switches the whole process to `name`; `false` when the system lacks that locale.

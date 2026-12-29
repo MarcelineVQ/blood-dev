@@ -1,0 +1,127 @@
+/// Counting in a character set that only the C library can read ([[standin.Charset]]).
+namespace bwc
+
+/// One chunk, character by character. A character cut off by the chunk's end waits in `c`: its
+/// `need` bytes (never more than three) lie in `cp`, the first one lowest.
+// ponytail: a call into the C library per character, about its own speed; add a fast path if such text ever matters.
+priv fn scan_system(mut c: Counts, d: [u8], w: Wants) needs { standin.Chars } {
+    if c.need == 0 { system_text(mut c, d, w); return }
+    let whole: std.bytes.Bytes = system_kept(mut c)
+    whole.push_bytes(d)
+    system_text(mut c, whole.view_of(), w)
+}
+
+priv fn system_kept(mut c: Counts) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for k in 0..c.need.to_u32() { out.push_byte(((c.cp >> (8 * k)) & 255).to_u8()) }
+    c.need = 0
+    c.cp = 0
+    out
+}
+
+/// The input is over: a cut-off character is an error byte, and what follows that byte is read anew.
+priv fn finish_system(mut c: Counts, w: Wants) needs { standin.Chars } {
+    while c.need > 0 {
+        let rest: std.bytes.Bytes = system_kept(mut c)
+        word_error(mut c, w)
+        system_text(mut c, rest.view_of()[1..rest.len()], w)
+    }
+}
+
+priv fn system_text(mut c: Counts, d: [u8], w: Wants) needs { standin.Chars } {
+    let one: bool = standin.one_byte()
+    if w.lines { c.lines = sat_add(c.lines, count_newlines(d)) }
+    let i: u64 = 0
+    while i < d.len {
+        let b: u8 = d[i]
+        let code: u32 = b.to_u32()
+        let len: u64 = 1
+        if !one && b >= 128 {
+            match standin.read_char(d, i) {
+                .Char { len: n, code: x } => { len = n; code = x },
+                .Bad => { word_error(mut c, w); i += 1; continue },
+                .Cut => {
+                    // Its newline, if any, has been counted; no set has one inside a character.
+                    for k in i..d.len { c.cp |= d[k].to_u32() << (8 * (k - i)).to_u32() }
+                    c.need = (d.len - i).to_u8()
+                    return
+                },
+            }
+        }
+        i += len
+        if w.chars { c.chars = sat_add(c.chars, 1) }
+        if code == '\n' || code == 12 || code == '\r' {
+            if c.linepos > c.max_line { c.max_line = c.linepos }
+            c.linepos = 0
+            c.in_word = false
+        } else if code == '\t' { c.linepos += 8 - (c.linepos & 7); c.in_word = false }
+        else if code == ' ' || code == 11 { if code == ' ' { c.linepos += 1 }; c.in_word = false }
+        else {
+            let byte: bool = len == 1 && code < 256
+            let columns: i32 = if byte { if standin.byte_prints(code.to_u8()) { 1 } else { 0 } } else if w.max_line { standin.char_columns(code) } else { 0 }
+            if columns > 0 { c.linepos += columns.to_u64() }
+            let letter: bool = !(if byte { standin.byte_spaces(code.to_u8()) } else { standin.char_spaces(code) })
+            if letter && !c.in_word && w.words { c.words = sat_add(c.words, 1) }
+            c.in_word = letter
+        }
+    }
+    if !w.max_line { c.linepos = 0 }
+}
+
+/// [[count_all_with]] for such a set: one input after the other, each read from start to end.
+priv fn count_all_system(o: Options, stdin_mode: StdinMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, standin.Chars } {
+    let lone: bool = o.inputs.len() == 0 && !o.listed
+    let inputs: Vec<Input> = o.inputs.clone()
+    if lone { inputs.push(Input { path: std.path.OsPath.from_str("-"), stdin: true, refused: "" }) }
+    let stats: bool = !(inputs.len() == 1 && column_count(o.want) == 1)
+    let sizeds: Vec<Sized> = []
+    if stats { for inp in inputs { sizeds.push(if inp.refused.len() > 0 { Sized.missing() } else if inp.stdin { stdin_sized(stdin_mode) } else { probe_path(inp.path.view_of()) }) } }
+    let width: u64 = if stats && !o.unaligned && !(o.total is .Only) { number_width(sizeds) } else { 1 }
+    let total: Counts = Counts.new(.Single)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let bad: bool = false
+    for inp in inputs {
+        if inp.refused.len() > 0 { o.talk.say(inp.refused); bad = true; continue }
+        let fault: Option<std.sys.IoKind> = .None
+        let c: Counts = try { system_file(inp, o.want, mut buf)? } catch { std.sys.IoError { kind, .. } => { fault = .Some(kind); Counts.new(.Single) } }
+        if fault is .Some(kind) {
+            bad = true
+            o.talk.file(if lone { "standard input" } else { inp.path.view_of() }, kind)
+            if !inp.stdin && !(kind is .IsDir) { continue }
+        }
+        add(mut total, c)
+        if !(o.total is .Only) { push_row(mut out, o.want, c, width, if lone { "" } else { inp.path.view_of() }) }
+        match flush_out(mut out, o.talk) { .Ok => (), .BrokenPipe => return if bad { 1 } else { 0 }, .Err => return 1 }
+    }
+    let sum: bool = match o.total { .Auto => inputs.len() > 1, .Never => false, _ => true }
+    if sum { push_row(mut out, o.want, total, if o.total is .Only { 1 } else { width }, if o.total is .Only { "" } else { "total" }) }
+    match flush_out(mut out, o.talk) { .Err => 1, _ => if bad { 1 } else { 0 } }
+}
+
+priv fn system_chunk(mut c: Counts, d: [u8], w: Wants) needs { standin.Chars } {
+    c.bytes = sat_add(c.bytes, d.len)
+    scan_system(mut c, d, w)
+}
+
+priv fn system_file(inp: Input, w: Wants, mut buf: std.bytes.Bytes) -> Counts needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, standin.Chars } fails { std.sys.IoError } {
+    let c: Counts = Counts.new(.Single)
+    if inp.stdin {
+        loop {
+            buf.clear()
+            if std.sys.Stdio.read_in(mut buf)? == 0 { break }
+            system_chunk(mut c, buf.view_of(), w)
+        }
+    } else {
+        let fd: std.os.Fd = open_read_path(inp.path.view_of())?
+        defer std.sys.close_quiet(move fd)
+        loop {
+            buf.clear()
+            if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+            system_chunk(mut c, buf.view_of(), w)
+        }
+    }
+    finish_system(mut c, w)
+    if c.linepos > c.max_line { c.max_line = c.linepos }
+    c
+}

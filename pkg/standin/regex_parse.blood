@@ -1,0 +1,395 @@
+/// The first half of [[Regex]]: a pattern into a tree, as glibc's `regcomp.c` reads it.
+namespace standin
+
+/// Why a pattern is refused, in glibc's words.
+pub struct RegexError { message: str }
+
+/// How a pattern is read. The defaults are GNU `sed`'s basic patterns.
+@derive(Copy)
+pub struct RegexOptions {
+    extended: bool = false,
+    ignore_case: bool = false,
+    /// `.` and `[^a]` leave out the newline.
+    lines: bool = false,
+    /// `^` and `$` match at newlines too.
+    line_anchors: bool = false,
+    /// `sed --posix`: none of GNU's additions.
+    strict: bool = false,
+    /// A `)` without `(` stands for itself.
+    lone_paren: bool = false,
+    /// The caller asks for more than whether there is a match.
+    groups: bool = true,
+}
+
+priv const RE_NONE: u32 = std.u32.MAX
+
+// What a node of the tree or the automaton is.
+priv const RE_CHAR: u8 = 1
+priv const RE_SIMPLE: u8 = 2
+priv const RE_COMPLEX: u8 = 3
+priv const RE_PERIOD: u8 = 4
+priv const RE_UTF8_PERIOD: u8 = 5
+priv const RE_TAIL: u8 = 6
+priv const RE_BACK: u8 = 7
+priv const RE_OPEN: u8 = 10
+priv const RE_CLOSE: u8 = 11
+priv const RE_ALT: u8 = 12
+priv const RE_STAR: u8 = 13
+priv const RE_ANCHOR: u8 = 14
+priv const RE_END: u8 = 15
+priv const RE_CONCAT: u8 = 16
+priv const RE_SUBEXP: u8 = 17
+// What only the reader sees.
+priv const RE_PLUS: u8 = 20
+priv const RE_QUESTION: u8 = 21
+priv const RE_OPEN_NUM: u8 = 22
+priv const RE_CLOSE_NUM: u8 = 23
+priv const RE_BRACKET: u8 = 24
+priv const RE_WORD: u8 = 25
+priv const RE_NOT_WORD: u8 = 26
+priv const RE_SPACE: u8 = 27
+priv const RE_NOT_SPACE: u8 = 28
+priv const RE_BACKSLASH: u8 = 29
+priv const RE_LIST_CLOSE: u8 = 30
+priv const RE_LIST_NOT: u8 = 31
+priv const RE_LIST_RANGE: u8 = 32
+priv const RE_LIST_NAME: u8 = 33
+priv const RE_LIST_EQUAL: u8 = 34
+priv const RE_LIST_CLASS: u8 = 35
+/// A character of more than one byte; `val` is its number.
+priv const RE_LETTER: u8 = 36
+
+// What has to come before (`PREV`) or after (`NEXT`) a place.
+priv const PREV_WORD: u32 = 1
+priv const PREV_NOT_WORD: u32 = 2
+priv const NEXT_WORD: u32 = 4
+priv const NEXT_NOT_WORD: u32 = 8
+priv const PREV_NEWLINE: u32 = 0x10
+priv const NEXT_NEWLINE: u32 = 0x20
+priv const PREV_START: u32 = 0x40
+priv const NEXT_END: u32 = 0x80
+
+@derive(Copy)
+struct ReToken { priv kind: u8, priv val: u32, priv word: bool = false, priv twin: bool = false, priv optional: bool = false }
+
+/// A `[...]` list: `bits` for single bytes, the rest for longer characters.
+struct ReSet {
+    priv bits: [u32; 8],
+    priv chars: Vec<u32>,
+    priv ranges: Vec<(u32, u32)>,
+    priv names: Vec<std.bytes.Bytes>,
+    priv equal: Vec<i32>,
+    priv classes: u32,
+    priv not: bool,
+}
+
+/// The pattern's bytes, in capitals when case does not count; `raw` as written; `code` is the
+/// character that starts here and `len` its bytes, 0 inside one.
+struct ReText { priv b: Vec<u8>, priv raw: Vec<u8>, priv code: Vec<u32>, priv len: Vec<u8> }
+
+struct ReTree {
+    priv opt: RegexOptions,
+    priv letters: Letters,
+    priv p: ReText,
+    priv at: u64,
+    priv t: ReToken,
+    priv tok: Vec<ReToken>,
+    priv left: Vec<u32>,
+    priv right: Vec<u32>,
+    priv sets: Vec<ReSet>,
+    priv groups: u64,
+    priv done: u32,
+    priv used: u32,
+    priv backs: u64,
+    priv word_ops: bool,
+}
+
+priv fn re_fail(m: str) -> RegexError { RegexError { message: m.clone() } }
+
+priv fn re_text(p: [u8], opt: RegexOptions, l: Letters) -> ReText needs { Chars } {
+    let t: ReText = ReText { b: Vec.with_capacity(p.len), raw: Vec.with_capacity(p.len), code: Vec.with_capacity(p.len), len: Vec.with_capacity(p.len) }
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < p.len {
+        let c: Letter = l.read(p, i)
+        one.clear()
+        let code: u32 = c.code
+        if opt.ignore_case && code != NO_CHAR {
+            if l.wide { code = l.upper(code); if code == c.code { one.push_bytes(p[i..i + c.len]) } else { l.push(mut one, code) } } else { one.push_byte(l.byte_case(p[i], 0)); code = one.byte(0).to_u32() }
+        } else { one.push_bytes(p[i..i + c.len]) }
+        for k in 0..one.len() {
+            t.b.push(one.byte(k))
+            t.raw.push(if k == 0 { p[i] } else { one.byte(k) })
+            t.code.push(if code == NO_CHAR { p[i].to_u32() } else { code })
+            t.len.push(if k == 0 { one.len().to_u8() } else { 0 })
+        }
+        i += c.len
+    }
+    t
+}
+
+priv fn re_is_word(l: Letters, code: u32) -> bool { code == '_' || (l.classes(code) & 4) != 0 }
+priv fn re_byte_word(l: Letters, b: u8) -> bool { b == '_' || (l.byte_classes(b) & 4) != 0 }
+
+fn ReTree.node(mut r: ReTree, t: ReToken, left: u32, right: u32) -> u32 {
+    let n: ReToken = t
+    n.twin = false
+    n.optional = false
+    r.tok.push(n)
+    r.left.push(left)
+    r.right.push(right)
+    (r.tok.len() - 1).to_u32()
+}
+fn ReTree.join(mut r: ReTree, kind: u8, left: u32, right: u32) -> u32 { r.node(ReToken { kind, val: 0 }, left, right) }
+
+/// The token at the reading place and how many bytes it takes. `here`: a `^` here is an anchor.
+fn ReTree.peek(r: ReTree, at: u64, here: bool) -> (ReToken, u64) {
+    let p: ReText = r.p
+    if at >= p.b.len() { return (ReToken { kind: RE_END, val: 0 }, 0) }
+    let o: RegexOptions = r.opt
+    let c: u8 = p.b[at]
+    let t: ReToken = ReToken { kind: RE_CHAR, val: c.to_u32() }
+    if r.letters.wide && p.len[at] == 0 { return (t, 1) }
+    if c == '\\' {
+        if at + 1 >= p.b.len() { t.kind = RE_BACKSLASH; return (t, 1) }
+        let d: u8 = if p.len[at + 1] == 1 { p.raw[at + 1] } else { p.b[at + 1] }
+        t.val = d.to_u32()
+        t.word = if r.letters.wide { re_is_word(r.letters, p.code[at + 1]) } else { re_byte_word(r.letters, d) }
+        let anchor: u32 = 0
+        match d {
+            '|' if !(o.strict && !o.extended) && !o.extended => { t.kind = RE_ALT },
+            '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => { t.kind = RE_BACK; t.val = (d - '1').to_u32() },
+            '<' if !o.strict => { anchor = PREV_NOT_WORD | NEXT_WORD },
+            '>' if !o.strict => { anchor = PREV_WORD | NEXT_NOT_WORD },
+            'b' if !o.strict => { anchor = 0x100 },
+            'B' if !o.strict => { anchor = 0x200 },
+            'w' if !o.strict => { t.kind = RE_WORD },
+            'W' if !o.strict => { t.kind = RE_NOT_WORD },
+            's' if !o.strict => { t.kind = RE_SPACE },
+            'S' if !o.strict => { t.kind = RE_NOT_SPACE },
+            '`' if !o.strict => { anchor = PREV_START },
+            '\'' if !o.strict => { anchor = NEXT_END },
+            '(' if !o.extended => { t.kind = RE_OPEN },
+            ')' if !o.extended => { t.kind = RE_CLOSE },
+            '+' if !o.extended && !o.strict => { t.kind = RE_PLUS },
+            '?' if !o.extended && !o.strict => { t.kind = RE_QUESTION },
+            '{' if !o.extended => { t.kind = RE_OPEN_NUM },
+            '}' if !o.extended => { t.kind = RE_CLOSE_NUM },
+            _ => {},
+        }
+        if anchor != 0 { t.kind = RE_ANCHOR; t.val = anchor }
+        return (t, 2)
+    }
+    t.word = if r.letters.wide { re_is_word(r.letters, p.code[at]) } else { re_byte_word(r.letters, c) }
+    match c {
+        '*' => { t.kind = RE_STAR },
+        '[' => { t.kind = RE_BRACKET },
+        '.' => { t.kind = RE_PERIOD },
+        '|' if o.extended => { t.kind = RE_ALT },
+        '+' if o.extended => { t.kind = RE_PLUS },
+        '?' if o.extended => { t.kind = RE_QUESTION },
+        '{' if o.extended => { t.kind = RE_OPEN_NUM },
+        '}' if o.extended => { t.kind = RE_CLOSE_NUM },
+        '(' if o.extended => { t.kind = RE_OPEN },
+        ')' if o.extended => { t.kind = RE_CLOSE },
+        '^' if o.extended || here || at == 0 => { t.kind = RE_ANCHOR; t.val = PREV_NEWLINE },
+        '$' => {
+            let anchor: bool = o.extended || at + 1 == p.b.len()
+            if !anchor { let (n, _) = r.peek(at + 1, here); anchor = n.kind == RE_ALT || n.kind == RE_CLOSE }
+            if anchor { t.kind = RE_ANCHOR; t.val = NEXT_NEWLINE }
+        },
+        _ => {},
+    }
+    (t, 1)
+}
+
+fn ReTree.next(mut r: ReTree, here: bool = false) {
+    let (t, n) = r.peek(r.at, here)
+    r.t = t
+    r.at += n
+}
+
+priv fn re_tree(pattern: [u8], opt: RegexOptions, l: Letters) -> (ReTree, u32) needs { Chars } fails { RegexError } {
+    let none: ReToken = ReToken { kind: RE_END, val: 0 }
+    let r: ReTree = ReTree {
+        opt, letters: l, p: re_text(pattern, opt, l), at: 0, t: none, tok: [], left: [], right: [], sets: [], groups: 0, done: 0, used: 0, backs: 0, word_ops: false,
+    }
+    r.next(true)
+    let tree: u32 = r.either(0)?
+    let end: u32 = r.join(RE_END, RE_NONE, RE_NONE)
+    let root: u32 = if tree == RE_NONE { end } else { r.join(RE_CONCAT, tree, end) }
+    (r, root)
+}
+
+/// `a|b`. A side without anything in it is `RE_NONE`.
+fn ReTree.either(mut r: ReTree, depth: u64) -> u32 needs { Chars } fails { RegexError } {
+    let before: u32 = r.done
+    let tree: u32 = r.branch(depth)?
+    while r.t.kind == RE_ALT {
+        r.next(true)
+        let side: u32 = RE_NONE
+        if r.t.kind != RE_ALT && r.t.kind != RE_END && (depth == 0 || r.t.kind != RE_CLOSE) {
+            let all: u32 = r.done
+            r.done = before
+            side = r.branch(depth)?
+            r.done |= all
+        }
+        tree = r.join(RE_ALT, tree, side)
+    }
+    tree
+}
+
+fn ReTree.branch(mut r: ReTree, depth: u64) -> u32 needs { Chars } fails { RegexError } {
+    let tree: u32 = r.piece(depth)?
+    while r.t.kind != RE_ALT && r.t.kind != RE_END && (depth == 0 || r.t.kind != RE_CLOSE) {
+        let more: u32 = r.piece(depth)?
+        if tree != RE_NONE && more != RE_NONE { tree = r.join(RE_CONCAT, tree, more) } else if tree == RE_NONE { tree = more }
+    }
+    tree
+}
+
+fn ReTree.piece(mut r: ReTree, depth: u64) -> u32 needs { Chars } fails { RegexError } {
+    let o: RegexOptions = r.opt
+    let t: ReToken = r.t
+    let tree: u32 = RE_NONE
+    match t.kind {
+        RE_CHAR => {
+            let c: ReToken = t
+            if r.letters.wide && r.p.len[r.at - 1] > 1 {
+                c.kind = RE_LETTER
+                c.val = r.p.code[r.at - 1]
+                r.at += r.p.len[r.at - 1].to_u64() - 1
+            }
+            tree = r.node(c, RE_NONE, RE_NONE)
+        },
+        RE_OPEN => { tree = r.group(depth + 1)? },
+        RE_BRACKET => { tree = r.list()? },
+        RE_BACK => {
+            if (r.done >> t.val) & 1 == 0 { fail re_fail("Invalid back reference") }
+            r.used |= 1u32 << t.val
+            r.backs += 1
+            tree = r.node(t, RE_NONE, RE_NONE)
+        },
+        RE_OPEN_NUM | RE_STAR | RE_PLUS | RE_QUESTION | RE_CLOSE | RE_CLOSE_NUM => {
+            if (t.kind == RE_OPEN_NUM && o.strict && !o.extended) || (o.extended && t.kind != RE_CLOSE && t.kind != RE_CLOSE_NUM) { fail re_fail("Invalid preceding regular expression") }
+            if t.kind == RE_CLOSE && !o.lone_paren { fail re_fail("Unmatched ) or \\)") }
+            let c: ReToken = t
+            c.kind = RE_CHAR
+            tree = r.node(c, RE_NONE, RE_NONE)
+        },
+        RE_ANCHOR => {
+            let a: ReToken = t
+            if (a.val & (0x300 | 15)) != 0 { r.word_ops = true }
+            if (a.val & 0x300) != 0 {
+                let edge: bool = a.val == 0x100
+                a.val = if edge { PREV_NOT_WORD | NEXT_WORD } else { PREV_WORD | NEXT_WORD }
+                let one: u32 = r.node(a, RE_NONE, RE_NONE)
+                a.val = if edge { PREV_WORD | NEXT_NOT_WORD } else { PREV_NOT_WORD | NEXT_NOT_WORD }
+                let two: u32 = r.node(a, RE_NONE, RE_NONE)
+                tree = r.join(RE_ALT, one, two)
+            } else { tree = r.node(a, RE_NONE, RE_NONE) }
+            // An anchor takes no `*`.
+            r.next()
+            return tree
+        },
+        RE_PERIOD => { tree = r.node(t, RE_NONE, RE_NONE) },
+        RE_WORD | RE_NOT_WORD => { tree = r.class_tree(4, '_', t.kind == RE_NOT_WORD) },
+        RE_SPACE | RE_NOT_SPACE => { tree = r.class_tree(32, ' ', t.kind == RE_NOT_SPACE) },
+        RE_ALT | RE_END => return RE_NONE,
+        _ => fail re_fail("Trailing backslash"),
+    }
+    r.next()
+    while r.t.kind == RE_STAR || r.t.kind == RE_PLUS || r.t.kind == RE_QUESTION || r.t.kind == RE_OPEN_NUM {
+        tree = r.repeat(tree)?
+        if o.strict && !o.extended && (r.t.kind == RE_STAR || r.t.kind == RE_OPEN_NUM) { fail re_fail("Invalid preceding regular expression") }
+    }
+    tree
+}
+
+fn ReTree.group(mut r: ReTree, depth: u64) -> u32 needs { Chars } fails { RegexError } {
+    let g: u64 = r.groups
+    r.groups += 1
+    r.next(true)
+    let tree: u32 = RE_NONE
+    if r.t.kind != RE_CLOSE {
+        tree = r.either(depth)?
+        if r.t.kind != RE_CLOSE { fail re_fail("Unmatched ( or \\(") }
+    }
+    if g < 9 { r.done |= 1u32 << g.to_u32() }
+    r.node(ReToken { kind: RE_SUBEXP, val: g.to_u32() }, tree, RE_NONE)
+}
+
+/// The number in `{n,m}`: -1 when there is none, -2 when it is no number.
+fn ReTree.count(mut r: ReTree) -> i64 {
+    let n: i64 = -1
+    loop {
+        r.next()
+        let c: u32 = r.t.val
+        if r.t.kind == RE_END { return -2 }
+        if r.t.kind == RE_CLOSE_NUM || c == ',' { return n }
+        n = if r.t.kind != RE_CHAR || c < '0' || c > '9' || n == -2 { -2 } else if n == -1 { (c - '0').to_i64() } else { std.num.min(0x8000, n * 10 + (c - '0').to_i64()) }
+    }
+}
+
+fn ReTree.repeat(mut r: ReTree, item: u32) -> u32 fails { RegexError } {
+    let (from, to): (i64, i64) = (if r.t.kind == RE_PLUS { 1 } else { 0 }, if r.t.kind == RE_QUESTION { 1 } else { -1 })
+    if r.t.kind == RE_OPEN_NUM {
+        to = 0
+        from = r.count()
+        if from == -1 { if r.t.kind == RE_CHAR && r.t.val == ',' { from = 0 } else { fail re_fail("Invalid content of \\{\\}") } }
+        if from != -2 { to = if r.t.kind == RE_CLOSE_NUM { from } else if r.t.kind == RE_CHAR && r.t.val == ',' { r.count() } else { -2 } }
+        if from == -2 || to == -2 { fail re_fail(if r.t.kind == RE_END { "Unmatched \\{" } else { "Invalid content of \\{\\}" }) }
+        if (to != -1 && from > to) || r.t.kind != RE_CLOSE_NUM { fail re_fail("Invalid content of \\{\\}") }
+        if (if to == -1 { from } else { to }) > 0x7fff { fail re_fail("Regular expression too big") }
+    }
+    r.next()
+    if item == RE_NONE || (from == 0 && to == 0) { return RE_NONE }
+    let old: u32 = RE_NONE
+    let one: u32 = item
+    if from > 0 {
+        old = one
+        for _ in 1..from { one = r.twin(one); old = r.join(RE_CONCAT, old, one) }
+        if from == to { return old }
+        one = r.twin(one)
+    }
+    if r.tok[one].kind == RE_SUBEXP {
+        for n in r.postorder(one) { if r.tok[n].kind == RE_SUBEXP && r.tok[n].val == r.tok[one].val { r.tok[n].optional = true } }
+    }
+    let tree: u32 = r.join(if to == -1 { RE_STAR } else { RE_ALT }, one, RE_NONE)
+    // `a{0,3}` is `((a)?a)?a)?`: a nest from the left.
+    for _ in from + 2..to + 1 {
+        one = r.twin(one)
+        tree = r.join(RE_CONCAT, tree, one)
+        tree = r.join(RE_ALT, tree, RE_NONE)
+    }
+    if old != RE_NONE { r.join(RE_CONCAT, old, tree) } else { tree }
+}
+
+/// The nodes below `root` and itself, children first, without recursion: `a\{9999\}` nests that deep.
+fn ReTree.postorder(r: ReTree, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = [root]
+    // Node, right, left, turned around.
+    while todo.len() > 0 {
+        let n: u32 = todo.pop() ?? 0
+        out.push(n)
+        if r.left[n] != RE_NONE { todo.push(r.left[n]) }
+        if r.right[n] != RE_NONE { todo.push(r.right[n]) }
+    }
+    let k: u64 = out.len()
+    for i in 0..k / 2 { let x: u32 = out[i]; out[i] = out[k - 1 - i]; out[k - 1 - i] = x }
+    out
+}
+
+fn ReTree.twin(mut r: ReTree, root: u32) -> u32 {
+    let new: Map<u32, u32> = Map.new()
+    let last: u32 = RE_NONE
+    for n in r.postorder(root) {
+        let left: u32 = if r.left[n] == RE_NONE { RE_NONE } else { new.lookup(r.left[n]) ?? RE_NONE }
+        let right: u32 = if r.right[n] == RE_NONE { RE_NONE } else { new.lookup(r.right[n]) ?? RE_NONE }
+        last = r.node(r.tok[n], left, right)
+        r.tok[last].twin = true
+        new.insert(n, last)
+    }
+    last
+}

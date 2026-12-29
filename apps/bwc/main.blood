@@ -42,8 +42,9 @@ pub struct Input {
 /// `wc --total=WHEN`.
 @derive(std.Eq, Copy) pub enum TotalMode { Auto, Always, Only, Never }
 
-/// How messages look: `bwc`'s own way, or GNU's under the name the program was started with.
-pub struct Talk { prog: std.bytes.Bytes = standin.bytes_of("bwc"), gnu: bool = false, utf8: bool = true }
+/// How messages look: `bwc`'s own way, or GNU's under the name the program was started with. With
+/// both streams closed GNU says nothing about standard input.
+pub struct Talk { prog: std.bytes.Bytes = standin.bytes_of("bwc"), gnu: bool = false, set: standin.Charset = .Utf8, both_closed: bool = false }
 
 pub fn Talk.raw(t: Talk, line: [u8]) needs { std.sys.Stdio } {
     let _ = t
@@ -66,7 +67,8 @@ pub fn Talk.usage(t: Talk) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn Talk.file(t: Talk, path: [u8], kind: std.sys.IoKind) needs { std.sys.Stdio } {
-    let m: std.bytes.Bytes = if t.gnu { standin.quotef(path, t.utf8) } else { standin.bytes_of(path) }
+    if t.both_closed && (std.bytes.eq(path, b"-") || std.bytes.eq(path, b"standard input")) { return }
+    let m: std.bytes.Bytes = if t.gnu { standin.quotef(path, t.set) } else { standin.bytes_of(path) }
     m.push_str(": $kind")
     t.say(m.view_of())
 }
@@ -289,6 +291,7 @@ priv fn is_fd_alias(path: [u8]) -> bool {
 }
 
 priv fn stdin_sized(stdin_mode: StdinMode) -> Sized needs { std.sys.Fs, std.os.Libc } {
+    if stdin_mode is .Closed { return Sized.missing() }
     if stdin_mode is .NativeFd {
         probe_stdin()
     } else {
@@ -358,7 +361,7 @@ priv fn emit_outcome(
 priv fn count_all_with(
     o: Options, stdin_mode: StdinMode,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
-    let enc: Encoding = encoding()
+    let enc: Encoding = if !o.talk.gnu { encoding() } else if o.talk.set is .Utf8 { .Utf8 } else { .Single }
     let n_inputs: u64 = o.inputs.len()
     let operands: u64 = if n_inputs == 0u64 { 1u64 } else { n_inputs }
     // GNU skips the pre-read stat for a lone input printing a single column; a byte-only count
@@ -569,7 +572,10 @@ pub fn main() -> u8 {
         // Like GNU's, `wc` dies of a closed pipe.
         if standin.called("wc") {
             let prog: std.bytes.Bytes = provide { std.os.Argv } { std.os.argv0_bytes() } ?? standin.bytes_of("wc")
-            return wc_main(prog.view_of(), raw_args.view_of(), .NativeFd)
+            return provide { standin.Chars } {
+                let set: standin.Charset = standin.charset()
+                provide { standin.Quoted(set, false) } { wc_main(prog.view_of(), raw_args.view_of(), set, .NativeFd) }
+            }
         }
         std.sys.Process.ignore_sigpipe()
         exec_raw_words_with(raw_args, .NativeFd)

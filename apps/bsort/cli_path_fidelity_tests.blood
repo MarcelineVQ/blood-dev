@@ -11,6 +11,7 @@ priv fn exec_raw(raw: [std.bytes.Bytes]) -> u8 needs {
     std.os.Libc,
     std.tasks.Tasks,
     DarwinHostMem,
+    standin.Chars,
 } {
     let (code, _) = exec_raw_with_prog_status(CLI_PROG, raw)
     code
@@ -73,7 +74,7 @@ test "bsort raw argv preserves non-UTF-8 -o/-T/operands, stdin -- -, MemFs inode
     provide {
         std.sys.MemFs,
         std.sys.Env.Test,
-        std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem,
+        std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem, standin.Chars,
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
     } {
         std.sys.write_text("./-", "z_file\na_file\n")?
@@ -107,7 +108,7 @@ test "bsort raw argv preserves non-UTF-8 -o/-T/operands, stdin -- -, MemFs inode
     }
 
     if !std.os.linux() { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem, std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live, std.os.Libc, FallbackDarwinHostMem, standin.Chars, std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         let td = std.r#test.TempDir.with_prefix("bsort-raw-pf")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)

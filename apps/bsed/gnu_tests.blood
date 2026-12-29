@@ -1,0 +1,143 @@
+/// Laws that hold for every script and text, checked on the GNU `sed` in `gnu/`.
+namespace bsed
+
+/// What `sed SCRIPT` prints for `text` in the C locale; `None` when the script is refused.
+priv fn gnu_sed(script: str, text: str, quiet: bool = false, extended: bool = false) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.os.FdAtSys, GnuSys, standin.Chars } {
+    let l: standin.Letters = standin.Letters.new(standin.Data.empty(), standin.Data.empty())
+    let f: GnuFiles = GnuFiles.new(b"sed")
+    // All output stays in the buffer.
+    f.streams[0].cap = 1 << 40
+    f.streams[0].tty = false
+    let s: GnuScript = gnu_script(GnuOptions { quiet, extended, sandbox: true })
+    s.take(std.bytes.of_str(script))
+    let ok: bool = try { s.read(mut f, l)?; s.link(f)?; true } catch { GnuStop { .. } => false }
+    if !ok { return .None }
+    let stdin: GnuIn = gnu_in(b"stdin", -1, 0)
+    stdin.buf = std.bytes.of_str(text)
+    stdin.end = text.len()
+    let r: GnuRun = GnuRun.new(move f, move s, move stdin, [standin.bytes_of("-")])
+    let done: bool = try { while r.read(false)? { if r.cycle(l)? is .Some(_) { break } }; true } catch { GnuStop { .. } => false }
+    if !done { return .None }
+    .Some(std.text.from_utf8_lossy(r.f.streams[0].buf.view_of()))
+}
+
+priv const SED_WORDS: [str; 12] = ["a", "b", "ab", "aa", "x", " ", "1", "\\", "&", "/", "-", ""]
+priv const SED_ATOMS: [str; 16] = ["a", "b", "x", ".", "[ab]", "[^a]", "^", "$", " ", "1", "a*", ".*", "\\(a\\)*", "x\\?", "[0-9]\\+", "\\(.\\)\\1"]
+
+priv fn sed_text(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(7) { for _ in 0..t.pick(5) { s.push(SED_WORDS[t.pick(12)]) }; s.push("\n") }
+    // The last line need not end.
+    if t.pick(3) == 2 { s.push("ab") }
+    s
+}
+
+priv fn sed_pattern(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(3) + 1 { s.push(SED_ATOMS[t.pick(16)]) }
+    s
+}
+
+priv fn sed_address(mut t: std.Tape, second: bool) -> str {
+    match t.pick(if second { 7 } else { 5 }) {
+        0 => "${t.pick(6) + 1}",
+        1 => "$",
+        2 => "/${sed_pattern(mut t)}/",
+        3 => "/${sed_pattern(mut t)}/I",
+        4 => "${t.pick(4) + 1}~${t.pick(4)}",
+        5 => "+${t.pick(4)}",
+        _ => "~${t.pick(4)}",
+    }
+}
+
+priv fn sed_where(mut t: std.Tape) -> str {
+    match t.pick(3) { 0 => "", 1 => sed_address(mut t, false), _ => "${sed_address(mut t, false)},${sed_address(mut t, true)}" }
+}
+
+/// Commands that neither read, jump, delete nor put text off.
+priv fn sed_plain(mut t: std.Tape) -> str {
+    match t.pick(12) {
+        0 => "p", 1 => "=", 2 => "l", 3 => "h", 4 => "H", 5 => "g", 6 => "G", 7 => "x",
+        8 => "y/abx/bxa/",
+        9 => "s/${sed_pattern(mut t)}/<&>/${["", "g", "2", "p", "2g", "I"][t.pick(6)]}",
+        10 => "s/${sed_pattern(mut t)}/\\u&\\n\\U&\\Ez/",
+        _ => "s/\\(a*\\)\\(.\\)/\\2\\1/${t.pick(3) + 1}",
+    }
+}
+
+priv fn sed_plain_script(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(5) + 1 {
+        let a: str = sed_where(mut t)
+        s.push("$a${if a != "" && t.pick(4) == 3 { "!" } else { "" }}${sed_plain(mut t)}\n")
+    }
+    s
+}
+
+test "scripts that change nothing change nothing" {
+    provide { std.sys.Host, std.os.FdAtSys, GnuSys, standin.Chars } {
+        verify.property(seed: 1, trials: 4000, shrink_replays: 400, name: "sed identities") { mut t =>
+            let text: str = sed_text(mut t)
+            let p: str = sed_pattern(mut t)
+            let a: str = sed_where(mut t)
+            let script: str = match t.pick(12) {
+                0 => "s/$p/&/g", 1 => "s/$p/&/${t.pick(3) + 1}", 2 => "s/\\($p\\)/\\1/g", 3 => "x;x", 4 => "h;s/.*/z/;g",
+                5 => "y/abx/bxa/;y/bxa/abx/", 6 => "$!N;P;D", 7 => "s/^/>/;s/^>//", 8 => "s/$p/&\\n/;s/\\n//",
+                9 => "G;s/\\n$//", 10 => "$a{b;d};\n", _ => "$a{x;x;}",
+            }
+            // An empty pattern stands for the last one, and `*` first is a star: neither changes the law.
+            t.show("script", script)
+            t.show("text", text)
+            let got: Option<str> = gnu_sed(script, text)
+            t.show("printed", "${got ?? "refused"}")
+            got is .None || got == .Some(text)
+        }
+    }
+}
+
+test "an address and its opposite take every line once" {
+    provide { std.sys.Host, std.os.FdAtSys, GnuSys, standin.Chars } {
+        verify.property(seed: 2, trials: 4000, shrink_replays: 400, name: "sed addresses") { mut t =>
+            let text: str = sed_text(mut t)
+            let a: str = "${sed_address(mut t, false)}${if t.pick(2) == 1 { ",${sed_address(mut t, true)}" } else { "" }}"
+            t.show("address", a)
+            t.show("text", text)
+            let both: Option<str> = gnu_sed("${a}p\n$a!p", text, true)
+            let one: Option<str> = gnu_sed("${a}p", text, true)
+            t.show("printed", "${both ?? "refused"}")
+            both is .None || (both == .Some(text.clone()) && one == gnu_sed("$a!d", text) && one == gnu_sed("$a{p}", text, true))
+        }
+    }
+}
+
+test "printing at the end is what sed does by itself" {
+    provide { std.sys.Host, std.os.FdAtSys, GnuSys, standin.Chars } {
+        verify.property(seed: 3, trials: 4000, shrink_replays: 400, name: "sed scripts") { mut t =>
+            let text: str = sed_text(mut t)
+            let script: str = sed_plain_script(mut t)
+            t.show("script", script)
+            t.show("text", text)
+            let a: Option<str> = gnu_sed(script, text)
+            let b: Option<str> = gnu_sed("$script\np", text, true)
+            let c: Option<str> = gnu_sed("{\n$script\n}", text)
+            t.show("by itself, printed, in a block", "${a ?? "refused"} | ${b ?? "refused"} | ${c ?? "refused"}")
+            a == b && a == c
+        }
+    }
+}
+
+priv const BITS: [str; 48] = ["s", "/", "/", "/", "a", "b", "\\", "\n", ";", "{", "}", "1", "2", ",", "$", "~", "+", "!", "p", "d", "h", "G", "x", "y", "g", "I", "M", "&", "\\1", "\\(", "\\)", "*", "[", "]", "^", ".", "n", "N", "i\\\n", "c", "q", "Q", "l", "=", "\\n", "\\x41", "\\U", " "]
+
+test "no script makes sed trap" {
+    provide { std.sys.Host, std.os.FdAtSys, GnuSys, standin.Chars } {
+        verify.property(seed: 4, trials: 20000, shrink_replays: 400, name: "sed any script") { mut t =>
+            let script: str = ""
+            for _ in 0..t.pick(16) + 1 { script.push(BITS[t.pick(48)]) }
+            t.show("script", script)
+            // A jump back would go on for ever.
+            if script.contains("b") || script.contains("D") { script = script.replace("b", "a") }
+            let _ = gnu_sed(script, "ab\nax 1\nb", false, t.pick(2) == 1)
+            true
+        }
+    }
+}

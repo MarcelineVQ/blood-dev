@@ -39,7 +39,7 @@ pub enum BlockUnit {
     MiB,
     Human,
     Blocks { size: u64 },
-    Gnu { human: standin.Human, commas: bool },
+    Gnu { human: standin.Human, marks: standin.Marks },
     priv Suffixed(BlockSuffix),
 }
 

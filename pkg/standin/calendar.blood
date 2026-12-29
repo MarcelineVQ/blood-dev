@@ -1,0 +1,64 @@
+/// The calendars GNU's date layouts follow in Thailand, Iran and Ethiopia (gnulib's `calendars.h`).
+namespace standin
+
+@derive(std.Eq, Copy)
+priv enum Calendar { Thai, Persian, Ethiopian }
+
+/// A date in such a calendar. `name` is the month's place in [[Calendar.months]].
+@derive(Copy)
+priv struct CalendarDate { priv year: u64, priv month: u64, priv day: u64, priv name: u64 }
+
+priv const THAI: [(str, str); 12] = [("มกราคม", "ม.ค."), ("กุมภาพันธ์", "ก.พ."), ("มีนาคม", "มี.ค."), ("เมษายน", "เม.ย."), ("พฤษภาคม", "พ.ค."), ("มิถุนายน", "มิ.ย."), ("กรกฎาคม", "ก.ค."), ("สิงหาคม", "ส.ค."), ("กันยายน", "ก.ย."), ("ตุลาคม", "ต.ค."), ("พฤศจิกายน", "พ.ย."), ("ธันวาคม", "ธ.ค.")]
+priv const PERSIAN: [(str, str); 12] = [("فروردین", "فروردین"), ("اردیبهشت", "اردیبهشت"), ("خرداد", "خرداد"), ("تیر", "تیر"), ("مرداد", "مرداد"), ("شهریور", "شهریور"), ("مهر", "مهر"), ("آبان", "آبان"), ("آذر", "آذر"), ("دی", "دی"), ("بهمن", "بهمن"), ("اسفند", "اسفند")]
+priv const ETHIOPIAN: [(str, str); 13] = [("መስከረም", "መስ"), ("ጥቅምት", "ጥን"), ("ኅዳር", "ኅዳ"), ("ታኅሣሥ", "ታህ"), ("ጥር", "ጥር"), ("የካቲት", "የካ"), ("መጋቢት", "መጋ"), ("ሚያዝያ", "ሚያ"), ("ግንቦት", "ግን"), ("ሰኔ", "ሰኔ"), ("ሐምሌ", "ሐም"), ("ነሐሴ", "ነሐ"), ("ጳጉሜን", "ጳጉ")]
+
+/// The calendar for the locale `name`, whose text is UTF-8.
+priv fn calendar_of(name: str) -> Option<Calendar> {
+    if name.len() < 5 || (name.len() > 5 && name.byte(5) >= 'A' && name.byte(5) <= 'Z') { return .None }
+    match name[0..5] { "th_TH" => .Some(.Thai), "fa_IR" => .Some(.Persian), "am_ET" => .Some(.Ethiopian), _ => .None }
+}
+
+fn Calendar.month_name(c: Calendar, name: u64, long: bool) -> str {
+    let (full, brief): (str, str) = match c { .Thai => THAI[name].clone(), .Persian => PERSIAN[name].clone(), .Ethiopian => ETHIOPIAN[name].clone() }
+    if long { full } else { brief }
+}
+
+priv fn leap(y: u64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+/// The day `month` (1 to 12) `day` of the Western `year`, or `None` for years the calendar does not cover.
+fn Calendar.date(c: Calendar, year: u64, month: u64, day: u64) -> Option<CalendarDate> {
+    if c is .Thai {
+        if year <= 1912 { return .None }
+        // Until 1940 the Thai year began in April.
+        let early: bool = year < 1941
+        return .Some(CalendarDate { year: if early && month < 4 { year + 542 } else { year + 543 }, month: if early { (month + 8) % 12 + 1 } else { month }, day, name: month - 1 })
+    }
+    if year >= 2100 || year <= (if c is .Persian { 1925 } else { 1900 }) || (c is .Persian && year >= 1975 && year <= 1978) { return .None }
+    // Counted from March the leap day comes last.
+    let y: u64 = if month < 3 { year - 1 } else { year }
+    let since_march: u64 = ((month + 9) % 12 * 153 + 2) / 5 + day - 1
+    if c is .Ethiopian {
+        let long: u64 = if leap(y + 1) { 366 } else { 365 }
+        let d: u64 = since_march + 171
+        let next: bool = d >= long
+        if next { d -= long }
+        return .Some(CalendarDate { year: (if next { y + 1 } else { y }) - 8, month: d / 30 + 1, day: d % 30 + 1, name: d / 30 })
+    }
+    // 33 years of 12053 days: seven times three common years and a leap year, then four and one.
+    let days: u64 = (y - 1900) * 365 + (y - 1900) / 4 - (y - 1900) / 100 + (y - 1600) / 400 + since_march + 710
+    let d: u64 = days % 12053
+    let cycle: u64 = std.num.min(d / 1461, 7)
+    let last: bool = ((d + 1) % 1461 == 0 && d <= 10227) || d == 12052
+    let years: u64 = (d - cycle * 1461) / 365 - (if last { 1 } else { 0 })
+    let left: u64 = d - cycle * 1461 - years * 365
+    let m: u64 = if left < 186 { left / 31 } else { (left - 6) / 30 }
+    .Some(CalendarDate { year: 1277 + days / 12053 * 33 + cycle * 4 + years, month: m + 1, day: (if left < 186 { left % 31 } else { (left - 6) % 30 }) + 1, name: m })
+}
+
+test "the new years of the other calendars" {
+    let on: fn(Calendar, u64, u64, u64) -> str = { c, y, m, d => if c.date(y, m, d) is .Some(x) { "${x.year}-${x.month}-${x.day}" } else { "" } }
+    assert on(.Thai, 2026, 12, 28) == "2569-12-28" && on(.Thai, 1930, 3, 31) == "2472-12-31" && on(.Thai, 1930, 4, 1) == "2473-1-1"
+    assert on(.Persian, 2025, 3, 20) == "1403-12-30" && on(.Persian, 2025, 3, 21) == "1404-1-1" && on(.Persian, 2024, 3, 20) == "1403-1-1"
+    assert on(.Ethiopian, 2024, 9, 11) == "2017-1-1" && on(.Ethiopian, 2023, 9, 11) == "2015-13-6" && on(.Ethiopian, 2023, 9, 12) == "2016-1-1"
+    assert on(.Ethiopian, 2100, 1, 1) == ""
+}

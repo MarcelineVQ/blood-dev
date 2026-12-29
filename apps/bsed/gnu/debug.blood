@@ -1,0 +1,142 @@
+/// `sed --debug`: the script as it was understood, and every step, in GNU's form.
+namespace bsed
+
+/// The bit of `print` in [[standin.Letters.byte_classes]].
+priv const GNU_PRINT: u32 = 512
+
+fn GnuRun.tell(mut r: GnuRun, d: [u8]) needs { std.os.FdAtSys } fails { GnuStop } { r.f.write(OUT_STDOUT, d)? }
+
+/// A byte, or its escape. GNU prints a byte above 127 as the negative number C has for it.
+fn GnuRun.debug_byte(r: GnuRun, mut m: std.bytes.Bytes, b: u8) {
+    if r.plain[b.to_u64()] && b != '\\' { m.push_byte(b); return }
+    m.push_byte('\\')
+    match b {
+        7 => m.push_byte('a'), 12 => m.push_byte('f'), '\r' => m.push_byte('r'), '\t' => m.push_byte('t'), 11 => m.push_byte('v'),
+        '\n' => m.push_byte('n'), '\\' => m.push_byte('\\'),
+        _ => { m.push_byte('o'); push_octal(mut m, if b < 128 { b.to_u32() } else { 0xffffff00u32 | b.to_u32() }) },
+    }
+}
+
+fn GnuRun.show_line(mut r: GnuRun, hold: bool) needs { std.os.FdAtSys } fails { GnuStop } {
+    let m: std.bytes.Bytes = standin.bytes_of(if hold { "HOLD:    " } else { "PATTERN: " })
+    for b in (if hold { r.hold.text() } else { r.line.text() }) { r.debug_byte(mut m, b) }
+    m.push_byte('\n')
+    r.tell(m.view_of())?
+}
+
+fn GnuRun.show_input(mut r: GnuRun) needs { std.os.FdAtSys } fails { GnuStop } {
+    let m: std.bytes.Bytes = standin.bytes_of("INPUT:   '")
+    if r.now == 0 { m.push_str("STDIN") } else { m.push_bytes(r.name.view_of()) }
+    m.push_str("' line ")
+    m.push_i64(r.number)
+    m.push_byte('\n')
+    r.tell(m.view_of())?
+}
+
+fn GnuRun.show_groups(mut r: GnuRun) needs { std.os.FdAtSys } fails { GnuStop } {
+    let m: std.bytes.Bytes = standin.bytes_of("MATCHED REGEX REGISTERS\n")
+    for i in 0..r.found.len() / 2 {
+        let (a, b): (i64, i64) = (r.found[2 * i], r.found[2 * i + 1])
+        if a == -1 { break }
+        m.push_str("  regex[$i] = $a-$b '")
+        if a != b { m.push_bytes(r.line.text()[a.to_u64()..b.to_u64()]) }
+        m.push_str("'\n")
+    }
+    r.tell(m.view_of())?
+}
+
+fn GnuRun.debug_regex(r: GnuRun, mut m: std.bytes.Bytes, re: u32) {
+    m.push_byte('/')
+    if re != GNU_LAST_RE { for b in r.s.res[re].text { if b == '/' { m.push_str("\\/") } else { r.debug_byte(mut m, b) } } }
+    m.push_byte('/')
+}
+
+fn GnuRun.debug_flags(r: GnuRun, mut m: std.bytes.Bytes, re: u32, address: bool) {
+    if re == GNU_LAST_RE { return }
+    if r.s.res[re].fold { m.push_byte(if address { 'I' } else { 'i' }) }
+    if r.s.res[re].lines { m.push_byte(if address { 'M' } else { 'm' }) }
+}
+
+fn GnuRun.debug_address(r: GnuRun, mut m: std.bytes.Bytes, a: GnuAddr) {
+    match a.kind {
+        .Absent => (),
+        .Null => m.push_str("[ADDR-NULL]"),
+        .Pattern => { r.debug_regex(mut m, a.re); r.debug_flags(mut m, a.re, true) },
+        .Line => m.push_i64(a.line),
+        .Every => { m.push_i64(a.line); m.push_byte('~'); m.push_i64(a.step) },
+        .Plus => { m.push_byte('+'); m.push_i64(a.step) },
+        .Multiple => { m.push_byte('~'); m.push_i64(a.step) },
+        .Last => m.push_byte('$'),
+    }
+}
+
+fn GnuRun.debug_subst(r: GnuRun, mut m: std.bytes.Bytes, k: u64) {
+    let s: view GnuSubst = r.s.substs[k]
+    r.debug_regex(mut m, s.re)
+    let last: u8 = 0
+    for p in s.parts {
+        if p.case != last {
+            m.push_byte('\\')
+            if p.case == 0 { m.push_byte('E') } else if p.case == CASE_UPPER { m.push_byte('U') } else if p.case == CASE_LOWER { m.push_byte('L') }
+            else if p.case & CASE_FIRST == CASE_UPPER_FIRST { m.push_byte('u') } else if p.case & CASE_FIRST == CASE_LOWER_FIRST { m.push_byte('l') }
+            last = p.case
+        }
+        m.push_bytes(p.text.view_of())
+        if p.group == 0 { m.push_byte('&') } else if p.group > 0 { m.push_byte('\\'); m.push_i64(p.group) }
+    }
+    m.push_byte('/')
+    r.debug_flags(mut m, s.re, false)
+    if s.global { m.push_byte('g') }
+    if s.eval { m.push_byte('e') }
+    if s.print != 0 { m.push_byte('p') }
+    if s.number != 0 { m.push_i64(s.number) }
+    if s.out != GNU_NONE { m.push_byte('w'); m.push_bytes(r.f.shown(s.out)) }
+}
+
+fn GnuFiles.shown(f: GnuFiles, out: u64) -> [u8] {
+    if out == OUT_STDOUT { b"/dev/stdout" } else if out == OUT_STDERR { b"/dev/stderr" } else if out == OUT_STDIN { b"/dev/stdin" } else { f.names[out].view_of() }
+}
+
+fn GnuRun.show_command(mut r: GnuRun, i: u64) needs { std.os.FdAtSys } fails { GnuStop } {
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    let op: u8 = r.s.cmds[i].op
+    if op == '}' && r.indent > 0 { r.indent -= 1 }
+    for _ in 0..r.indent { m.push_str("  ") }
+    {
+        let c: view GnuCmd = r.s.cmds[i]
+        r.debug_address(mut m, c.a1)
+        if c.a2.kind != .Absent { m.push_byte(',') }
+        r.debug_address(mut m, c.a2)
+        if c.not != (op == '{') { m.push_byte('!') }
+        if c.a1.kind != .Absent { m.push_byte(' ') }
+        m.push_byte(op)
+        match op {
+            ':' => m.push_bytes(c.text.view_of()),
+            'a' | 'i' | 'c' => { m.push_byte('\\'); m.push_bytes(c.text.view_of()) },
+            'e' | 'r' | 'R' => { m.push_byte(' '); m.push_bytes(c.text.view_of()) },
+            'b' | 't' | 'T' => if c.to < r.s.cmds.len() { if r.s.cmds[c.to].op == ':' { m.push_byte(' '); m.push_bytes(r.s.cmds[c.to].text.view_of()) } },
+            'l' | 'q' | 'Q' => if c.number != -1 { m.push_byte(' '); m.push_i64(c.number) },
+            's' => r.debug_subst(mut m, c.to),
+            'w' | 'W' => m.push_bytes(c.text.view_of()),
+            'y' => {
+                let w: view GnuSwap = r.s.swaps[c.to]
+                m.push_byte('/')
+                for x in w.from { m.push_bytes(x.view_of()) }
+                m.push_byte('/')
+                for x in w.to { m.push_bytes(x.view_of()) }
+                m.push_byte('/')
+            },
+            _ => (),
+        }
+    }
+    m.push_byte('\n')
+    if op == '{' { r.indent += 1 }
+    r.tell(m.view_of())?
+}
+
+fn GnuRun.show_program(mut r: GnuRun) needs { std.os.FdAtSys } fails { GnuStop } {
+    r.indent = 1
+    r.tell(b"SED PROGRAM:\n")?
+    for i in 0..r.s.cmds.len() { r.show_command(i)? }
+    r.indent = 0
+}

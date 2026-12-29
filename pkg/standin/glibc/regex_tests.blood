@@ -1,0 +1,164 @@
+namespace standin.glibc
+
+priv const ATOMS: [str; 36] = ["ı", "I", "a", "b", "c", "x", "é", "É", "à", "日", "A", "\n", " ", "_", "1", ".", ".", "\\n", "\\w", "\\W", "\\s", "\\S", "\\b", "\\B", "\\<", "\\>", "\\`", "\\'", "^", "$", "*", "h", "ß", "i", "-", "s"]
+priv const LISTS: [str; 34] = [
+    "a", "b", "c", "a-c", "à", "é", "à-ü", "a-é", "[:alpha:]", "[:upper:]", "[:lower:]", "[:digit:]", "[:space:]", "[:foo:]", "[=a=]", "[=e=]", "[.a.]", "[.ch.]", "[.cs.]", "[.-.]", "c-d", "z-a",
+    "-", "]", "\n", "\\", "日", "日-月", "[.ch.]-i", "A-Z", "0-9", "[=ch=]", "1", "---",
+]
+
+priv fn re_list(mut t: std.Tape) -> str {
+    let s: str = if t.pick(3) == 2 { "[^" } else { "[" }
+    for _ in 0..t.pick(3) + 1 { s.push(LISTS[t.pick(34)]) }
+    if t.pick(30) != 29 { s.push("]") }
+    s
+}
+
+priv fn re_random(mut t: std.Tape, depth: u64, ext: bool, mut groups: u64) -> str {
+    let s: str = ""
+    let (o, c, bar, plus, maybe, lb, rb): (str, str, str, str, str, str, str) =
+        if ext { ("(", ")", "|", "+", "?", "{", "}") } else { ("\\(", "\\)", "\\|", "\\+", "\\?", "\\{", "\\}") }
+    for _ in 0..t.pick(4) + (if depth == 0 { 1 } else { 0 }) {
+        match t.pick(12) {
+            6 | 7 => s.push(re_list(mut t)),
+            8 | 9 if depth < 3 => { groups += 1; let inner: str = re_random(mut t, depth + 1, ext, mut groups); s.push("$o$inner$c") },
+            10 => { let g: u64 = t.pick(groups + 3) + 1; if g <= groups + 1 { s.push("\\$g"); continue } },
+            11 => s.push(bar),
+            _ => s.push(ATOMS[t.pick(ATOMS.len())]),
+        }
+        match t.pick(14) {
+            8 => s.push("*"),
+            9 => s.push(plus),
+            10 => s.push(maybe),
+            11 => { let a: u64 = t.pick(3); s.push("$lb$a$rb") },
+            12 => { let a: u64 = t.pick(3); let b: u64 = t.pick(4); s.push("$lb$a,$b$rb") },
+            13 => { let a: u64 = t.pick(3); s.push(if t.pick(2) == 1 { "$lb,$a$rb" } else { "$lb$a,$rb" }) },
+            _ => {},
+        }
+    }
+    s
+}
+
+/// Groups that may be empty and `\1`s for them, in any order: the hardest part of glibc's search. Nothing
+/// is repeated after a group: there glibc takes minutes for a few letters.
+priv fn re_pairs(mut t: std.Tape, ext: bool) -> str {
+    let (o, c, maybe): (str, str, str) = if ext { ("(", ")", "?") } else { ("\\(", "\\)", "\\?") }
+    let s: str = if t.pick(3) == 2 { "^" } else { "" }
+    let groups: u64 = 0
+    for _ in 0..t.pick(7) + 1 {
+        if groups > 0 && t.pick(5) < 2 { s.push("\\${t.pick(groups) + 1}") }
+        else {
+            let x: str = ["a", ".", "b", "", "ab"][t.pick(5)].clone()
+            x.push(["", maybe.clone(), "*"][t.pick(3)])
+            if t.pick(3) == 2 { s.push(x) } else { groups += 1; s.push("$o$x$c") }
+        }
+    }
+    if t.pick(3) == 2 { s.push("$") }
+    s
+}
+
+priv const WORDS: [str; 28] = ["ı", "I", "a", "b", "c", "x", "h", "ch", "cs", "é", "É", "à", "日", "月", "A", "B", "\n", " ", "_", "1", "ab", "aa", "ß", "i", "-", "]", "ü", "s"]
+
+
+priv fn re_places(n: i64, at: [i64], groups: bool) -> str {
+    if n <= 0 { return "none" }
+    if !groups { return "${at[0]}" }
+    let s: str = ""
+    for i in 0..n.to_u64() { s.push("${at[2 * i]}-${at[2 * i + 1]} ") }
+    s
+}
+
+/// The answer as text: the error, "none", or the start and end of the match and of every group.
+priv fn re_theirs(p: [u8], s: [u8], from: u64, o: standin.RegexOptions) -> str needs { Glibc } {
+    let flags: i32 = 0
+    for x in [(o.extended, 1i32), (o.ignore_case, 2), (o.lines, 4), (o.line_anchors, 8), (o.strict, 16), (o.lone_paren, 32), (o.groups, 64)] { let (on, bit) = x; if on { flags |= bit } }
+    let out: Vec<i64> = Vec.filled<i64>(200, -1)
+    let why: Vec<u8> = Vec.filled<u8>(100, 0)
+    let n: i32 = Glibc.regex(p, s, from, flags, mut out, 200, mut why)
+    if n < 0 { return std.text.from_utf8_lossy(why.view_of()[0..std.bytes.find_byte(why.view_of(), 0, 100, 0)]) }
+    re_places(n.to_i64(), out.view_of(), o.groups)
+}
+
+priv fn re_ours(p: [u8], s: [u8], from: u64, o: standin.RegexOptions, l: standin.Letters) -> str needs { standin.Chars } {
+    let r: standin.Regex = try { standin.Regex.new(p, o, l)? } catch { standin.RegexError { message } => return message }
+    let at: Vec<i64> = []
+    if r.search(l, s, from, mut at) { re_places((at.len() / 2).to_i64(), at.view_of(), o.groups) } else { "none" }
+}
+
+test "random patterns find what the C library's matcher finds" {
+    provide { Glibc, standin.Chars, std.sys.Host } {
+        for locale in (std.sys.Env.var("STANDIN_LOCALES") ?? "en_US.UTF-8 C.UTF-8 C").split(" ") {
+            let names: Vec<str> = []
+            // For work on the matcher: name every difference instead of stopping at the first.
+            let keep_going: bool = std.sys.Env.var("STANDIN_ALL") is .Some(_)
+            for _i in 0..13 { names.push(locale.clone()) }
+            let places: Vec<standin.Place> = standin.places_named(names, std.sys.Env.var("LOCPATH") ?? "")
+            let types: std.ReadMap = places[standin.LC_CTYPE].map()
+            let map: std.ReadMap = places[standin.LC_COLLATE].map()
+            assert use_locale(locale)
+            let l: standin.Letters = standin.Letters.new(places[standin.LC_CTYPE].data(types.view_of()), places[standin.LC_COLLATE].data(map.view_of()))
+            verify.property(seed: 11, trials: (if keep_going { 400000 } else { 40000 }), shrink_replays: 5000, name: locale.clone()) { mut t =>
+                let o: standin.RegexOptions = standin.RegexOptions {
+                    extended: t.pick(2) == 1, ignore_case: t.pick(4) == 3, lines: false, line_anchors: false, strict: t.pick(12) == 11, lone_paren: t.pick(12) == 11, groups: t.pick(4) != 3,
+                }
+                if t.pick(5) == 4 { o.lines = true; o.line_anchors = t.pick(3) != 2 }
+                let groups: u64 = 0
+                let p: Vec<u8> = std.bytes.of_str(if t.pick(6) == 5 { re_pairs(mut t, o.extended) } else { re_random(mut t, 0, o.extended, mut groups) })
+                let s: Vec<u8> = []
+                for _i in 0..t.pick(7) { for b in std.bytes.of_str(WORDS[t.pick(WORDS.len())]) { s.push(b) } }
+                // Now and then text that is not all characters.
+                match t.pick(16) { 14 => s.push(0xff), 15 => s.push(0xc3), _ => {} }
+                if t.pick(40) == 39 { p.push(0xc3) }
+                let from: u64 = if t.pick(3) == 2 { t.pick(s.len() + 1) } else { 0 }
+                t.show("pattern", "${std.text.from_utf8_lossy(p.view_of())}")
+                t.show("text", "${std.text.from_utf8_lossy(s.view_of())}")
+                t.show("options", "from $from extended ${o.extended} case ${o.ignore_case} lines ${o.lines} anchors ${o.line_anchors} strict ${o.strict} lone ${o.lone_paren} groups ${o.groups}")
+                if std.sys.Env.var("STANDIN_ALL") == .Some("2") { std.sys.Stdio.eprintln("TRY ${o.extended} ${o.ignore_case} g ${o.groups} |${std.text.from_utf8_lossy(p.view_of()).replace("\n", "\\n")}| |${std.text.from_utf8_lossy(s.view_of()).replace("\n", "\\n")}| $from") }
+                if o.ignore_case && glibc_fails(l, s.view_of(), p.view_of(), o.lines || o.line_anchors) { return true }
+                let a: str = re_theirs(p.view_of(), s.view_of(), from, o)
+                let b: str = re_ours(p.view_of(), s.view_of(), from, o, l)
+                t.show("theirs, ours", "$a, $b")
+                if keep_going && a != b { std.sys.Stdio.eprintln("DIFF ext ${o.extended} icase ${o.ignore_case} lines ${o.lines} anch ${o.line_anchors} strict ${o.strict} g ${o.groups} from $from |${std.text.from_utf8_lossy(p.view_of()).replace("\n", "\\n")}| |${std.text.from_utf8_lossy(s.view_of()).replace("\n", "\\n")}| $a / $b") }
+                a == b || keep_going
+            }
+            standin.close_map(move types)
+            standin.close_map(move map)
+        }
+    }
+}
+
+/// Text glibc's own search goes wrong on when case does not count: a letter whose capital is shorter or
+/// longer (`ı`, Turkish `i`), and then a character cut off at the end, or a shortened letter there. It
+/// finds nothing, answers with a place inside the letter, or crashes. And with a letter whose capital is
+/// longer it takes that letter for the one before the start (`re_string_reconstruct` looks for the start
+/// among places that occur twice), so `\b` and its like, and `^` within a text, go wrong there: `\b` on
+/// "\niI" in Turkish gives 3 from the start of the text and 1 from 1. Ours is right, so the two are not compared.
+priv fn glibc_fails(l: standin.Letters, s: [u8], p: [u8], lines: bool) -> bool needs { standin.Chars } {
+    if !(l.set is .Utf8) { return false }
+    let changed: bool = false
+    let shorter: bool = false
+    let longer: bool = false
+    let i: u64 = 0
+    while i < s.len {
+        let c: standin.Letter = l.read(s, i)
+        let own: std.bytes.Bytes = std.bytes.Bytes.new()
+        if c.code != standin.NO_CHAR { l.push(mut own, l.upper(c.code)); changed = changed || own.len() != c.len; longer = longer || own.len() > c.len }
+        i += c.len
+        if i == s.len { shorter = c.code != standin.NO_CHAR && own.len() < c.len }
+    }
+    if longer {
+        if lines { return true }
+        for k in 1..p.len { if p[k - 1] == '\\' && (p[k] == 'b' || p[k] == 'B' || p[k] == '<' || p[k] == '>') { return true } }
+    }
+    changed && (shorter || s[s.len - 1] == 0xc3)
+}
+
+test "one pattern by hand" {
+    provide { Glibc, standin.Chars, std.sys.Host } {
+        let p: str = std.sys.Env.var("RX_P") ?? "a"
+        let s: str = std.sys.Env.var("RX_S") ?? "a"
+        let from: u64 = try { std.num.parse_u64(std.sys.Env.var("RX_F") ?? "0")? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        let l: standin.Letters = standin.Letters.new(standin.Data.empty(), standin.Data.empty())
+        assert use_locale("C")
+        std.sys.Stdio.eprintln("HAND ${re_theirs(p, s, from, standin.RegexOptions {})} / ${re_ours(p, s, from, standin.RegexOptions {}, l)}")
+    }
+}

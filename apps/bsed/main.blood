@@ -451,17 +451,6 @@ priv fn run_cli(prog: Program, cfg: CliConfig) -> u8 needs { std.sys.Fs, std.sys
     }
 }
 
-/// Whether every script source can be read a second time (not standard input or a `<(...)` pipe).
-priv fn scripts_rereadable(cfg: CliConfig) -> bool {
-    for i in 0..cfg.scripts.len() {
-        match cfg.scripts[i] {
-            .File { path } => if path == "-" || path.starts_with("/dev/") || path.starts_with("/proc/") { return false },
-            .Expr { .. } => (),
-        }
-    }
-    true
-}
-
 /// The locale name in force for `category`: `LC_ALL`, then `category`, then `LANG`.
 priv fn locale_name(category: str) -> str needs { std.sys.Env } {
     let names: [str; 3] = ["LC_ALL", category.clone(), "LANG"]
@@ -516,36 +505,16 @@ pub layer SystemSedHost: SedHost needs { std.sys.Fs, std.sys.Stdio, std.os.Libc 
         // SEEK_CUR; a pipe or terminal refuses, and what was read ahead stays read.
         let _ok: bool = try { provide { std.os.FdAtSys } { let _ = std.os.FdAtSys.lseek(0i32, 0i64 - n.to_i64(), 1i32)? }; true } catch { std.os.Errno { .. } => false }
     }
-    fn exec_original(argv: Vec<str>, env: std.sys.EnvMap) {
-        if std.os.windows() { return }
-        let _ok: bool = try { provide { std.sys.ProcSys } { std.sys.exec_replace("/usr/bin/sed", argv, env)? }; true } catch { std.os.Errno { .. } => false }
-    }
-}
-
-/// When installed under the name `sed`, becomes the system's own `/usr/bin/sed` for a command line this
-/// program refuses (`e`, `--sandbox`, a syntax error). Returns if that is not possible.
-priv fn hand_over(args: Vec<std.bytes.Bytes>) needs { std.sys.Env, SedHost } {
-    let .Some(name) = std.os.argv0_bytes() else { return }
-    if !(std.bytes.eq(name.view_of(), b"sed") || std.bytes.ends_with(name.view_of(), b"/sed")) { return }
-    // `exec_replace` takes text only: an argument that is not UTF-8 (an old file name) stays refused.
-    let argv: Vec<str> = ["sed"]
-    for i in 0..args.len() {
-        argv.push(try { args[i].to_str()? } catch { std.Malformed { .. } => return })
-    }
-    SedHost.exec_original(argv, std.sys.Env.snapshot())
 }
 
 pub fn exec_raw_words_hosted(raw_args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, SedHost } {
     let env_posix: bool = std.sys.Env.var("POSIXLY_CORRECT") is .Some(_)
     let outcome: CliOutcome = try { parse_cli_raw(raw_args, env_posix)? } catch {
         SedError { msg, code } => {
-            hand_over(raw_args)
             std.sys.Stdio.eprintln("bsed: $msg")
             return code
         },
     }
-    // Scripts look for "GNU sed" in `sed --version`.
-    if !(outcome.kind is .Run) { hand_over(raw_args) }
     match outcome.kind {
         .Help => write_line(HELP_TEXT),
         .Version => {
@@ -557,13 +526,9 @@ pub fn exec_raw_words_hosted(raw_args: Vec<std.bytes.Bytes>) -> u8 needs { std.s
             read_locale(mut cfg)
             let prog: Program = try { parse_script_sources(cfg.scripts, cfg)? } catch {
                 SedError { msg, code } => {
-                    if scripts_rereadable(cfg) { hand_over(raw_args) }
                     std.sys.Stdio.eprintln("bsed: $msg")
                     return code
                 },
-            }
-            for i in 0..prog.regexes.len() {
-                if prog.regexes[i].foreign && scripts_rereadable(cfg) { hand_over(raw_args) }
             }
             try { run_cli(prog, cfg)? } catch {
                 SedError { msg, code } => {
@@ -584,6 +549,10 @@ priv fn exec_raw_words(raw_args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs,
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.os.Libc } {
         let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+        if standin.called("sed") {
+            let prog: std.bytes.Bytes = std.os.argv0_bytes() ?? standin.bytes_of("sed")
+            return provide { std.sys.SystemProcess, std.os.FdAtSys, GnuSys, standin.Chars } { sed_main(prog.view_of(), raw_args.view_of()) }
+        }
         exec_raw_words(raw_args)
     }
 }

@@ -856,9 +856,8 @@ priv fn eng_check_input(move src: ExtIn, label: [u8], opts: Options) -> u8 needs
     loop {
         let got = ext_read_input(mut src, mut buf)?
         let eof = got == 0
-        if eng_check_window(buf.view_of(), eof, label, delim, plain, opts, mut st) != 0 {
-            return 1
-        }
+        let code: u8 = eng_check_window(buf.view_of(), eof, label, delim, plain, opts, mut st)
+        if code != 0 { return code }
         if eof { return 0 }
         if st.has_prev {
             buf.consume(st.prev_lo)

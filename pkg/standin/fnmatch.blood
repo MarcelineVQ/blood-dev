@@ -1,12 +1,12 @@
 /// `fnmatch(3)` without flags, as glibc answers it: `*` and `?` match `/` and a leading `.`, a set
-/// goes by characters, and in English a range like `[a-c]` holds `à` but not `B`.
+/// goes by characters, and a range like `[a-c]` by the language's order: in English it holds `à` but not `B`.
 namespace standin
 
 /// A pattern as `--exclude` reads it: one without `*`, `?` or `[` is plain text.
-pub struct Pattern { text: std.bytes.Bytes, priv plain: Option<std.bytes.Bytes>, priv bytes: Vec<u32>, priv chars: Option<Vec<u32>>, priv utf8: bool, priv en: bool }
+pub struct Pattern { text: std.bytes.Bytes, priv plain: Option<std.bytes.Bytes>, priv bytes: Vec<u32>, priv chars: Option<Vec<u32>>, priv set: Charset }
 
-/// Reads `p`; `en` picks the English order for ranges.
-pub fn Pattern.new(p: [u8], utf8: bool, en: bool) -> Pattern {
+/// Reads `p`, written in `set`.
+pub fn Pattern.new(p: [u8], set: Charset) -> Pattern {
     let text: std.bytes.Bytes = std.bytes.Bytes.new()
     let wild: bool = false
     let i: u64 = 0
@@ -15,20 +15,28 @@ pub fn Pattern.new(p: [u8], utf8: bool, en: bool) -> Pattern {
         text.push_byte(p[i])
         i += 1
     }
-    Pattern { text: bytes_of(p), plain: if wild { .None } else { .Some(text) }, bytes: codes(p, false) ?? [], chars: codes(p, utf8), utf8, en }
+    Pattern { text: bytes_of(p), plain: if wild { .None } else { .Some(text) }, bytes: codes(p, false) ?? [], chars: codes(p, set is .Utf8), set }
 }
 
-/// Whether the pattern matches `path`, or what follows any `/` in it.
-pub fn Pattern.hits(p: Pattern, path: [u8]) -> bool {
+/// Whether ranges and such make the pattern need the language's order.
+pub fn Pattern.needs_order(p: Pattern) -> bool { (p.plain is .None) && has(std.text.from_utf8_lossy(p.text.view_of()), '[') && !(p.set is .System) }
+
+/// Whether the pattern matches `path`, or what follows any `/` in it. `o` is the `LC_COLLATE` data, when the pattern needs it.
+pub fn Pattern.hits(p: Pattern, path: [u8], o: Data) -> bool needs { Chars } {
     if p.plain is .Some(text) {
         return std.bytes.eq(path, text.view_of()) || (path.len > text.len() && std.bytes.ends_with(path, text.view_of()) && path[path.len - text.len() - 1] == '/')
     }
-    if p.utf8 && p.chars is .Some(want) {
-        if codes(path, true) is .Some(have) { if anywhere(want.view_of(), have.view_of(), true, p.en) { return true } }
+    if p.set is .System {
+        if system_match(p.text.view_of(), path) { return true }
+        for i in 0..path.len { if path[i] == '/' && i + 1 < path.len && path[i + 1] != '/' && system_match(p.text.view_of(), path[i + 1..path.len]) { return true } }
+        return false
+    }
+    if p.set is .Utf8 && p.chars is .Some(want) {
+        if codes(path, true) is .Some(have) { if anywhere(want.view_of(), have.view_of(), true, o) { return true } }
     }
     // What does not match by characters gets a second try byte by byte.
     let have: Vec<u32> = codes(path, false) ?? []
-    anywhere(p.bytes.view_of(), have.view_of(), false, p.en)
+    anywhere(p.bytes.view_of(), have.view_of(), false, o)
 }
 
 priv fn codes(s: [u8], utf8: bool) -> Option<Vec<u32>> {
@@ -42,21 +50,21 @@ priv fn codes(s: [u8], utf8: bool) -> Option<Vec<u32>> {
     .Some(v)
 }
 
-priv fn anywhere(p: [u32], s: [u32], chars: bool, en: bool) -> bool {
-    if fnmatch(p, s, chars, en) { return true }
-    for i in 0..s.len { if s[i] == '/' && i + 1 < s.len && s[i + 1] != '/' && fnmatch(p, s[i + 1..s.len], chars, en) { return true } }
+priv fn anywhere(p: [u32], s: [u32], chars: bool, o: Data) -> bool {
+    if fnmatch(p, s, chars, o) { return true }
+    for i in 0..s.len { if s[i] == '/' && i + 1 < s.len && s[i + 1] != '/' && fnmatch(p, s[i + 1..s.len], chars, o) { return true } }
     false
 }
 
 /// Whether the whole of `s` matches `p`.
-priv fn fnmatch(p: [u32], s: [u32], chars: bool, en: bool) -> bool {
+priv fn fnmatch(p: [u32], s: [u32], chars: bool, o: Data) -> bool {
     let pi: u64 = 0
     let si: u64 = 0
     let star: Option<(u64, u64)> = .None
     loop {
         if pi < p.len && p[pi] == '*' { pi += 1; star = .Some((pi, si)); continue }
         if si == s.len && pi == p.len { return true }
-        if si < s.len && pi < p.len && match_one(p, pi, s[si], chars, en) is .Some(next) { pi = next; si += 1; continue }
+        if si < s.len && pi < p.len && match_one(p, pi, s, si, chars, o) is .Some((next, took)) { pi = next; si += took; continue }
         let .Some((after, from)) = star else { return false }
         if from == s.len { return false }
         star = .Some((after, from + 1))
@@ -65,81 +73,120 @@ priv fn fnmatch(p: [u32], s: [u32], chars: bool, en: bool) -> bool {
     }
 }
 
-/// Where the pattern goes on after matching the one character `c`.
-priv fn match_one(p: [u32], at: u64, c: u32, chars: bool, en: bool) -> Option<u64> {
-    if p[at] == '?' { return .Some(at + 1) }
-    if p[at] == '\\' { return if at + 1 < p.len && p[at + 1] == c { .Some(at + 2) } else { .None } }
+/// Where the pattern goes on after matching at `s[si]`, and how many characters that took.
+priv fn match_one(p: [u32], at: u64, s: [u32], si: u64, chars: bool, o: Data) -> Option<(u64, u64)> {
+    let c: u32 = s[si]
+    if p[at] == '?' { return .Some((at + 1, 1)) }
+    if p[at] == '\\' { return if at + 1 < p.len && p[at + 1] == c { .Some((at + 2, 1)) } else { .None } }
     if p[at] == '[' {
-        match match_set(p, at + 1, c, chars, en) { .In(end) => return .Some(end), .Out => return .None, .Unclosed => {} }
+        match match_set(p, at + 1, s, si, chars, o) { .In(end, took) => return .Some((end, took)), .Out => return .None, .Unclosed => {} }
     }
-    if p[at] == c { .Some(at + 1) } else { .None }
+    if p[at] == c { .Some((at + 1, 1)) } else { .None }
 }
 
-priv enum InSet { In(u64), Out, Unclosed }
+priv enum InSet { In(u64, u64), Out, Unclosed }
 
-/// Whether `c` is in the set whose first character is `p[from]`. A set never closed is a plain `[`,
-/// but one glibc cannot read matches nothing.
-// ponytail: `[=a=]` holds `a` alone, not `á` and `A`; the full English order will know those.
-priv fn match_set(p: [u32], from: u64, c: u32, chars: bool, en: bool) -> InSet {
+priv fn at(p: [u32], i: u64) -> u32 { if i < p.len { p[i] } else { 0 } }
+
+/// Whether the set whose first character is `p[from]` holds the character `s[si]`: where the pattern
+/// goes on and how many characters it took (a named pair like `[.ch.]` takes two). A set never closed
+/// is a plain `[`, but one glibc cannot read matches nothing. This is glibc's `fnmatch_loop.c`, oddities included.
+priv fn match_set(p: [u32], from: u64, s: [u32], si: u64, chars: bool, o: Data) -> InSet {
+    let n: u32 = s[si]
+    let named: bool = o.word(0) != 0
     let i: u64 = from
-    let not: bool = i < p.len && (p[i] == '!' || p[i] == '^')
+    let not: bool = at(p, i) == '!' || at(p, i) == '^'
     if not { i += 1 }
-    let first: u64 = i
+    let c: u32 = at(p, i)
+    i += 1
     loop {
-        if i >= p.len { return .Unclosed }
-        if p[i] == ']' && i > first { return if not { .In(i + 1) } else { .Out } }
-        let lo: u32 = p[i]
-        let kind: u32 = if lo == '[' && i + 1 < p.len { p[i + 1] } else { 0 }
-        if kind == ':' {
-            if class_end(p, i + 2) is .Some(end) {
-                let bit: u32 = class_bit(p[i + 2..end])
-                if bit == 0 { return .Out }
-                i = end + 2
-                if (class_bits(c, chars) & bit) != 0 { return set_end(p, i, not) }
-                continue
-            }
-        } else if kind == '=' || kind == '.' {
-            if i + 4 < p.len && p[i + 3] == kind && p[i + 4] == ']' {
-                lo = p[i + 2]
-                i += 4
-                if kind == '=' { i += 1; if lo == c { return set_end(p, i, not) }; continue }
-            } else if kind == '.' { return .Out }
-        } else if lo == '\\' {
+        let plain: bool = true
+        let class: bool = false
+        let first: u32 = c
+        let known: bool = false
+        if c == '\\' {
+            c = at(p, i)
+            if c == 0 { return .Out }
             i += 1
-            if i >= p.len { return .Out }
-            lo = p[i]
+            first = c
+        } else if c == '[' && at(p, i) == ':' && class_end(p, i + 1) is .Some(end) {
+            let bit: u32 = class_bit(p[i + 1..end])
+            if bit == 0 { return .Out }
+            i = end + 2
+            if (class_bits(n, chars) & bit) != 0 { return set_end(p, i, not, 1) }
+            plain = false
+            class = true
+        } else if c == '[' && at(p, i) == '=' && at(p, i + 1) != 0 && at(p, i + 2) == '=' && at(p, i + 3) == ']' {
+            let one: u32 = p[i + 1]
+            i += 4
+            if if named { same_letter(one, s, si, chars, o) } else { one == n } { return set_end(p, i, not, 1) }
+            plain = false
+            class = true
+        } else if c == 0 { return .Unclosed }
+        else if c == '[' && at(p, i) == '.' {
+            let .Some(end) = name_end(p, i + 1) else { return .Out }
+            let name: [u32] = p[i + 1..end]
+            i = end + 2
+            let range: bool = at(p, i) == '-' && at(p, i + 1) != 0
+            let place: Option<u32> = if named { place_of(name, chars, o) } else { .None }
+            if place is .Some(x) {
+                if !range && starts(s, si, name) { return set_end(p, i, not, name.len) }
+                known = true
+                first = x
+            } else {
+                if name.len != 1 { return .Out }
+                if !range && n == name[0] { return set_end(p, i, not, 1) }
+                first = name[0]
+            }
+            plain = false
         }
+        if plain && !(at(p, i) == '-' && at(p, i + 1) != 0 && at(p, i + 1) != ']') && c == n { return set_end(p, i, not, 1) }
+        c = at(p, i)
         i += 1
-        if i + 1 >= p.len || p[i] != '-' || p[i + 1] == ']' {
-            // Of `[.c.]-` at the end of a set, glibc keeps the `-` alone.
-            if lo == c && !(kind == '.' && i + 1 < p.len && p[i] == '-') { return set_end(p, i, not) }
-            if i + 1 == p.len && p[i] == '-' { return .Out }
-            continue
+        let ranged: bool = c == '-' && at(p, i) != ']' && !class
+        if ranged {
+            let last: u32 = at(p, i)
+            i += 1
+            if last == 0 { return .Out }
+            if rank_of(n, chars, o) is .Some(here) {
+                let lo: Option<u32> = if known { .Some(first) } else { rank_of(first, chars, o) }
+                let hi: Option<u32> = .None
+                if last == '[' && at(p, i) == '.' {
+                    let .Some(end) = name_end(p, i + 1) else { return .Out }
+                    let name: [u32] = p[i + 1..end]
+                    i = end + 2
+                    let place: Option<u32> = if named { place_of(name, chars, o) } else { .None }
+                    if place is .Some(x) { hi = .Some(x) } else {
+                        if name.len != 1 { return .Out }
+                        hi = rank_of(name[0], chars, o)
+                        // glibc skips one character too many here.
+                        if named { i += 1 }
+                    }
+                } else {
+                    if last == '\\' { last = at(p, i); i += 1 }
+                    if last == 0 { return .Out }
+                    hi = rank_of(last, chars, o)
+                }
+                // Without a place for the end, only the first character itself matches.
+                let inside: bool = if hi is .Some(h) { if lo is .Some(l) { l <= here && here <= h } else { false } } else { lo == .Some(here) }
+                if inside { return set_end(p, i, not, 1) }
+            }
+            // For a character without a place in the order, glibc reads one character of the range's end
+            // and takes the rest, even of `\c` or `[.c.]`, as members of the set.
+            c = at(p, i)
+            i += 1
         }
-        i += 1
-        // For a character without a place in the order, glibc reads one character of the range's end
-        // and takes the rest, even of `\c` or `[.c.]`, as members of the set.
-        if if en { rank_of(c, chars) is .None } else { c >= 256 } { i += 1; continue }
-        let step: u64 = 1
-        if p[i] == '\\' { i += 1 } else if p[i] == '[' && i + 1 < p.len && p[i + 1] == '.' {
-            if i + 4 >= p.len || p[i + 3] != '.' || p[i + 4] != ']' { return .Out }
-            i += 2
-            // glibc's English matcher skips one character too many here.
-            step = if en { 4 } else { 3 }
-        }
-        if i >= p.len { return .Out }
-        let hi: u32 = p[i]
-        i += step
-        if between(c, lo, hi, chars, en) { return set_end(p, i, not) }
+        if c == ']' { break }
     }
+    if not { .In(i, 1) } else { .Out }
 }
 
 /// The set has matched and `p[from]` is what is left of it: where it ends.
-priv fn set_end(p: [u32], from: u64, not: bool) -> InSet {
+priv fn set_end(p: [u32], from: u64, not: bool, took: u64) -> InSet {
     let i: u64 = from
     loop {
         if i >= p.len { return .Unclosed }
-        if p[i] == ']' { return if not { .Out } else { .In(i + 1) } }
+        if p[i] == ']' { return if not { .Out } else { .In(i + 1, took) } }
         let kind: u32 = if p[i] == '[' && i + 1 < p.len { p[i + 1] } else { 0 }
         if p[i] == '\\' {
             i += 2
@@ -156,6 +203,18 @@ priv fn set_end(p: [u32], from: u64, not: bool) -> InSet {
             i += 2
         } else { i += 1 }
     }
+}
+
+/// The `.` that ends the name starting at `p[from]`.
+priv fn name_end(p: [u32], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 1 < p.len { if p[i] == '.' && p[i + 1] == ']' { return .Some(i) }; i += 1 }
+    .None
+}
+
+priv fn starts(s: [u32], from: u64, name: [u32]) -> bool {
+    for k in 0..name.len { if at(s, from + k) != name[k] { return false } }
+    true
 }
 
 /// The `:` that ends the class name starting at `p[from]`.
@@ -192,18 +251,83 @@ priv fn class_bits(c: u32, chars: bool) -> u32 {
     KIND_BITS[run_of(KIND_FROM, c)]
 }
 
-/// The place of `c` in the English order, or `None` when glibc gives it none.
-priv fn rank_of(c: u32, chars: bool) -> Option<u32> {
-    // Read byte by byte, all of a character's bytes share the first place.
-    if c >= 128 && !chars { return .Some(0) }
-    let run: u64 = run_of(ORDER_FROM, c)
-    if ORDER_RANK[run] == std.u32.MAX { .None } else { .Some(ORDER_RANK[run] + (c - ORDER_FROM[run]) + 1) }
+/// The place of `c` in the language's order, or `None` when glibc gives it none.
+priv fn rank_of(c: u32, chars: bool, o: Data) -> Option<u32> {
+    if o.word(0) == 0 { return if c < 256 { .Some(c) } else { .None } }
+    if chars { return if o.lookup32(17, c) is .Some(r) && r != std.u32.MAX { .Some(r) } else { .None } }
+    let d: [u8] = o.from(16)
+    .Some(at_or_zero(d, c.to_u64()).to_u32())
 }
 
-priv fn between(c: u32, lo: u32, hi: u32, chars: bool, en: bool) -> bool {
-    // Outside English, glibc knows the order of the first 256 characters only.
-    if !en { return if hi < 256 { lo <= c && c <= hi } else { c == lo } }
-    let .Some(at) = rank_of(c, chars) else { return false }
-    let .Some(last) = rank_of(hi, chars) else { return c == lo }
-    at <= last && (match rank_of(lo, chars) { .Some(f) => f <= at, .None => false })
+/// The place in the order of what the language calls `name`, such as the Czech pair `ch`.
+priv fn place_of(name: [u32], chars: bool, o: Data) -> Option<u32> {
+    let table: [u8] = o.from(14)
+    let extra: [u8] = o.from(15)
+    for e in 0..o.word(13).to_u64() {
+        if word_at(table, 8 * e) == 0 { continue }
+        let i: u64 = word_at(table, 8 * e + 4).to_u64()
+        i += 1 + at_or_zero(extra, i).to_u64()
+        if chars { i += 1 + at_or_zero(extra, i).to_u64(); i = ((i + 3) & ~3) + 4 }
+        let len: u64 = if chars { word_at(extra, i).to_u64() } else { at_or_zero(extra, i).to_u64() }
+        if len != name.len { continue }
+        let same: bool = true
+        for k in 0..len { if name[k] != (if chars { word_at(extra, i + 4 + 4 * k) } else { at_or_zero(extra, i + 1 + k).to_u32() }) { same = false } }
+        // Byte by byte, glibc keeps the lowest byte of the place alone.
+        if same { return .Some(if chars { word_at(extra, i + 4 + 4 * len) } else { word_at(extra, (i + 1 + len + 3) & ~3) & 255 }) }
+    }
+    .None
 }
+
+/// Whether `one` and the character at `s[si]` have the same base letter: `[=e=]` holds `é`.
+priv fn same_letter(one: u32, s: [u32], si: u64, chars: bool, o: Data) -> bool {
+    let k: u64 = if chars { 9 } else { 2 }
+    let a: i64 = letter_of([one], 0, chars, o.from(k), o.from(k + 2), o.from(k + 3))
+    let b: i64 = letter_of(s, si, chars, o.from(k), o.from(k + 2), o.from(k + 3))
+    if a == 0 || b == 0 || a >> 24 != b >> 24 { return false }
+    let weights: [u8] = o.from(k + 1)
+    let x: u64 = (a & 0xffffff).to_u64()
+    let y: u64 = (b & 0xffffff).to_u64()
+    let len: u32 = weight(weights, x, chars)
+    if len != weight(weights, y, chars) { return false }
+    for j in 1..len.to_u64() + 1 { if weight(weights, x + j, chars) != weight(weights, y + j, chars) { return false } }
+    true
+}
+
+priv fn weight(d: [u8], i: u64, chars: bool) -> u32 { if chars { word_at(d, 4 * i) } else { at_or_zero(d, i).to_u32() } }
+
+/// The place of the weights of the letter at `s[si]`, by characters or by bytes: glibc's `findidx`.
+priv fn letter_of(s: [u32], si: u64, chars: bool, table: [u8], extra: [u8], indirect: [u8]) -> i64 {
+    if !chars {
+        let o: Order = Order { rules: 0, sets: table, table, weights: table, extra, indirect }
+        let bytes: Vec<u8> = []
+        for k in si..std.num.min(s.len, si + 32) { bytes.push(s[k].to_u8()) }
+        let from: u64 = 0
+        return next_letter(o, bytes.view_of(), mut from).to_i64()
+    }
+    let i: i64 = signed(Data.of(table).lookup_in(s[si]) ?? 0)
+    if i >= 0 { return i }
+    let cp: u64 = (-i).to_u64()
+    let rest: u64 = s.len - si - 1
+    loop {
+        if 4 * cp + 8 > extra.len { return 0 }
+        let to: i64 = signed(word_at(extra, 4 * cp))
+        let len: u64 = word_at(extra, 4 * cp + 4).to_u64()
+        cp += 2
+        let same: u64 = 0
+        let want: u64 = if to >= 0 || len == 0 { len } else { len - 1 }
+        while same < want && same < rest && word_at(extra, 4 * (cp + same)) == s[si + 1 + same] { same += 1 }
+        if to >= 0 {
+            if same == len { return to }
+            cp += len
+            continue
+        }
+        if same == want && same < rest {
+            let c: u32 = s[si + 1 + want]
+            let lo: u32 = word_at(extra, 4 * (cp + want))
+            if lo <= c && c <= word_at(extra, 4 * (cp + 2 * len - 1)) { return signed(word_at(indirect, 4 * ((-to).to_u64() + (c - lo).to_u64()))) }
+        }
+        cp += 2 * len
+    }
+}
+
+priv fn signed(v: u32) -> i64 { if v > 0x7fff_ffff { v.to_i64() - 0x1_0000_0000 } else { v.to_i64() } }

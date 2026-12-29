@@ -3,7 +3,7 @@ namespace standin
 
 /// The group of the one of `words` that `v` names, shortened or in full, or GNU's list of what it
 /// could be. Words that mean the same share a group.
-pub fn choice(option: str, v: [u8], words: Vec<str>, groups: Vec<u8>, utf8: bool) -> Result<u8, std.bytes.Bytes> {
+pub fn choice(option: str, v: [u8], words: Vec<str>, groups: Vec<u8>, set: Charset) -> Result<u8, std.bytes.Bytes> {
     let hit: Option<u8> = .None
     let many: bool = false
     for i in 0..words.len() {
@@ -12,11 +12,11 @@ pub fn choice(option: str, v: [u8], words: Vec<str>, groups: Vec<u8>, utf8: bool
     }
     if hit is .Some(g) && !many { return .Ok(g) }
     let m: std.bytes.Bytes = bytes_of(if many { "ambiguous argument " } else { "invalid argument " })
-    m.push_bytes(quote(v, utf8).view_of()); m.push_str(" for "); m.push_bytes(quote(option, utf8).view_of())
+    m.push_bytes(quote(v, set).view_of()); m.push_str(" for "); m.push_bytes(quote(option, set).view_of())
     m.push_str("\nValid arguments are:")
     for i in 0..words.len() {
         m.push_str(if i > 0 && groups[i] == groups[i - 1] { ", " } else { "\n  - " })
-        if option == "time style" { m.push_str(words[i]) } else { m.push_bytes(quote(words[i], utf8).view_of()) }
+        if option == "time style" { m.push_str(words[i]) } else { m.push_bytes(quote(words[i], set).view_of()) }
     }
     .Err(m)
 }

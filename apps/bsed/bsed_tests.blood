@@ -341,14 +341,12 @@ priv layer TestSedHost: SedHost needs { TestStdioTape } {
     fn write_err(data: [u8]) fails { std.sys.IoError } { TestStdioTape.write_err(data)? }
     fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
     fn unread_stdin(_n: u64) {}
-    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
 }
 
 priv layer FailErrSedHost: SedHost {
     fn write_err(_data: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "<stderr>") }
     fn chmod_temp(_fd: std.os.Fd, _mode: u32) {}
     fn unread_stdin(_n: u64) {}
-    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
 }
 
 priv layer FailReadStdio: std.sys.Stdio {
@@ -512,7 +510,6 @@ priv layer BsedRecordChmodHost: SedHost, BsedChmodLog {
     fn write_err(_data: [u8]) fails { std.sys.IoError } {}
     fn chmod_temp(_fd: std.os.Fd, mode: u32) { modes.with_mutex { mut st => st.push(mode) } }
     fn unread_stdin(_n: u64) {}
-    fn exec_original(_argv: Vec<str>, _env: std.sys.EnvMap) {}
     fn take_modes() -> Vec<u32> { modes.with_mutex { mut st => std.mem.take(mut st) } }
 }
 

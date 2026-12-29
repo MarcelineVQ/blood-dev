@@ -27,10 +27,10 @@ With no FILE, or when FILE is -, read standard input.
 """
 
 /// Runs a whole `wc` command line and returns its exit status.
-pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
-    let ctype: str = standin.locale("LC_CTYPE")
-    let talk: Talk = Talk { prog: standin.bytes_of(prog), gnu: true, utf8: standin.is_utf8(ctype) }
-    if !standin.is_c(ctype) && !standin.is_en(ctype) { talk.say("LC_CTYPE=$ctype is not supported; use en_US.UTF-8 or C"); return 1u8 }
+pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], set: standin.Charset, stdin_mode: StdinMode) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks, standin.Chars } {
+    // With both closed GNU says nothing about the input.
+    let mode: StdinMode = if standin.no_stdin() && !standin.no_stdout() { .Closed } else { stdin_mode }
+    let talk: Talk = Talk { prog: standin.bytes_of(prog), gnu: true, set, both_closed: standin.no_stdin() && standin.no_stdout() }
     let line: standin.Line = standin.getopt(prog, raw, "clLmw", [
         standin.long("bytes", .Nothing, 'c'), standin.long("chars", .Nothing, 'm'), standin.long("lines", .Nothing, 'l'),
         standin.long("words", .Nothing, 'w'), standin.long("debug", .Nothing, DEBUG), standin.long("files0-from", .Value, FILES0),
@@ -46,7 +46,7 @@ pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 
                 'c' => { o.want.bytes = true }, 'm' => { o.want.chars = true }, 'l' => { o.want.lines = true },
                 'w' => { o.want.words = true }, 'L' => { o.want.max_line = true }, DEBUG => (),
                 FILES0 => { from = value.clone() },
-                TOTAL => match standin.choice("--total", (value ?? std.bytes.Bytes.new()).view_of(), ["auto", "always", "only", "never"], [0u8, 1u8, 2u8, 3u8], o.talk.utf8) {
+                TOTAL => match standin.choice("--total", (value ?? std.bytes.Bytes.new()).view_of(), ["auto", "always", "only", "never"], [0u8, 1u8, 2u8, 3u8], o.talk.set) {
                     .Ok(g) => { o.total = if g == 0u8 { TotalMode.Auto } else if g == 1u8 { TotalMode.Always } else if g == 2u8 { TotalMode.Only } else { TotalMode.Never } },
                     .Err(m) => { o.talk.say(m.view_of()); return o.talk.usage() },
                 },
@@ -63,7 +63,7 @@ pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 
             let list: [u8] = f.view_of()
             if line.operands.len() > 0 {
                 let m: std.bytes.Bytes = standin.bytes_of("extra operand ")
-                m.push_bytes(standin.quoteaf(line.operands[0].view_of(), o.talk.utf8).view_of())
+                m.push_bytes(standin.quoteaf(line.operands[0].view_of(), o.talk.set).view_of())
                 m.push_str("\nfile operands cannot be combined with --files0-from")
                 o.talk.say(m.view_of())
                 return o.talk.usage()
@@ -72,7 +72,7 @@ pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 
             // GNU knows the names beforehand, and so how wide the columns are, only from a regular file.
             o.unaligned = !(if of_stdin { probe_stdin() } else { probe_path(list) }).regular
             o.listed = true
-            let shown: str = std.text.from_utf8_lossy(standin.quotef(list, o.talk.utf8).view_of())
+            let shown: str = std.text.from_utf8_lossy(standin.settled(standin.quotef(list, o.talk.set).view_of(), o.talk.set).view_of())
             match standin.read_all(list) {
                 .Ok(text) => {
                     let names: Vec<std.bytes.Bytes> = standin.names0(text)
@@ -85,9 +85,13 @@ pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 
                 },
                 .Err(why) => {
                     if stat_follow(list) is .Some(st) && (st.kind is std.sys.FileKind.Dir) { o.talk.say("$shown: read error: $why"); early = true }
+                    else if of_stdin {
+                        o.talk.say(if o.unaligned { "-: read error: $why" } else { "cannot read file names from '-'" })
+                        return 1u8
+                    }
                     else {
                         let m: std.bytes.Bytes = standin.bytes_of("cannot open ")
-                        m.push_bytes(standin.quoteaf(list, o.talk.utf8).view_of()); m.push_str(" for reading: "); m.push_str(why)
+                        m.push_bytes(standin.quoteaf(list, o.talk.set).view_of()); m.push_str(" for reading: "); m.push_str(why)
                         o.talk.say(m.view_of())
                         return 1u8
                     }
@@ -95,7 +99,12 @@ pub fn wc_main(prog: [u8], raw: [std.bytes.Bytes], stdin_mode: StdinMode) -> u8 
             }
         },
     }
-    let code: u8 = count_all_with(o, stdin_mode)
+    let by_char: bool = o.talk.set is .System && (o.want.words || o.want.max_line || (o.want.chars && !standin.one_byte()))
+    let code: u8 = if by_char { count_all_system(o, mode) } else { count_all_with(o, mode) }
+    // GNU closes the input that it read, which fails as well.
+    let read: bool = o.inputs.len() == 0 && !o.listed
+    for inp in o.inputs { read = read || inp.stdin }
+    if read && (mode is .Closed) { o.talk.say("-: Bad file descriptor") }
     if early { 1u8 } else { code }
 }
 

@@ -29,7 +29,7 @@ pub fn du_unit(block: BlockUnit) -> u64 {
 pub fn push_du_size(mut out: std.bytes.Bytes, bytes: u64, block: BlockUnit, si: bool) {
     match block {
         BlockUnit.Human => push_du_human(mut out, bytes, si),
-        .Gnu { human, commas } => standin.push_human(mut out, bytes, human, commas),
+        .Gnu { human, marks } => standin.push_human(mut out, bytes, human, marks),
         .Suffixed(suffix) => {
             out.push_u64(du_qty(bytes, block_suffix_bytes(suffix)))
             match suffix {

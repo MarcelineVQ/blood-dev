@@ -77,8 +77,19 @@ priv fn map_or_empty(path: str) -> std.ReadMap needs { std.sys.Fs } {
     try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
 }
 
+/// A copy of this process's `LC_COLLATE` data.
+pub fn order_data() -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs } {
+    let found: Vec<Place> = places()
+    let map: std.ReadMap = found[LC_COLLATE].map()
+    let all: std.bytes.Bytes = bytes_of(found[LC_COLLATE].data(map.view_of()).d)
+    close_map(move map)
+    all
+}
+
 /// No data: the C locale.
 pub fn Data.empty() -> Data from {} { Data { d: b"" } }
+/// Data read or copied earlier.
+pub fn Data.of(d: [u8]) -> Data { Data { d } }
 pub fn Data.is_empty(t: Data) -> bool { t.d.len == 0 }
 
 /// Everything from item `n`'s first byte on.
@@ -94,6 +105,19 @@ pub fn Data.word(t: Data, n: u64) -> u32 { word_at(t.from(n), 0) }
 pub fn Data.text(t: Data, n: u64) -> [u8] {
     let s: [u8] = t.from(n)
     s[0..std.bytes.find_byte(s, 0, s.len, 0)]
+}
+
+/// Character `c`'s number in the three-step table `n` (glibc's `wchar-lookup.h`), if it has one.
+pub fn Data.lookup32(t: Data, n: u64, c: u32) -> Option<u32> { Data.of(t.from(n)).lookup_in(c) }
+
+fn Data.lookup_in(t: Data, c: u32) -> Option<u32> {
+    let d: [u8] = t.d
+    let i: u32 = if d.len < 20 { return .None } else { c >> (word_at(d, 0) & 31) }
+    if i >= word_at(d, 4) { return .None }
+    let two: u32 = word_at(d, 20 + 4 * i.to_u64())
+    if two == 0 { return .None }
+    let three: u32 = word_at(d, two.to_u64() + 4 * ((c >> (word_at(d, 8) & 31)) & word_at(d, 12)).to_u64())
+    if three == 0 { .None } else { .Some(word_at(d, three.to_u64() + 4 * (c & word_at(d, 16)).to_u64())) }
 }
 
 @inline
