@@ -103,6 +103,8 @@ test "random patterns find what the C library's matcher finds" {
                 if t.pick(5) == 4 { o.lines = true; o.line_anchors = t.pick(3) != 2 }
                 let groups: u64 = 0
                 let p: Vec<u8> = std.bytes.of_str(if t.pick(6) == 5 { re_pairs(mut t, o.extended) } else { re_random(mut t, 0, o.extended, mut groups) })
+                // What may be empty and then looks at the letters around it: glibc reports a late start there.
+                if t.pick(12) == 11 { p = std.bytes.of_str("${["\\w", "[a-c]", ".", "\\s", "\\W"][t.pick(5)]}*${["\\B", "\\b", "\\<", "\\>", "$"][t.pick(5)]}") }
                 let s: Vec<u8> = []
                 for _i in 0..t.pick(7) { for b in std.bytes.of_str(WORDS[t.pick(WORDS.len())]) { s.push(b) } }
                 // Now and then text that is not all characters.

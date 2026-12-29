@@ -582,6 +582,12 @@ fn GnuScript.swap(mut s: GnuScript, f: GnuFiles, l: standin.Letters) -> GnuSwap 
             w.table[w.from[i].byte(0).to_u64()] = w.to[i].byte(0)
         }
     }
+    if !l.wide {
+        // `--debug` lists what the table changes, in its order.
+        w.from.clear()
+        w.to.clear()
+        for i in 0..256 { let b: u8 = i.to_u8(); if w.table[i] != b { w.from.push(standin.bytes_of([b])); w.to.push(standin.bytes_of([w.table[i]])) } }
+    }
     w
 }
 

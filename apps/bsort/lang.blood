@@ -50,7 +50,9 @@ priv fn lang_class(l: Lang, c: u8) -> u32 {
 
 @inline
 priv fn lang_upper(l: Lang, c: u8) -> u8 {
-    if !l.own_bytes { return key_to_upper(c) }
+    if l.own_bytes { lang_table_upper(l, c) } else { key_to_upper(c) }
+}
+priv fn lang_table_upper(l: Lang, c: u8) -> u8 {
     let t: [u8] = l.ctype.from(1)
     let at: u64 = 4 * (c.to_u64() + 128)
     if at < t.len { t[at] } else { c }
@@ -69,6 +71,8 @@ priv fn lang_new(ctype: standin.Data, numeric: standin.Data, time: standin.Data,
             let c: u8 = i.to_u8()
             if (lang_class(l, c) & (CTYPE_PRINT | CTYPE_BLANK | CTYPE_ALNUM)) != 0 { l.own_bytes = true }
         }
+        // In Turkish the capital of `i` is no single byte, so `-f` leaves it.
+        l.own_bytes = l.own_bytes || lang_table_upper(l, 'i') != 'I'
     }
     if !numeric.is_empty() {
         let point: [u8] = numeric.text(0)
