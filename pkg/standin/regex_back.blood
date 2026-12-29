@@ -6,12 +6,62 @@ namespace standin
 /// The nodes at a place: `all` before what they need was looked at, `nodes` those that hold. No `all`: nothing gets here.
 struct ReSpot { priv all: Vec<u32>, priv nodes: Vec<u32> }
 
+/// Every [[ReSpot]] met so far has a number, and what comes after one is worked out once per byte. 0: nothing.
+struct RePool {
+    priv list: Vec<ReSpot>,
+    priv ids: Map<Vec<u32>, u32>,
+    priv flags: Vec<u8>,
+    /// 256 per spot: the one after a byte, [[RE_NONE]] when not worked out yet.
+    priv next: Vec<u32>,
+    /// The first one, by what is before the start.
+    priv first: [u32; 16],
+}
+// `flags`: has a `\1`; may be the end; opens a group that a `\1` needs.
+priv const SPOT_REFERS: u8 = 1
+priv const SPOT_ENDS: u8 = 2
+priv const SPOT_OPENS: u8 = 4
+
+priv fn re_pool() -> RePool {
+    let next: Vec<u32> = Vec.filled<u32>(256, RE_NONE)
+    RePool { list: [re_spot()], ids: Map.new(), flags: [0], next, first: [RE_NONE; 16] }
+}
+
+priv fn re_no_pool() -> RePool { RePool { list: [], ids: Map.new(), flags: [], next: [], first: [RE_NONE; 16] } }
+
+/// The number of the spot with `all`, of which those hold that suit `c`; of all when `c` is [[RE_NONE]].
+fn Regex.number(r: Regex, mut m: ReMatch, all: Vec<u32>, c: u32) -> u32 {
+    if all.len() == 0 { return 0 }
+    let key: Vec<u32> = all.clone()
+    key.push(c)
+    if m.pool.ids.lookup(key) is .Some(id) { return id }
+    let spot: ReSpot = if c == RE_NONE { ReSpot { nodes: all.clone(), all: all.clone() } } else { r.spot(all, c) }
+    let flags: u8 = if r.refers(spot) { SPOT_REFERS } else { 0 }
+    for x in spot.nodes {
+        let n: ReNode = r.g.n[x]
+        if n.kind == RE_END { flags |= SPOT_ENDS }
+        if n.kind == RE_OPEN && n.val < 32 && (r.g.used >> n.val) & 1 == 1 { flags |= SPOT_OPENS }
+    }
+    let id: u32 = m.pool.list.len().to_u32()
+    m.pool.list.push(move spot)
+    m.pool.flags.push(flags)
+    for _ in 0..256 { m.pool.next.push(RE_NONE) }
+    m.pool.ids.insert(move key, id)
+    id
+}
+@inline
+fn ReMatch.has(m: ReMatch, id: u32, flag: u8) -> bool { m.pool.flags[id] & flag != 0 }
+@inline
+fn ReMatch.nodes(m: ReMatch, i: u64) -> view Vec<u32> { m.pool.list[m.log[i]].nodes }
+@inline
+fn ReMatch.all(m: ReMatch, i: u64) -> view Vec<u32> { m.pool.list[m.log[i]].all }
+fn ReMatch.log_room(mut m: ReMatch, i: u64) { while m.log.len() <= i { m.log.push(0) } }
+
 /// That `node` can stand for what the group took from `from` to `to`.
 @derive(Copy)
 struct ReRef { priv node: u32, priv p: u64, priv from: u64, priv to: u64, priv more: bool, priv near: u32 }
 
-/// How far the ways from a node were followed.
-struct RePath { priv next: u64, priv spots: Vec<ReSpot> }
+/// How far the ways from a node were followed: a spot per place from `base` on, none for the empty ones at the end.
+struct RePath { priv next: u64, priv base: u64, priv spots: Vec<ReSpot> }
 
 struct ReLast { priv node: u32, priv p: u64, priv path: RePath }
 struct ReTop { priv node: u32, priv p: u64, priv lasts: Vec<ReLast>, priv path: RePath }
@@ -22,7 +72,9 @@ struct ReMatch {
     /// What is before the start and after the end.
     priv head: u32,
     priv tail: u32,
-    priv log: Vec<ReSpot>,
+    priv pool: RePool,
+    /// The spot at every place, by number.
+    priv log: Vec<u32>,
     priv top: u64,
     priv refs: Vec<ReRef>,
     priv tops: Vec<ReTop>,
@@ -41,8 +93,8 @@ struct ReSift { priv sets: Vec<Vec<u32>>, priv limited: Vec<Vec<u32>>, priv node
 struct ReFork { priv node: u32, priv p: u64, priv at: Vec<i64>, priv old: Vec<i64>, priv seen: Vec<u32> }
 
 priv fn re_spot() -> ReSpot { ReSpot { all: [], nodes: [] } }
-priv fn re_path() -> RePath { RePath { next: 0, spots: [] } }
-priv fn re_room(mut v: Vec<ReSpot>, i: u64) { while v.len() <= i { v.push(re_spot()) } }
+priv fn re_path() -> RePath { RePath { next: 0, base: 0, spots: [] } }
+fn RePath.room(mut p: RePath, i: u64) { while p.base + p.spots.len() <= i { p.spots.push(re_spot()) } }
 
 fn Regex.char_at(r: Regex, l: Letters, s: [u8], mut t: ReText2, i: u64) -> ReChar needs { Chars } {
     while t.from + t.c.len() <= i {
@@ -86,17 +138,16 @@ fn Regex.accepts(r: Regex, l: Letters, s: [u8], mut t: ReText2, m: ReMatch, n: R
 }
 
 fn ReMatch.reach_to(mut m: ReMatch, i: u64) {
-    re_room(mut m.log, i)
-    if m.top < i { for k in m.top + 1..i + 1 { m.log[k] = re_spot() }; m.top = i }
+    m.log_room(i)
+    if m.top < i { for k in m.top + 1..i + 1 { m.log[k] = 0 }; m.top = i }
 }
 
-fn Regex.halts(r: Regex, l: Letters, s: [u8], mut t: ReText2, m: ReMatch, spot: ReSpot, i: u64) -> u32 needs { Chars } {
+fn Regex.halts(r: Regex, l: Letters, s: [u8], mut t: ReText2, m: ReMatch, id: u32, i: u64) -> u32 needs { Chars } {
+    if !m.has(id, SPOT_ENDS) { return RE_NONE }
     let after: u32 = r.place(l, s, mut t, m, i)
-    for n in spot.nodes { if r.g.n[n].kind == RE_END && re_after_ok(r.g.n[n].need, after) { return n } }
+    for n in m.pool.list[id].nodes { if r.g.n[n].kind == RE_END && re_after_ok(r.g.n[n].need, after) { return n } }
     RE_NONE
 }
-
-fn Regex.may_end(r: Regex, spot: ReSpot) -> bool { for n in spot.all { if r.g.n[n].kind == RE_END { return true } }; false }
 
 fn Regex.note_tops(r: Regex, mut m: ReMatch, nodes: Vec<u32>, i: u64) {
     for n in nodes { if r.g.n[n].kind == RE_OPEN && r.g.n[n].val < 32 && (r.g.used >> r.g.n[n].val) & 1 == 1 { m.tops.push(ReTop { node: n, p: i, lasts: [], path: re_path() }) } }
@@ -118,51 +169,94 @@ fn Regex.first_nodes(r: Regex) -> Vec<u32> {
     set
 }
 
-/// The longest match that starts at `start`: 0 none, 1 found, 2 none and no use trying further on.
-fn Regex.back_match(r: Regex, l: Letters, s: [u8], start: u64, inside: bool, open: bool, mut t: ReText2, inverse: Vec<Vec<u32>>, mut at: Vec<i64>) -> u8 needs { Chars } {
-    let m: ReMatch = ReMatch {
-        start, len: s.len - start, head: RE_BEFORE[r.before(l, s, start, inside)], tail: if open { 8 } else { 10 }, log: [], top: 0, refs: [], tops: [], last: RE_NONE, end: 0,
+/// Follows the pattern from `p` as long as it leaves no choice, as `\(.\)\1` never does: 0 no match
+/// starts here, 1 the match is in `at`, 2 there is a choice.
+fn Regex.follow(r: Regex, l: Letters, s: [u8], p: u64, mut at: Vec<i64>) -> u8 needs { Chars } {
+    if r.opt.ignore_case || (l.wide && !(l.set is .Utf8)) { return 2 }
+    let open: [u64; 32] = [0; 32]
+    let close: [u64; 32] = [0; 32]
+    let x: u32 = r.g.start
+    let i: u64 = p
+    for _ in 0..24 {
+        let n: ReNode = r.g.n[x]
+        if n.need != 0 { return 2 }
+        if n.kind == RE_END {
+            if r.groups > 32 { return 2 }
+            for k in 0..at.len() / 2 { at[2 * k] = -1; at[2 * k + 1] = -1 }
+            at[0] = p.to_i64()
+            at[1] = i.to_i64()
+            for g in 0..at.len() / 2 - 1 { if close[g] != 0 { at[2 * g + 2] = open[g].to_i64(); at[2 * g + 3] = close[g].to_i64() - 1 } }
+            r.spread(mut at)
+            return 1
+        }
+        if re_goes(n.kind) {
+            if n.two != RE_NONE || n.one == RE_NONE { return 2 }
+            if n.kind == RE_OPEN && n.val < 32 { open[n.val.to_u64()] = i; close[n.val.to_u64()] = 0 }
+            if n.kind == RE_CLOSE && n.val < 32 { close[n.val.to_u64()] = i + 1 }
+            x = n.one
+            continue
+        }
+        if n.kind == RE_BACK {
+            if n.val >= 32 { return 2 }
+            let (from, to): (u64, u64) = (open[n.val.to_u64()], close[n.val.to_u64()])
+            if to <= from + 1 { return 2 }
+            to -= 1
+            if i + to - from > s.len || !std.bytes.eq(s[from..to], s[i..i + to - from]) { return 0 }
+            i += to - from
+        } else {
+            if i == s.len { return 0 }
+            if s[i] >= 128 || (n.kind == RE_COMPLEX && r.pair_at(s, i)) { return 2 }
+            if r.takes(l, n, s, i, ReChar { len: 1, code: s[i].to_u32(), good: true, word: false, byte: s[i] }) == 0 { return 0 }
+            i += 1
+        }
+        x = n.next
     }
-    let cur: ReSpot = r.spot(r.first_nodes(), m.head)
-    m.log.push(cur.clone())
-    r.note_tops(mut m, cur.nodes, 0)
-    if r.refers(cur) { let nodes: Vec<u32> = cur.nodes.clone(); r.pass_refs(l, s, mut t, mut m, nodes, 0) }
+    2
+}
+
+/// The longest match that starts at `start`: 0 none, 1 found, 2 none and no use trying further on.
+fn Regex.back_match(r: Regex, l: Letters, s: [u8], start: u64, inside: bool, open: bool, mut t: ReText2, mut pool: RePool, inverse: Vec<Vec<u32>>, mut at: Vec<i64>) -> u8 needs { Chars } {
+    let m: ReMatch = ReMatch {
+        start, len: s.len - start, head: RE_BEFORE[r.before(l, s, start, inside)], tail: if open { 8 } else { 10 }, pool: std.mem.replace(mut pool, re_no_pool()), log: [], top: 0, refs: [], tops: [], last: RE_NONE, end: 0,
+    }
+    let got: u8 = r.back_try(l, s, mut t, mut m, inverse, mut at)
+    pool = std.mem.replace(mut m.pool, re_no_pool())
+    got
+}
+
+fn Regex.back_try(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, inverse: Vec<Vec<u32>>, mut at: Vec<i64>) -> u8 needs { Chars } {
+    let start: u64 = m.start
+    let cur: u32 = m.pool.first[m.head]
+    if cur == RE_NONE { cur = r.number(mut m, r.first_nodes(), m.head); m.pool.first[m.head] = cur }
+    m.log.push(cur)
+    if m.has(cur, SPOT_OPENS) { let nodes: Vec<u32> = m.pool.list[cur].nodes.clone(); r.note_tops(mut m, nodes, 0) }
+    if m.has(cur, SPOT_REFERS) { let nodes: Vec<u32> = m.pool.list[cur].nodes.clone(); r.pass_refs(l, s, mut t, mut m, nodes, 0) }
     let found: bool = false
     if r.halts(l, s, mut t, m, cur, 0) != RE_NONE { found = true }
     let i: u64 = 0
     while i < m.len {
-        // Characters of several bytes first, then the byte.
-        for x in cur.nodes {
-            let n: ReNode = r.g.n[x]
-            if n.kind == RE_BACK || re_goes(n.kind) || n.kind == RE_END { continue }
-            if n.need != 0 && !re_after_ok(n.need, r.place(l, s, mut t, m, i)) { continue }
-            let k: u64 = r.long_take(l, s, mut t, m, n, i)
-            if k == 0 { continue }
-            m.reach_to(i + k)
-            let all: Vec<u32> = re_union(m.log[i + k].all, r.g.near[n.next])
-            m.log[i + k] = r.spot(all, r.behind(l, s, mut t, m, i + k))
-        }
-        let c: ReChar = r.char_at(l, s, mut t, start + i)
-        let ctx: u32 = if c.word { RE_IN_WORD } else if c.byte == '\n' { RE_IN_LINE } else { 0 }
-        let all: Vec<u32> = []
-        for x in cur.nodes {
-            let n: ReNode = r.g.n[x]
-            if n.next == RE_NONE || n.kind == RE_BACK || !re_after_ok(n.need, ctx) { continue }
-            if r.byte_take(l, s, mut t, m, n, i) { all = re_union(all, r.g.near[n.next]) }
+        let b: u8 = s[start + i]
+        // What comes after depends on this byte alone.
+        let quick: bool = (b < 128 || !l.wide) && !(l.wide && (l.set is .System)) && !r.pair_at(s, start + i)
+        let slot: u64 = cur.to_u64() * 256 + b.to_u64()
+        let next: u32 = if quick { m.pool.next[slot] } else { RE_NONE }
+        if next == RE_NONE {
+            next = r.after_char(l, s, mut t, mut m, cur, i)
+            if quick { m.pool.next[slot] = next }
         }
         i += 1
-        cur = r.merge_log(l, s, mut t, mut m, r.spot(all, ctx), i)
-        while cur.all.len() == 0 {
+        cur = r.merge_log(l, s, mut t, mut m, next, i)
+        while cur == 0 {
             i += 1
-            while i <= m.top && m.log[i].all.len() == 0 { i += 1 }
+            while i <= m.top && m.log[i] == 0 { i += 1 }
             if i > m.top { break }
-            cur = r.merge_log(l, s, mut t, mut m, re_spot(), i)
+            cur = r.merge_log(l, s, mut t, mut m, 0, i)
         }
-        if cur.all.len() == 0 { break }
+        if cur == 0 { break }
         if r.halts(l, s, mut t, m, cur, i) != RE_NONE { found = true; m.end = i }
     }
     if !found { return 0 }
-    re_room(mut m.log, m.end)
+    m.log_room(m.end)
     m.last = r.halts(l, s, mut t, m, m.log[m.end], m.end)
     let fits: bool = r.prune(l, s, mut t, mut m, inverse)
     if m.lost { return 2 }
@@ -178,24 +272,46 @@ fn Regex.back_match(r: Regex, l: Letters, s: [u8], start: u64, inside: bool, ope
     1
 }
 
-fn Regex.merge_log(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, next: ReSpot, i: u64) -> ReSpot needs { Chars } {
-    let now: ReSpot = next.clone()
-    re_room(mut m.log, i)
-    if i > m.top { m.log[i] = now.clone(); m.top = i }
-    else if m.log[i].all.len() == 0 { m.log[i] = now.clone() }
+/// The spot after the character at place `i` of spot `cur`; characters of several bytes go into the log.
+fn Regex.after_char(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, cur: u32, i: u64) -> u32 needs { Chars } {
+    let nodes: Vec<u32> = m.pool.list[cur].nodes.clone()
+    for x in nodes {
+        let n: ReNode = r.g.n[x]
+        if n.kind == RE_BACK || re_goes(n.kind) || n.kind == RE_END { continue }
+        if n.need != 0 && !re_after_ok(n.need, r.place(l, s, mut t, m, i)) { continue }
+        let k: u64 = r.long_take(l, s, mut t, m, n, i)
+        if k == 0 { continue }
+        m.reach_to(i + k)
+        let all: Vec<u32> = re_union(m.all(i + k), r.g.near[n.next])
+        m.log[i + k] = r.number(mut m, all, r.behind(l, s, mut t, m, i + k))
+    }
+    let c: ReChar = r.char_at(l, s, mut t, m.start + i)
+    let ctx: u32 = if c.word { RE_IN_WORD } else if c.byte == '\n' { RE_IN_LINE } else { 0 }
+    let all: Vec<u32> = []
+    for x in nodes {
+        let n: ReNode = r.g.n[x]
+        if n.next == RE_NONE || n.kind == RE_BACK || !re_after_ok(n.need, ctx) { continue }
+        if r.byte_take(l, s, mut t, m, n, i) { all = re_union(all, r.g.near[n.next]) }
+    }
+    r.number(mut m, all, ctx)
+}
+
+fn Regex.merge_log(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, next: u32, i: u64) -> u32 needs { Chars } {
+    let now: u32 = next
+    m.log_room(i)
+    if i > m.top { m.log[i] = now; m.top = i }
+    else if m.log[i] == 0 { m.log[i] = now }
     else {
-        let all: Vec<u32> = re_union(next.all, m.log[i].all)
-        now = r.spot(all, r.behind(l, s, mut t, m, i))
-        m.log[i] = now.clone()
+        let all: Vec<u32> = re_union(m.pool.list[next].all, m.all(i))
+        now = r.number(mut m, all, r.behind(l, s, mut t, m, i))
+        m.log[i] = now
     }
-    if now.all.len() == 0 { return now }
-    r.note_tops(mut m, now.nodes, i)
-    if r.refers(now) {
-        let nodes: Vec<u32> = now.nodes.clone()
-        r.pass_refs(l, s, mut t, mut m, nodes, i)
-        now = m.log[i].clone()
-    }
-    now
+    if now == 0 || !m.has(now, SPOT_OPENS | SPOT_REFERS) { return now }
+    let nodes: Vec<u32> = m.pool.list[now].nodes.clone()
+    r.note_tops(mut m, nodes, i)
+    if !m.has(now, SPOT_REFERS) { return now }
+    r.pass_refs(l, s, mut t, mut m, nodes, i)
+    m.log[i]
 }
 
 /// glibc's `transit_state_bkref`.
@@ -213,11 +329,11 @@ fn Regex.pass_refs(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch
             let len: u64 = f.to - f.from
             let more: Vec<u32> = r.g.near[if len == 0 { n.one } else { n.next }].clone()
             let to: u64 = i + len
-            re_room(mut m.log, to)
-            let had: u64 = m.log[i].nodes.len()
-            let all: Vec<u32> = re_union(m.log[to].all, more)
-            m.log[to] = r.spot(all, r.behind(l, s, mut t, m, to))
-            if len == 0 && m.log[i].nodes.len() > had {
+            m.log_room(to)
+            let had: u64 = m.nodes(i).len()
+            let all: Vec<u32> = re_union(m.all(to), more)
+            m.log[to] = r.number(mut m, all, r.behind(l, s, mut t, m, to))
+            if len == 0 && m.nodes(i).len() > had {
                 r.note_tops(mut m, more, i)
                 r.pass_refs(l, s, mut t, mut m, more, i)
             }
@@ -263,7 +379,7 @@ fn Regex.find_refs(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch
                 q += 1
             }
             let close: u32 = RE_NONE
-            if p < m.log.len() { for x in m.log[p].nodes { if close == RE_NONE && r.g.n[x].kind == RE_CLOSE && r.g.n[x].val == group { close = x } } }
+            if p < m.log.len() { for x in m.nodes(p) { if close == RE_NONE && r.g.n[x].kind == RE_CLOSE && r.g.n[x].val == group { close = x } } }
             if close != RE_NONE {
                 let path: RePath = std.mem.replace(mut m.tops[top].path, re_path())
                 let ok: bool = r.arrives(l, s, mut t, m, mut path, m.tops[top].node, from, close, p, RE_CLOSE)
@@ -299,37 +415,42 @@ fn Regex.join_ref(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch,
 /// pass a mark of kind `kind` of the same group.
 fn Regex.arrives(r: Regex, l: Letters, s: [u8], mut t: ReText2, m: ReMatch, mut path: RePath, top: u32, from: u64, last: u32, to: u64, kind: u8) -> bool needs { Chars } {
     let group: u32 = r.g.n[top].val
+    if path.next == 0 { path.base = from }
     let i: u64 = if path.next > 0 { path.next } else { from }
-    re_room(mut path.spots, std.num.max(i, to))
+    path.room(i)
     let next: Vec<u32> = []
-    if i == from { next = r.widen([top], group, kind) } else if r.refers(path.spots[i]) { next = path.spots[i].nodes.clone() }
-    if i == from || r.refers(path.spots[i]) {
-        if next.len() > 0 { r.use_refs(m, mut path.spots, mut next, i, group, kind) }
-        path.spots[i] = r.spot(next, r.behind(l, s, mut t, m, i))
+    let here: bool = i == from || r.refers(path.spots[i - from])
+    if i == from { next = r.widen([top], group, kind) } else if here { next = path.spots[i - from].nodes.clone() }
+    if here {
+        if next.len() > 0 { r.use_refs(m, mut path, mut next, i, group, kind) }
+        path.spots[i - from] = r.spot(next, r.behind(l, s, mut t, m, i))
     }
     while i < to {
-        let set: Vec<u32> = path.spots[i + 1].nodes.clone()
-        for j in 0..path.spots[i].nodes.len() {
-            let x: u32 = path.spots[i].nodes[j]
+        // Nothing goes on from here, and nothing further on was reached.
+        if path.spots[i - from].nodes.len() == 0 && i + 1 == from + path.spots.len() { path.next = to; return false }
+        path.room(i + 1)
+        let set: Vec<u32> = path.spots[i + 1 - from].nodes.clone()
+        for j in 0..path.spots[i - from].nodes.len() {
+            let x: u32 = path.spots[i - from].nodes[j]
             let n: ReNode = r.g.n[x]
             if re_goes(n.kind) || n.kind == RE_END { continue }
             let k: u64 = r.long_take(l, s, mut t, m, n, i)
             if k > 1 {
-                re_room(mut path.spots, i + k)
-                let more: Vec<u32> = re_union(path.spots[i + k].nodes, [n.next])
-                path.spots[i + k] = ReSpot { nodes: more.clone(), all: more }
+                path.room(i + k)
+                let more: Vec<u32> = re_union(path.spots[i + k - from].nodes, [n.next])
+                path.spots[i + k - from] = ReSpot { nodes: more.clone(), all: more }
             }
             if k > 0 || (n.kind != RE_BACK && r.accepts(l, s, mut t, m, n, i)) { set = re_union(set, [n.next]) }
         }
         i += 1
         if set.len() > 0 {
             set = r.widen(set, group, kind)
-            r.use_refs(m, mut path.spots, mut set, i, group, kind)
+            r.use_refs(m, mut path, mut set, i, group, kind)
         }
-        path.spots[i] = r.spot(set, r.behind(l, s, mut t, m, i))
+        path.spots[i - from] = r.spot(set, r.behind(l, s, mut t, m, i))
     }
     path.next = i
-    re_in(path.spots[to].nodes, last)
+    re_in(path.spots[to - from].nodes, last)
 }
 
 /// glibc's `check_arrival_expand_ecl`.
@@ -356,7 +477,7 @@ fn Regex.widen_one(r: Regex, mut out: Vec<u32>, from: u32, group: u32, kind: u8)
 }
 
 /// glibc's `expand_bkref_cache`.
-fn Regex.use_refs(r: Regex, m: ReMatch, mut spots: Vec<ReSpot>, mut set: Vec<u32>, i: u64, group: u32, kind: u8) {
+fn Regex.use_refs(r: Regex, m: ReMatch, mut path: RePath, mut set: Vec<u32>, i: u64, group: u32, kind: u8) {
     let .Some(first) = m.ref_at(i) else { return }
     let e: u64 = first
     loop {
@@ -368,11 +489,11 @@ fn Regex.use_refs(r: Regex, m: ReMatch, mut spots: Vec<ReSpot>, mut set: Vec<u32
                 let next: u32 = r.g.n[f.node].one
                 if !re_in(set, next) { set = re_union(set, r.widen([next], group, kind)); again = true }
             } else {
-                re_room(mut spots, to)
+                path.room(to)
                 let next: u32 = r.g.n[f.node].next
-                if !re_in(spots[to].nodes, next) {
-                    let all: Vec<u32> = re_union(spots[to].nodes, [next])
-                    spots[to] = ReSpot { nodes: all.clone(), all }
+                if !re_in(path.spots[to - path.base].nodes, next) {
+                    let all: Vec<u32> = re_union(path.spots[to - path.base].nodes, [next])
+                    path.spots[to - path.base] = ReSpot { nodes: all.clone(), all }
                 }
             }
         }
@@ -391,8 +512,8 @@ fn Regex.prune(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, in
         for _ in 0..end + 1 { x.sets.push([]); x.limited.push([]) }
         r.sift(l, s, mut t, mut m, inverse, mut x)
         if x.sets[0].len() > 0 || x.limited[0].len() > 0 {
-            let log: Vec<ReSpot> = []
-            for i in 0..end + 1 { let set: Vec<u32> = re_union(x.sets[i], x.limited[i]); log.push(ReSpot { nodes: set.clone(), all: set }) }
+            let log: Vec<u32> = []
+            for i in 0..end + 1 { log.push(r.number(mut m, re_union(x.sets[i], x.limited[i]), RE_NONE)) }
             m.log = move log
             m.end = end
             m.last = last
@@ -401,7 +522,7 @@ fn Regex.prune(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, in
         loop {
             if end == 0 { return false }
             end -= 1
-            if m.log[end].all.len() == 0 || !r.may_end(m.log[end]) { continue }
+            if m.log[end] == 0 { continue }
             last = r.halts(l, s, mut t, m, m.log[end], end)
             if last != RE_NONE { break }
         }
@@ -421,8 +542,8 @@ fn Regex.sift(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, inv
     while i > 0 {
         i -= 1
         let goes: Vec<u32> = []
-        for j in 0..m.log[i].nodes.len() {
-            let y: u32 = m.log[i].nodes[j]
+        for j in 0..m.nodes(i).len() {
+            let y: u32 = m.nodes(i)[j]
             let n: ReNode = r.g.n[y]
             if re_goes(n.kind) || n.kind == RE_END || n.kind == RE_BACK { continue }
             let k: u64 = r.long_take(l, s, mut t, m, n, i)
@@ -437,21 +558,21 @@ fn Regex.sift(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, inv
 
 /// glibc's `update_cur_sifted_state`.
 fn Regex.sift_at(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, inverse: Vec<Vec<u32>>, mut x: ReSift, i: u64, mut goes: Vec<u32>) needs { Chars } {
-    if goes.len() > 0 && m.log[i].all.len() > 0 {
+    if goes.len() > 0 && m.all(i).len() > 0 {
         let more: Vec<u32> = []
-        for y in m.log[i].nodes { for z in goes { if re_in(r.g.near[y], z) { more.push(y); break } } }
+        for y in m.nodes(i) { for z in goes { if re_in(r.g.near[y], z) { more.push(y); break } } }
         goes = re_union(goes, more)
         if x.limits.len() > 0 { r.keep_limits(m, inverse, mut goes, i, x.limits) }
     }
     x.sets[i] = goes.clone()
-    if r.refers(m.log[i]) { r.sift_refs(l, s, mut t, mut m, inverse, mut x, i) }
+    if m.has(m.log[i], SPOT_REFERS) { r.sift_refs(l, s, mut t, mut m, inverse, mut x, i) }
 }
 
 /// glibc's `sift_states_bkref`.
 fn Regex.sift_refs(r: Regex, l: Letters, s: [u8], mut t: ReText2, mut m: ReMatch, inverse: Vec<Vec<u32>>, mut x: ReSift, i: u64) needs { Chars } {
     let .Some(first) = m.ref_at(i) else { return }
-    for j in 0..m.log[i].nodes.len() {
-        let y: u32 = m.log[i].nodes[j]
+    for j in 0..m.nodes(i).len() {
+        let y: u32 = m.nodes(i)[j]
         let n: ReNode = r.g.n[y]
         if n.kind != RE_BACK || (y == x.node && i == x.p) { continue }
         let e: u64 = first
@@ -533,19 +654,19 @@ fn Regex.keep_limits(r: Regex, m: ReMatch, inverse: Vec<Vec<u32>>, mut set: Vec<
             let open: u32 = RE_NONE
             let close: u32 = RE_NONE
             for x in set { if r.g.n[x].val == group { if r.g.n[x].kind == RE_OPEN { open = x } else if r.g.n[x].kind == RE_CLOSE { close = x } } }
-            if open != RE_NONE { r.without(inverse, open, mut set, m.log[i].nodes) }
+            if open != RE_NONE { r.without(inverse, open, mut set, m.nodes(i)) }
             if close != RE_NONE {
                 let j: u64 = 0
                 while j < set.len() {
                     let x: u32 = set[j]
-                    if !re_in(inverse[x], close) && !re_in(r.g.near[x], close) { r.without(inverse, x, mut set, m.log[i].nodes) } else { j += 1 }
+                    if !re_in(inverse[x], close) && !re_in(r.g.near[x], close) { r.without(inverse, x, mut set, m.nodes(i)) } else { j += 1 }
                 }
             }
         } else {
             let j: u64 = 0
             while j < set.len() {
                 let n: ReNode = r.g.n[set[j]]
-                if (n.kind == RE_OPEN || n.kind == RE_CLOSE) && n.val == group { let x: u32 = set[j]; r.without(inverse, x, mut set, m.log[i].nodes) }
+                if (n.kind == RE_OPEN || n.kind == RE_CLOSE) && n.val == group { let x: u32 = set[j]; r.without(inverse, x, mut set, m.nodes(i)) }
                 j += 1
             }
         }
@@ -568,7 +689,7 @@ fn Regex.without(r: Regex, inverse: Vec<Vec<u32>>, node: u32, mut set: Vec<u32>,
 }
 
 /// For every node, the nodes it can be reached from without taking a character.
-fn Regex.inverse(r: Regex) -> Vec<Vec<u32>> {
+fn Regex.sources(r: Regex) -> Vec<Vec<u32>> {
     let out: Vec<Vec<u32>> = []
     for _ in 0..r.g.n.len() { out.push([]) }
     for x in 0..r.g.n.len() { for y in r.g.near[x] { out[y].push(x.to_u32()) } }
@@ -597,8 +718,8 @@ fn Regex.back_groups(r: Regex, l: Letters, s: [u8], mut t: ReText2, m: ReMatch, 
             let n: ReNode = r.g.n[node]
             if re_goes(n.kind) {
                 if !seen.contains(node) { seen.push(node) }
-                let a: bool = n.one != RE_NONE && re_in(m.log[p].nodes, n.one)
-                let b: bool = n.two != RE_NONE && re_in(m.log[p].nodes, n.two)
+                let a: bool = n.one != RE_NONE && re_in(m.nodes(p), n.one)
+                let b: bool = n.two != RE_NONE && re_in(m.nodes(p), n.two)
                 if a && b && !seen.contains(n.one) {
                     if r.g.plural { forks.push(ReFork { node: n.two, p, at: at.clone(), old: old.clone(), seen: seen.clone() }) }
                     node = n.one
@@ -612,14 +733,14 @@ fn Regex.back_groups(r: Regex, l: Letters, s: [u8], mut t: ReText2, m: ReMatch, 
                     if r.g.plural && (from == -1 || to == -1 || (k > 0 && (p + k > m.len || !r.same_bytes(l, s, mut t, m, p, from.to_u64(), k)))) { stuck = true }
                     else if k == 0 {
                         if !seen.contains(node) { seen.push(node) }
-                        if re_in(m.log[p].nodes, n.one) { node = n.one; empty = true }
+                        if re_in(m.nodes(p), n.one) { node = n.one; empty = true }
                     }
                 } else {
                     k = r.long_take(l, s, mut t, m, n, p)
                     if k == 0 && r.accepts(l, s, mut t, m, n, p) { k = 1 }
                 }
                 if !stuck && !empty {
-                    if k == 0 || (r.g.plural && (p + k > m.end || !re_in(m.log[p + k].nodes, n.next))) { stuck = true }
+                    if k == 0 || (r.g.plural && (p + k > m.end || !re_in(m.nodes(p + k), n.next))) { stuck = true }
                     else { p += k; node = n.next; seen.clear() }
                 }
             }

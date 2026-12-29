@@ -20,8 +20,6 @@ shareable extern service Chars {
     priv fn isspace(b: i32) -> i32 = "isspace"
     priv fn iswprint(c: u32) -> i32 = "iswprint"
     priv fn iswspace(c: u32) -> i32 = "iswspace"
-    priv fn toupper(b: i32) -> i32 = "toupper"
-    priv fn tolower(b: i32) -> i32 = "tolower"
     priv fn fnmatch(@ptr pattern: [u8], @ptr text: [u8], flags: i32) -> i32 = "fnmatch"
     priv fn wcwidth(c: u32) -> i32 = "wcwidth"
     priv fn iswcntrl(c: u32) -> i32 = "iswcntrl"

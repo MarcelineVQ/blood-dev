@@ -491,7 +491,9 @@ priv fn push_octal(mut out: std.bytes.Bytes, v: u32) {
 /// The `y` command.
 fn GnuRun.swap_chars(mut r: GnuRun, l: standin.Letters, k: u64) needs { standin.Chars } {
     if r.s.swaps[k].table.len() > 0 {
-        for i in r.line.at..r.line.b.len() { let b: u8 = r.s.swaps[k].table[r.line.b.byte(i).to_u64()]; r.line.b.set(i, b) }
+        let table: [u8] = r.s.swaps[k].table.view_of()
+        let t: [u8] = r.line.b.slice_mut(r.line.at, r.line.b.len())
+        for i in 0..t.len { t[i] = table[t[i].to_u64()] }
         return
     }
     r.made.clear()
