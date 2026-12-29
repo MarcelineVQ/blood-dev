@@ -619,25 +619,18 @@ priv fn eng_disorder(ord: std.Ordering, unique: bool) -> bool {
 }
 
 /// Writes GNU `sort`'s disorder line to stderr: program, input label, 1-based line number,
-/// and the offending record's own bytes followed by the record delimiter.
-priv fn eng_diagnose(prog: str, label: str, line_no: u64, line: [u8], delim: u8) needs { std.sys.Stdio, std.os.Libc } {
+/// and the offending record's own bytes followed by the record delimiter. False if that failed.
+priv fn eng_diagnose(prog: str, label: [u8], line_no: u64, line: [u8], delim: u8) -> bool needs { std.sys.Stdio } {
     let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
     msg.push_str(prog)
     msg.push_str(": ")
-    msg.push_str(label)
+    msg.push_bytes(label)
     msg.push_byte(':')
     msg.push_u64(line_no)
     msg.push_str(": disorder: ")
     msg.push_bytes(line)
-    if delim == '\n' {
-        let utf8: Option<str> = try { .Some(std.bytes.to_str(msg.view_of())?) } catch { std.Malformed { .. } => .None }
-        if utf8 is .Some(s) {
-            std.sys.Stdio.eprintln(s)
-            return
-        }
-    }
     msg.push_byte(delim)
-    std.os.write_stderr(msg.view_of())
+    try { std.sys.Stdio.write_err_bytes(msg.view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Plain-byte disorder check matching `cmp_slices_full` when no keys or modifiers apply.
@@ -648,10 +641,11 @@ priv fn eng_plain_disorder(prev: [u8], line: [u8], reverse: bool, unique: bool) 
     if reverse { ord is std.Ordering.Less } else { ord is std.Ordering.Greater }
 }
 
-/// Reports a disorder when `-c` is active and returns GNU `sort`'s exit status `1`.
-priv fn eng_report_disorder(label: str, line_no: u64, line: [u8], delim: u8, opts: Options) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+/// Reports a disorder when `-c` is active and returns GNU `sort`'s exit status: 1, or 2 when
+/// the report could not be written.
+priv fn eng_report_disorder(label: [u8], line_no: u64, line: [u8], delim: u8, opts: Options) -> u8 needs { std.sys.Stdio, std.os.Libc } {
     if opts.check is .Diagnose {
-        eng_diagnose(opts.prog_name, label, line_no, line, delim)
+        if !eng_diagnose(opts.prog_name, label, line_no, line, delim) { return 2 }
     }
     1
 }
@@ -668,7 +662,7 @@ priv struct CheckState {
 
 /// Checks every complete record in `data` from `st.start` (resuming delimiter search at
 /// `st.scan`), plus an unterminated trailing record when `eof` is true. Returns `1` on disorder.
-priv fn eng_check_window(data: [u8], eof: bool, label: str, delim: u8, plain: bool, opts: Options, mut st: CheckState) -> u8 needs { std.sys.Stdio, std.os.Libc } {
+priv fn eng_check_window(data: [u8], eof: bool, label: [u8], delim: u8, plain: bool, opts: Options, mut st: CheckState) -> u8 needs { std.sys.Stdio, std.os.Libc } {
     let n = data.len
     let unique = opts.unique
     let has_prev = st.has_prev
@@ -777,7 +771,7 @@ priv fn eng_pairs_after_general(data: [u8], first: u64, delim: u8, opts: Options
 }
 
 /// Checks a contiguous buffer (such as a read-only file mapping) for `-c` / `-C`.
-priv fn eng_check_data(data: [u8], label: str, opts: Options) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+priv fn eng_check_data(data: [u8], label: [u8], opts: Options) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     if data.len == 0 { return 0 }
     let delim = types_delim(opts)
     let plain = opts.keys.len() == 0 && types_is_plain_byte(opts.global)
@@ -853,14 +847,14 @@ priv fn eng_check_data(data: [u8], label: str, opts: Options) -> u8 needs { std.
 /// Compare adjacent records directly inside the same input window. Retain
 /// just the previous record and a possible partial line across refills.
 /// `scan` skips the already-searched bytes of a giant partial record.
-priv fn eng_check_input(move src: ExtIn, label: str, opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { SortFault } {
+priv fn eng_check_input(move src: ExtIn, label: [u8], opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } fails { SortFault } {
     defer ext_close_input(move src)
     let delim = types_delim(opts)
     let plain = opts.keys.len() == 0 && types_is_plain_byte(opts.global)
     let buf = std.bytes.Bytes.with_capacity(ENG_READ_CHUNK)
     let st = CheckState { has_prev: false, prev_lo: 0, prev_hi: 0, start: 0, scan: 0, line_no: 0 }
     loop {
-        let got = ext_read_input(src, mut buf)?
+        let got = ext_read_input(mut src, mut buf)?
         let eof = got == 0
         if eng_check_window(buf.view_of(), eof, label, delim, plain, opts, mut st) != 0 {
             return 1
@@ -877,16 +871,16 @@ priv fn eng_check_input(move src: ExtIn, label: str, opts: Options) -> u8 needs 
 }
 
 /// The one input `-c` / `-C` reads: standard input, or the file this run opens.
-priv fn eng_check_src(path: std.path.OsPath, label: str) -> ExtIn needs { std.sys.Fs } fails { SortFault } {
+priv fn eng_check_src(path: std.path.OsPath, label: [u8]) -> ExtIn needs { std.sys.Fs } fails { SortFault } {
     let fd = try { std.sys.Fs.open_os(path, .Read)? } catch {
-        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: open failed: $label: $kind" },
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: open failed: ${path.display_safe()}: $kind" },
     }
-    ExtIn.File { fd }
+    ExtIn.File { fd, name: io_shown(path) }
 }
 
-priv fn eng_check_inputs(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+priv fn eng_check_inputs(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     let is_stdin: bool = opts.files.len() == 0 || opts.files[0].is_dash()
-    let label: str = if is_stdin { "-" } else { opts.files[0].display_safe() }
+    let label: [u8] = if is_stdin { b"-" } else { opts.files[0].view_of() }
     if !is_stdin {
         let st_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat_os(opts.files[0])).ok()
         if st_opt is .Some(st) && st.kind is std.sys.FileKind.File && st.len >= ENG_CHECK_MMAP_MIN {

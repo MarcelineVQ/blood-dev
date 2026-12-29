@@ -1,0 +1,58 @@
+namespace standin.glibc
+
+/// Letters that decide on different levels, marks that are skipped at first, pairs some languages
+/// treat as one letter, and bytes that are no text.
+priv const PIECES: [str; 48] = [
+    "a", "b", "c", "e", "h", "l", "n", "s", "z", "A", "C", "S", "Z", "1", "9", "$",
+    "-", " ", "_", ".", "'", "é", "è", "ê", "É", "ä", "å", "ö", "ü", "ñ", "ß", "æ",
+    "ø", "č", "ch", "dž", "ll", "\u{301}", "\u{378}", "日", "月", "가", "🚀", "α", "Я", "ع", "\u{200b}", "½",
+]
+
+priv fn line(mut t: std.Tape) -> Vec<u8> {
+    let s: Vec<u8> = []
+    for _i in 0..t.pick(7) {
+        match t.pick(24) {
+            22 => s.push((128 + t.pick(128)).to_u8()),
+            23 => for b in std.bytes.of_str(std.text.from_scalar((1 + t.pick(0xd7ff)).to_u32())) { s.push(b) },
+            _ => for b in std.bytes.of_str(PIECES[t.pick(48)]) { s.push(b) },
+        }
+    }
+    s
+}
+
+/// Checks the order of random lines in every locale named in `STANDIN_LOCALES`, or in US English.
+test "random lines sort as the C library sorts them" {
+    provide { Glibc, std.sys.Host } {
+        for name in (std.sys.Env.var("STANDIN_LOCALES") ?? "en_US.UTF-8 C.UTF-8 C").split(" ") {
+            assert use_locale(name)
+            let names: Vec<str> = []
+            for _i in 0..13 { names.push(name.clone()) }
+            let places: Vec<standin.Place> = standin.places_named(names, std.sys.Env.var("LOCPATH") ?? "")
+            let map: std.ReadMap = places[standin.LC_COLLATE].map()
+            assert places[standin.LC_COLLATE].is_c() == (name == "C")
+            let o: standin.Order = standin.Order.new(places[standin.LC_COLLATE].data(map.view_of()))
+            verify.property(seed: 11, trials: 20000, shrink_replays: 5000, name: name.clone()) { mut t =>
+                let a: Vec<u8> = []
+                let b: Vec<u8> = []
+                // Half of the pairs share a long start, which the comparison jumps over.
+                if t.pick(2) == 1 {
+                    for _i in 0..2 {
+                        for c in line(mut t) { a.push(c); b.push(c) }
+                        for _j in 0..t.pick(12) { let c: u8 = b"abchlz/19 -"[t.pick(11)]; a.push(c); b.push(c) }
+                    }
+                }
+                for c in line(mut t) { a.push(c) }
+                for c in line(mut t) { b.push(c) }
+                t.show("a", "${std.text.from_utf8_lossy(a.view_of())}")
+                t.show("b", "${std.text.from_utf8_lossy(b.view_of())}")
+                let got: std.Ordering = o.cmp(a.view_of(), b.view_of())
+                let key: std.bytes.Bytes = std.bytes.Bytes.new()
+                o.push_key(a.view_of(), mut key)
+                let ha: u64 = o.head(a.view_of())
+                let hb: u64 = o.head(b.view_of())
+                std.bytes.eq(key.view_of(), sort_key(a.view_of()).view_of()) && got == order(a.view_of(), b.view_of()) && (o.is_bytes() || !(ha < hb && !(got is .Less)) && !(ha > hb && !(got is .Greater)))
+            }
+            standin.close_map(move map)
+        }
+    }
+}

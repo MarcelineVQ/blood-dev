@@ -15,63 +15,77 @@ pub enum Item {
 }
 pub struct Line { items: Vec<Item>, operands: Vec<std.bytes.Bytes> }
 
+/// The code an operand comes under when a command line is read item by item.
+pub const OPERAND: u32 = 1
+
+/// A place in a command line: the next word is `at`, and `apart` tells whether the last value was a word of its own.
+pub struct Reader { at: u64 = 0, apart: bool = false, priv in_word: u64 = 0 }
+
+pub fn Reader.new() -> Reader { Reader {} }
+
 /// Reads `raw` against `short` (`getopt`'s letters, `:` after one that takes a value) and `longs`.
 /// `in_order` stops at the first operand, as `POSIXLY_CORRECT` asks.
 pub fn getopt(prog: [u8], raw: [std.bytes.Bytes], short: str, longs: view Vec<Long>, in_order: bool = false) -> Line {
     let items: Vec<Item> = []
     let operands: Vec<std.bytes.Bytes> = []
-    let i: u64 = 0
-    while i < raw.len {
-        let w: [u8] = raw[i].view_of()
-        i += 1
-        if std.bytes.eq(w, b"--") {
-            while i < raw.len { operands.push(raw[i].clone()); i += 1 }
-            break
-        }
-        if w.len < 2 || w[0] != '-' {
-            operands.push(raw[i - 1].clone())
-            if in_order { while i < raw.len { operands.push(raw[i].clone()); i += 1 } }
-            continue
-        }
-        if w[1] == '-' {
-            let eq: u64 = std.bytes.find_byte(w, 2, w.len, '=')
-            let name: [u8] = w[2..eq]
-            let hits: Vec<u64> = long_hits(longs, name)
-            if hits.len() == 0 { items.push(bad(prog, b"unrecognized option '", w, b"'")); continue }
-            if hits.len() > 1 {
-                let m: std.bytes.Bytes = std.bytes.Bytes.new()
-                m.push_bytes(b"' is ambiguous; possibilities:")
-                for h in hits { m.push_str(" '--"); m.push_str(longs[h].name); m.push_byte('\'') }
-                items.push(bad(prog, b"option '", w, m.view_of()))
-                continue
-            }
-            let l: view Long = longs[hits[0]]
-            let value: Option<std.bytes.Bytes> = .None
-            if eq < w.len {
-                if l.takes is .Nothing { items.push(bad_long(prog, l.name, b"' doesn't allow an argument")); continue }
-                value = .Some(bytes_of(w[eq + 1..w.len]))
-            } else if l.takes is .Value {
-                if i == raw.len { items.push(bad_long(prog, l.name, b"' requires an argument")); continue }
-                value = .Some(raw[i].clone())
-                i += 1
-            }
-            items.push(Item.Opt { code: l.code, long: .Some(l.name.clone()), value })
-            continue
-        }
-        let k: u64 = 1
-        while k < w.len {
-            let c: u8 = w[k]
-            k += 1
-            let at: u64 = std.bytes.find_byte(short, 0, short.len, c)
-            if at == short.len || c == ':' || c == ';' { items.push(bad(prog, b"invalid option -- '", w[k - 1..k], b"'")); continue }
-            if at + 1 == short.len || short.byte(at + 1) != ':' { items.push(Item.Opt { code: c.to_u32(), long: .None, value: .None }); continue }
-            if k < w.len { items.push(Item.Opt { code: c.to_u32(), long: .None, value: .Some(bytes_of(w[k..w.len])) }) }
-            else if i < raw.len { items.push(Item.Opt { code: c.to_u32(), long: .None, value: .Some(raw[i].clone()) }); i += 1 }
-            else { items.push(bad(prog, b"option requires an argument -- '", w[k - 1..k], b"'")) }
-            break
-        }
+    let r: Reader = Reader.new()
+    while next_item(mut r, prog, raw, short, longs) is .Some(item) {
+        if item is .Opt { code: OPERAND, .. } {
+            operands.push(raw[r.at - 1].clone())
+            if in_order { break }
+        } else { items.push(item.clone()) }
     }
+    while r.at < raw.len { operands.push(raw[r.at].clone()); r.at += 1 }
     Line { items, operands }
+}
+
+/// The next option, mistake or operand; nothing after `--` or the last word. What is left from `r.at` on are operands.
+pub fn next_item(mut r: Reader, prog: [u8], raw: [std.bytes.Bytes], short: str, longs: view Vec<Long>) -> Option<Item> {
+    if r.in_word == 0 {
+        if r.at >= raw.len { return .None }
+        let w: [u8] = raw[r.at].view_of()
+        r.at += 1
+        if std.bytes.eq(w, b"--") { return .None }
+        if w.len < 2 || w[0] != '-' { return .Some(Item.Opt { code: OPERAND, long: .None, value: .Some(raw[r.at - 1].clone()) }) }
+        if w[1] == '-' { return .Some(long_item(mut r, prog, raw, w, longs)) }
+        r.in_word = 1
+    }
+    let w: [u8] = raw[r.at - 1].view_of()
+    let k: u64 = r.in_word
+    let c: u8 = w[k]
+    r.in_word = if k + 1 < w.len { k + 1 } else { 0 }
+    let at: u64 = std.bytes.find_byte(short, 0, short.len, c)
+    if at == short.len || c == ':' || c == ';' { return .Some(bad(prog, b"invalid option -- '", w[k..k + 1], b"'")) }
+    if at + 1 == short.len || short.byte(at + 1) != ':' { return .Some(Item.Opt { code: c.to_u32(), long: .None, value: .None }) }
+    r.in_word = 0
+    r.apart = k + 1 == w.len
+    if !r.apart { return .Some(Item.Opt { code: c.to_u32(), long: .None, value: .Some(bytes_of(w[k + 1..w.len])) }) }
+    if r.at == raw.len { return .Some(bad(prog, b"option requires an argument -- '", w[k..k + 1], b"'")) }
+    r.at += 1
+    .Some(Item.Opt { code: c.to_u32(), long: .None, value: .Some(raw[r.at - 1].clone()) })
+}
+
+priv fn long_item(mut r: Reader, prog: [u8], raw: [std.bytes.Bytes], w: [u8], longs: view Vec<Long>) -> Item {
+    let eq: u64 = std.bytes.find_byte(w, 2, w.len, '=')
+    let hits: Vec<u64> = long_hits(longs, w[2..eq])
+    if hits.len() == 0 { return bad(prog, b"unrecognized option '", w, b"'") }
+    if hits.len() > 1 {
+        let m: std.bytes.Bytes = std.bytes.Bytes.new()
+        m.push_bytes(b"' is ambiguous; possibilities:")
+        for h in hits { m.push_str(" '--"); m.push_str(longs[h].name); m.push_byte('\'') }
+        return bad(prog, b"option '", w, m.view_of())
+    }
+    let l: view Long = longs[hits[0]]
+    let value: Option<std.bytes.Bytes> = .None
+    if eq < w.len {
+        if l.takes is .Nothing { return bad_long(prog, l.name, b"' doesn't allow an argument") }
+        value = .Some(bytes_of(w[eq + 1..w.len]))
+    } else if l.takes is .Value {
+        if r.at == raw.len { return bad_long(prog, l.name, b"' requires an argument") }
+        value = .Some(raw[r.at].clone())
+        r.at += 1
+    }
+    Item.Opt { code: l.code, long: .Some(l.name.clone()), value }
 }
 
 /// The options `name` may mean: the one it spells out, or every one it starts that differs from the first.

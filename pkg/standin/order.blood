@@ -1,0 +1,370 @@
+/// Text in a language's own order, from the tables in its `LC_COLLATE` file. This is glibc's
+/// `strcoll` (`string/strcoll_l.c`, `locale/weight.h`), oddities included.
+namespace standin
+
+/// The tables. `rules` is the number of levels: base letter, accent, case, position. None: byte order.
+@derive(Copy)
+pub struct Order {
+    priv rules: u64,
+    priv sets: [u8],
+    priv table: [u8],
+    priv weights: [u8],
+    priv extra: [u8],
+    priv indirect: [u8],
+    /// No letter is longer than this many bytes.
+    priv reach: u64 = 0,
+}
+
+pub fn Order.new(t: Data) -> Order {
+    let o: Order = Order { rules: t.word(0).to_u64(), sets: t.from(1), table: t.from(2), weights: t.from(3), extra: t.from(4), indirect: t.from(5) }
+    o.reach = longest_letter(o)
+    o
+}
+
+/// The most bytes [[next_letter]] can take: each first byte's list ends with an entry that needs no more bytes.
+priv fn longest_letter(o: Order) -> u64 {
+    let most: u64 = 1
+    for c in 0..256 {
+        let i: i32 = index_at(o.table, c)
+        if i >= 0 { continue }
+        let cp: u64 = (0 - i).to_u64()
+        while cp + 5 <= o.extra.len {
+            let run: bool = std.bytes.load_i32_le(o.extra, cp) < 0
+            let n: u64 = o.extra[cp + 4].to_u64()
+            if n == 0 { break }
+            most = std.num.max(most, n + 1)
+            cp = (cp + 5 + (if run { 2 * n } else { n }) + 3) & ~3
+        }
+    }
+    most
+}
+
+/// The last place in the start that `a` and `b` share where a new letter surely begins: as many
+/// one-byte letters as the longest letter has bytes lie before it, so no earlier letter reaches it.
+priv fn shared_letters(o: Order, a: [u8], b: [u8]) -> u64 {
+    let end: u64 = std.bytes.common_prefix_len(a, b)
+    let at: u64 = end
+    while at > 0 && end - at < o.reach {
+        at -= 1
+        if index_at(o.table, a[at].to_u64()) < 0 { end = at }
+    }
+    if end - at == o.reach { end } else { 0 }
+}
+
+/// Whether text sorts by its bytes.
+pub fn Order.is_bytes(o: Order) -> bool { o.rules == 0 }
+
+priv const BACKWARD: u8 = 2
+priv const POSITION: u8 = 4
+
+@inline
+priv fn at_or_zero(s: [u8], i: u64) -> u8 { if i < s.len { s[i] } else { 0 } }
+
+@inline
+priv fn index_at(d: [u8], i: u64) -> i32 { if 4 * i + 4 <= d.len { std.bytes.load_i32_le(d, 4 * i) } else { 0 } }
+
+/// Reads one letter (or a pair the language treats as one, as Czech `ch`) from `s` at `at`: the place
+/// of its weights in the low 24 bits, its set of rules above. glibc's `findidx`.
+@inline
+priv fn next_letter(o: Order, s: [u8], mut at: u64) -> i32 {
+    let i: i32 = index_at(o.table, s[at].to_u64())
+    at += 1
+    if i >= 0 { i } else { next_long_letter(o, s, mut at, (0 - i).to_u64()) }
+}
+
+priv fn next_long_letter(o: Order, s: [u8], mut at: u64, first: u64) -> i32 {
+    let e: [u8] = o.extra
+    let cp: u64 = first
+    while cp + 5 <= e.len {
+        let i: i32 = std.bytes.load_i32_le(e, cp)
+        let n: u64 = e[cp + 4].to_u64()
+        cp += 5
+        let same: u64 = 0
+        while same < n && at_or_zero(e, cp + same) == at_or_zero(s, at + same) { same += 1 }
+        if i >= 0 {
+            if same == n { at += n; return i }
+            cp += n
+        } else {
+            // A run of characters from one sequence to another.
+            let hit: bool = same == n
+            let offset: u64 = 0
+            if !hit && at_or_zero(e, cp + same) < at_or_zero(s, at + same) {
+                let k: u64 = 0
+                while k < n && at_or_zero(e, cp + n + k) == at_or_zero(s, at + k) { k += 1 }
+                if k == n || at_or_zero(e, cp + n + k) > at_or_zero(s, at + k) {
+                    hit = true
+                    for j in same..n {
+                        offset = (offset << 8) + at_or_zero(s, at + j).to_u64() - at_or_zero(e, cp + j).to_u64()
+                    }
+                }
+            }
+            if hit { at += n; return index_at(o.indirect, (0 - i).to_u64() + offset) }
+            cp += 2 * n
+        }
+        cp = (cp + 3) & ~3
+    }
+    0
+}
+
+/// The first eight bytes of the base-letter weights, up to a zero byte in the text: a smaller value proves an earlier place.
+@overflow(wrap)
+pub fn Order.head(o: Order, s: [u8]) -> u64 {
+    let key: u64 = 0
+    let shift: u64 = 64
+    let at: u64 = 0
+    while at < s.len && s[at] != 0 {
+        let i: u64 = (next_letter(o, s, mut at) & 0xffffff).to_u64()
+        let n: u64 = at_or_zero(o.weights, i).to_u64()
+        for k in 1..n + 1 {
+            shift -= 8
+            key |= at_or_zero(o.weights, i + k).to_u64() << shift
+            if shift == 0 { return key }
+        }
+    }
+    key
+}
+
+/// Orders `a` and `b` as glibc's `memcoll` does: text between zero bytes piece by piece.
+pub fn Order.cmp(o: Order, a: [u8], b: [u8]) -> std.Ordering {
+    if o.rules == 0 { return std.bytes.cmp(a, b) }
+    if std.bytes.eq(a, b) { return .Equal }
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let ie: u64 = std.bytes.find_byte(a, i, a.len, 0)
+        let je: u64 = std.bytes.find_byte(b, j, b.len, 0)
+        let r: std.Ordering = cmp_text(o, a[i..ie], b[j..je])
+        if !(r is .Equal) { return r }
+        if ie == a.len || je == b.len { return if ie < a.len { .Greater } else if je < b.len { .Less } else { .Equal } }
+        i = ie + 1
+        j = je + 1
+    }
+}
+
+/// `strcoll`, for text without zero bytes.
+priv fn cmp_text(o: Order, a: [u8], b: [u8]) -> std.Ordering {
+    if a.len == 0 || b.len == 0 { return a.len.cmp(b.len) }
+    // The base letters alone decide most pairs, and what both share need not be read for that.
+    let start: u64 = shared_letters(o, a, b)
+    let base: Base = cmp_base(o, a, b, start)
+    if !(base.side is .Equal) { return base.side }
+    if std.bytes.eq(a, b) { return .Equal }
+    if start > 0 { base = cmp_base(o, a, b, 0) }
+    let rule: u64 = base.rule
+    let sa: Seq = Seq { count: base.letters_a }
+    let sb: Seq = Seq { count: base.letters_b }
+    for level in 1..o.rules {
+        sa = Seq { count: sa.count }
+        sb = Seq { count: sb.count }
+        let position: bool = (at_or_zero(o.sets, rule * o.rules + level) & POSITION) != 0
+        loop {
+            sa.next(o, a, level)
+            sb.next(o, b, level)
+            if sa.len == 0 || sb.len == 0 {
+                if sa.len != sb.len { return sa.len.cmp(sb.len) }
+                break
+            }
+            if position && sa.val != sb.val { return sa.val.cmp(sb.val) }
+            while sa.len > 0 && sb.len > 0 {
+                let wa: u8 = at_or_zero(o.weights, sa.idx)
+                let wb: u8 = at_or_zero(o.weights, sb.idx)
+                if wa != wb { return wa.cmp(wb) }
+                sa.idx += 1
+                sb.idx += 1
+                sa.len -= 1
+                sb.len -= 1
+            }
+            if position && sa.len != sb.len { return sa.len.cmp(sb.len) }
+        }
+    }
+    .Equal
+}
+
+@derive(Copy)
+priv struct Base { priv side: std.Ordering, priv letters_a: u64 = 0, priv letters_b: u64 = 0, priv rule: u64 = 0 }
+
+/// Compares the base letters from byte `start` on, and counts all letters from there if they are equal.
+/// Every rule set of every glibc locale reads this level forwards.
+priv fn cmp_base(o: Order, a: [u8], b: [u8], start: u64) -> Base {
+    let i: u64 = start
+    let j: u64 = start
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na: u64 = 0
+    let nb: u64 = 0
+    let letters_a: u64 = 0
+    let letters_b: u64 = 0
+    let rule: u64 = 0
+    loop {
+        while na == 0 && i < a.len {
+            let x: i32 = next_letter(o, a, mut i)
+            if letters_a == 0 { rule = (x >> 24).to_u64() }
+            letters_a += 1
+            ia = (x & 0xffffff).to_u64()
+            na = at_or_zero(o.weights, ia).to_u64()
+            ia += 1
+        }
+        while nb == 0 && j < b.len {
+            let x: i32 = next_letter(o, b, mut j)
+            letters_b += 1
+            ib = (x & 0xffffff).to_u64()
+            nb = at_or_zero(o.weights, ib).to_u64()
+            ib += 1
+        }
+        if na == 0 || nb == 0 {
+            return Base { side: na.cmp(nb), letters_a, letters_b, rule }
+        }
+        while na > 0 && nb > 0 {
+            let wa: u8 = at_or_zero(o.weights, ia)
+            let wb: u8 = at_or_zero(o.weights, ib)
+            if wa != wb { return Base { side: wa.cmp(wb) } }
+            ia += 1
+            ib += 1
+            na -= 1
+            nb -= 1
+        }
+    }
+}
+
+priv const NONE: u64 = std.u64.MAX
+
+/// Where one text stands on one level: glibc's `coll_seq`, field for field. `count` is its `idxmax`,
+/// which glibc does not reset between levels; what sorts first partly depends on that.
+@derive(Copy)
+priv struct Seq {
+    priv len: u64 = 0,
+    priv val: u64 = 0,
+    priv count: u64,
+    priv last: u64 = 0,
+    priv back: u64 = NONE,
+    priv back_stop: u64 = NONE,
+    priv at: u64 = 0,
+    priv idx: u64 = 0,
+    priv save_idx: u64 = 0,
+    priv back_at: u64 = 0,
+}
+
+@overflow(wrap)
+priv fn Seq.next(mut q: Seq, o: Order, s: [u8], level: u64) {
+    q.val = 0
+    // glibc notes how far it has read only when it returns or starts a backward run, so a run after
+    // letters without weight is read back from before those letters.
+    let noted: u64 = q.at
+    while q.len == 0 {
+        q.val += 1
+        if q.back_stop != NONE {
+            if q.back == q.back_stop {
+                // The last letter of a backward run is done; go on forwards.
+                if q.last < q.count { q.idx = q.save_idx; q.back_stop = NONE } else { q.idx = 0; return }
+            } else {
+                let at: u64 = q.back_at
+                for _i in q.back_stop..q.back { q.idx = (next_letter(o, s, mut at) & 0xffffff).to_u64() }
+                q.back -= 1
+            }
+        } else {
+            q.back_stop = q.count
+            let before: u64 = q.idx
+            let at: u64 = q.at
+            while at < s.len {
+                let x: i32 = next_letter(o, s, mut at)
+                before = q.idx
+                q.idx = (x & 0xffffff).to_u64()
+                q.last = q.count
+                q.count += 1
+                if (at_or_zero(o.sets, (x >> 24).to_u64() * o.rules + level) & BACKWARD) == 0 { break }
+                q.last += 1
+            }
+            if q.back_stop >= q.last {
+                q.at = at
+                if q.last == q.count || q.back_stop > q.last { return }
+                q.back_stop = NONE
+            } else {
+                q.back_at = noted
+                noted = at
+                q.at = at
+                q.back = q.last
+                if q.count > q.last { q.back -= 1; q.save_idx = q.idx; q.idx = before }
+                if q.back > q.back_stop { q.back -= 1 }
+            }
+        }
+        q.len = at_or_zero(o.weights, q.idx).to_u64()
+        q.idx += 1
+        for _i in 0..level {
+            q.idx += q.len
+            q.len = at_or_zero(o.weights, q.idx).to_u64()
+            q.idx += 1
+        }
+    }
+}
+
+/// glibc keeps the letters of shorter texts in a table, and the two ways differ (see [[Order.push_key]]).
+priv const SMALL: u64 = 4095
+
+/// Appends the key `strxfrm` gives `s` (no zero bytes in it): keys order by their bytes as the texts do.
+pub fn Order.push_key(o: Order, s: [u8], mut out: std.bytes.Bytes) {
+    if o.rules == 0 || s.len == 0 { out.push_bytes(s); return }
+    let letters: Vec<i32> = []
+    let at: u64 = 0
+    while at < s.len { letters.push(next_letter(o, s, mut at)) }
+    let n: u64 = letters.len()
+    let start: u64 = out.len()
+    let level_start: u64 = start
+    for level in 0..o.rules {
+        level_start = out.len()
+        let position: bool = (letter_rule(o, letters[0], level) & POSITION) != 0
+        let skipped: u32 = 1
+        let back: u64 = NONE
+        for i in 0..n {
+            if (letter_rule(o, letters[i], level) & 1) == 0 {
+                if back == NONE { back = i }
+                continue
+            }
+            if back != NONE {
+                let k: u64 = i
+                while k > back { k -= 1; push_weight(o, letters[k], level, position, mut skipped, mut out) }
+                back = NONE
+            }
+            push_weight(o, letters[i], level, position, mut skipped, mut out)
+        }
+        if back != NONE {
+            // For a short text glibc leaves out the last letter of a backward run that counts positions.
+            let k: u64 = if position && n < SMALL { n - 1 } else { n }
+            while k > back { k -= 1; push_weight(o, letters[k], level, position, mut skipped, mut out) }
+        }
+        out.push_byte(1)
+    }
+    // The last mark is the closing zero there; an empty last level drops the mark before it too.
+    let end: u64 = out.len() - 1
+    if end + 1 - start > 2 && end == level_start { end -= 1 }
+    out.truncate(end)
+}
+
+@inline
+priv fn letter_rule(o: Order, letter: i32, level: u64) -> u8 {
+    at_or_zero(o.sets, (letter >> 24).to_u64() * o.rules + level)
+}
+
+priv fn push_weight(o: Order, letter: i32, level: u64, position: bool, mut skipped: u32, mut out: std.bytes.Bytes) {
+    let idx: u64 = (letter & 0xffffff).to_u64()
+    let len: u64 = at_or_zero(o.weights, idx).to_u64()
+    for _i in 0..level {
+        idx += len + 1
+        len = at_or_zero(o.weights, idx).to_u64()
+    }
+    if position {
+        if len == 0 { skipped += 1; return }
+        push_count(skipped, mut out)
+        skipped = 1
+    }
+    for k in 1..len + 1 { out.push_byte(at_or_zero(o.weights, idx + k)) }
+}
+
+/// A count in the form UTF-8 gives a character's number, which goes on past the last character.
+priv fn push_count(c: u32, mut out: std.bytes.Bytes) {
+    if c < 0x80 { out.push_byte(c.to_u8()); return }
+    let n: u32 = 2
+    while n < 6 && (c >> (5 * n + 1)) != 0 { n += 1 }
+    out.push_byte(((0xff00u32 >> n) & 0xff).to_u8() | (c >> (6 * (n - 1))).to_u8())
+    let k: u32 = n - 1
+    while k > 0 { k -= 1; out.push_byte((0x80 | ((c >> (6 * k)) & 0x3f)).to_u8()) }
+}

@@ -49,6 +49,7 @@ priv struct Primary {
     priv all_le8: bool = false,
     priv tie_month: bool = false,
     priv seed: u64,
+    priv lang: Lang,
 }
 
 priv fn rdx_primary(opts: Options) -> Primary {
@@ -69,6 +70,7 @@ priv fn rdx_plan(opts: Options, index: u64) -> Primary {
         plain: whole && types_is_plain_byte(spec.flags),
         no_nul: false,
         seed: opts.random_seed,
+        lang: opts.lang,
     }
 }
 
@@ -232,7 +234,7 @@ priv fn rdx_can_skip_count(data_len: u64, opts: Options, max_rows: u64, work_cap
 priv fn rdx_sort_bounded(data: [u8], opts: Options, workers: u64, max_rows: u64, work_cap: u64 = EXT_PAR_SPILL_MIN) -> Option<SortedRun> needs { std.tasks.Tasks } {
     if data.len == 0 { return .Some(.Input) }
     let plan = rdx_primary(opts)
-    if plan.whole && plan.spec.flags.mode is .Month && !opts.stable && !opts.unique && !opts.collate {
+    if plan.whole && plan.spec.flags.mode is .Month && !opts.stable && !opts.unique && opts.lang.order.is_bytes() {
         plan.tie_month = true
     }
     let delim = types_delim(opts)

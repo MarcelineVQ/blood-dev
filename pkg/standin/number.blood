@@ -7,15 +7,15 @@ namespace standin
 @derive(Copy) pub struct Number { value: u64, negative: bool, digits_end: u64 }
 
 /// Reads `s` as GNU does: an optional sign, decimal, `0x` or leading-`0` octal digits, then one of
-/// `suffixes`. With `'0'` among them a second suffix (`iB`, `B`) picks the base. `max` bounds the value.
-pub fn number(s: [u8], suffixes: str, max: u64, signed: bool) -> Result<Number, NumberFault> {
+/// `suffixes`. With `'0'` among them a second suffix (`iB`, `B`) picks the base; `decimal` reads every number in base ten. `max` bounds the value.
+pub fn number(s: [u8], suffixes: str, max: u64, signed: bool, decimal: bool = false) -> Result<Number, NumberFault> {
     let i: u64 = 0
     while i < s.len && (s[i] == ' ' || (s[i] >= 9u8 && s[i] <= 13u8)) { i += 1 }
     let negative: bool = i < s.len && s[i] == '-'
     if negative && !signed { return .Err(.Invalid) }
     if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
     let base: u64 = 10
-    if i < s.len && s[i] == '0' {
+    if !decimal && i < s.len && s[i] == '0' {
         base = 8
         if i + 2 < s.len && (s[i + 1] == 'x' || s[i + 1] == 'X') && digit(s[i + 2]) < 16 { base = 16; i += 2 }
     }

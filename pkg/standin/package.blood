@@ -5,5 +5,5 @@ Package {
     src: "."
     caps: [.Env, .Clock, .Fs]
     deps: [Dep { name: "time", caps: [.Fs] }]
-    ffi: Ffi {}
+    ffi: Ffi { common: Link { c_sources: ["closed.c"] } }
 }

@@ -1,0 +1,313 @@
+/// What the language in force changes for `sort`: the order of letters, the marks in numbers, the
+/// names of months, and in one-byte character sets which bytes are letters. It all comes from the
+/// system's own language files ([[standin.Order]], [[standin.Data]]).
+///
+/// A key that none of this touches keeps its mode and its fast path. One that it does touch gets the
+/// mode `Language` and keeps what it was in `flags.base`; see [[lang_apply]].
+namespace bsort
+
+@derive(Copy)
+priv struct Lang {
+    priv order: standin.Order,
+    priv ctype: standin.Data,
+    priv time: standin.Data,
+    /// Which bytes are letters differs from ASCII.
+    priv own_bytes: bool = false,
+    /// Month names differ from English; then `months` lists them as they sort.
+    priv own_months: bool = false,
+    priv months: [u8; 12] = [0; 12],
+    /// `-n` and `-h` read this one byte as the decimal point, `-g` the whole mark.
+    priv point: u8 = '.',
+    priv long_point: [u8] = b".",
+    /// The byte that groups digits, or -1.
+    priv comma: i32 = -1,
+    /// The mark that groups digits is longer than a byte, which `sort` cannot read.
+    priv long_comma: bool = false,
+    /// Text is UTF-8.
+    priv utf8: bool = false,
+    /// The order of text is not named `C` or `POSIX`: `-R` then hashes each text with a zero after it.
+    priv hard: bool = false,
+    /// `--random-source`'s bytes; without them `-R` hashes with the run's own seed.
+    priv salt: Option<[u8; 16]> = .None,
+}
+
+priv fn lang_none() -> Lang from {} {
+    let none: standin.Data = standin.Data.empty()
+    Lang { order: standin.Order.new(none), ctype: none, time: none }
+}
+
+/// `CTYPE_*`: glibc's bits in the class table, which has one 16-bit entry per byte after 128 spare ones.
+priv const CTYPE_PRINT: u32 = 0x4000
+priv const CTYPE_BLANK: u32 = 1
+priv const CTYPE_ALNUM: u32 = 8
+
+@inline
+priv fn lang_class(l: Lang, c: u8) -> u32 {
+    let t: [u8] = l.ctype.from(0)
+    let at: u64 = 2 * (c.to_u64() + 128)
+    if at + 2 > t.len { 0 } else { t[at].to_u32() | (t[at + 1].to_u32() << 8) }
+}
+
+@inline
+priv fn lang_upper(l: Lang, c: u8) -> u8 {
+    if !l.own_bytes { return key_to_upper(c) }
+    let t: [u8] = l.ctype.from(1)
+    let at: u64 = 4 * (c.to_u64() + 128)
+    if at < t.len { t[at] } else { c }
+}
+
+/// The language that the four data parts describe.
+priv fn lang_new(ctype: standin.Data, numeric: standin.Data, time: standin.Data, collate: standin.Data) -> Lang {
+    let l: Lang = lang_none()
+    l.order = standin.Order.new(collate)
+    l.hard = !collate.is_empty()
+    l.ctype = ctype
+    l.time = time
+    if !ctype.is_empty() {
+        l.utf8 = std.bytes.eq(ctype.text(14), b"UTF-8")
+        for i in 128..256 {
+            let c: u8 = i.to_u8()
+            if (lang_class(l, c) & (CTYPE_PRINT | CTYPE_BLANK | CTYPE_ALNUM)) != 0 { l.own_bytes = true }
+        }
+    }
+    if !numeric.is_empty() {
+        let point: [u8] = numeric.text(0)
+        let comma: [u8] = numeric.text(1)
+        if point.len > 0 { l.long_point = point }
+        if point.len == 1 { l.point = point[0] }
+        l.long_comma = comma.len > 1
+        if comma.len == 1 { l.comma = comma[0].to_i32() }
+    }
+    if !time.is_empty() {
+        let names: Vec<std.bytes.Bytes> = []
+        for i in 0..12 {
+            let n: std.bytes.Bytes = lang_month_name(l, i)
+            if !std.bytes.eq(n.view_of(), LANG_MONTHS[i]) { l.own_months = true }
+            names.push(move n)
+        }
+        // Insertion keeps it plain: twelve names, sorted by their bytes.
+        for i in 0..12 {
+            let k: u64 = i
+            while k > 0 && std.bytes.cmp(names[i].view_of(), names[l.months[k - 1].to_u64()].view_of()) is .Less {
+                l.months[k] = l.months[k - 1]
+                k -= 1
+            }
+            l.months[k] = i.to_u8()
+        }
+    }
+    l
+}
+
+priv const LANG_MONTHS: [str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+/// Where the short month names start in `LC_TIME`.
+priv const LANG_ABMON: u64 = 14
+
+@inline
+priv fn lang_blank(l: Lang, c: u8) -> bool {
+    if l.own_bytes { c == '\n' || (lang_class(l, c) & CTYPE_BLANK) != 0 } else { key_is_blank(c) }
+}
+
+/// Month `i`'s short name as `sort` keeps it: no blanks, upper case.
+priv fn lang_month_name(l: Lang, i: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in l.time.text(LANG_ABMON + i) {
+        if !(lang_blank(l, c) && c != '\n') { out.push_byte(lang_upper(l, c)) }
+    }
+    out
+}
+
+/// The month `s` starts with (1 to 12, or 0) and where its name ends. GNU looks it up in the sorted
+/// names by halves, which decides between names that start alike.
+priv fn lang_month(l: Lang, s: [u8]) -> (u8, u64) {
+    let start: u64 = 0
+    while start < s.len && lang_blank(l, s[start]) { start += 1 }
+    let lo: u64 = 0
+    let hi: u64 = 12
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let i: u64 = l.months[mid].to_u64()
+        let at: u64 = start
+        let side: std.Ordering = .Equal
+        for c in l.time.text(LANG_ABMON + i) {
+            if lang_blank(l, c) && c != '\n' { continue }
+            let mine: u8 = if at < s.len { lang_upper(l, s[at]) } else { 0 }
+            side = mine.cmp(lang_upper(l, c))
+            if !(side is .Equal) { break }
+            at += 1
+        }
+        match side { .Equal => return ((i + 1).to_u8(), at), .Less => { hi = mid }, .Greater => { lo = mid + 1 } }
+    }
+    (0, start)
+}
+
+/// Marks every key the language changes.
+priv fn lang_apply(l: Lang, mut opts: Options) {
+    lang_mark(l, mut opts.global)
+    for key in mut opts.keys { lang_mark(l, mut key.flags) }
+}
+
+priv fn lang_mark(l: Lang, mut f: KeyFlags) {
+    let mods: bool = l.own_bytes && types_has_text_mods(f)
+    let differs: bool = match f.mode {
+        .Byte => !l.order.is_bytes() || mods,
+        .Numeric | .HumanNumeric => l.comma >= 0 || l.point != '.' || l.own_bytes,
+        .GeneralNumeric => !std.bytes.eq(l.long_point, b"."),
+        .Month => l.own_months,
+        .Random => l.hard || l.salt is .Some(_) || mods,
+        .Version => mods,
+        .Language => false,
+    }
+    if differs { f.base = f.mode; f.mode = .Language }
+}
+
+/// Whether the C comparison reads `s` the same way: no mark in it that means something else here.
+@inline
+priv fn lang_number_plain(l: Lang, s: [u8]) -> bool {
+    !l.own_bytes && l.point == '.' && (l.comma < 0 || std.bytes.find_byte(s, 0, s.len, l.comma.to_u8()) == s.len)
+}
+
+/// Writes the number `s` starts with the way the C language writes it, and for `-h` its unit after it.
+priv fn lang_number(l: Lang, s: [u8], human: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len && lang_blank(l, s[i]) { i += 1 }
+    if i < s.len && s[i] == '-' { out.push_byte('-'); i += 1 }
+    let first: u64 = i
+    while i < s.len && (key_is_digit(s[i]) || s[i].to_i32() == l.comma) {
+        if key_is_digit(s[i]) { out.push_byte(s[i]) }
+        i += 1
+    }
+    if i < s.len && s[i] == l.point {
+        out.push_byte('.')
+        i += 1
+        while i < s.len && key_is_digit(s[i]) { out.push_byte(s[i]); i += 1 }
+    }
+    if human {
+        let (end, _) = lang_raw_number(l, s, first)
+        // `!` is no unit: it stops the C comparison from finding one further on.
+        out.push_byte(if end < s.len && CMP_UNIT_LUT[s[end].to_u64()] > 0 { s[end] } else { '!' })
+    }
+}
+
+/// GNU's `traverse_raw_number`: where the number at `from` ends, taking single commas between digits,
+/// and its largest digit (0: no number).
+priv fn lang_raw_number(l: Lang, s: [u8], from: u64) -> (u64, u8) {
+    let i: u64 = from
+    let top: u8 = 0
+    let comma: bool = false
+    while i < s.len && key_is_digit(s[i]) {
+        top = std.num.max(top, s[i])
+        i += 1
+        comma = i < s.len && s[i].to_i32() == l.comma
+        if comma { i += 1 }
+    }
+    if comma { return (i - 1, top) }
+    if i < s.len && s[i] == l.point {
+        i += 1
+        while i < s.len && key_is_digit(s[i]) { top = std.num.max(top, s[i]); i += 1 }
+    }
+    (i, top)
+}
+
+/// `s` with this language's decimal mark as a point, and any real point made to end the number.
+priv fn lang_float(l: Lang, s: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len {
+        if std.bytes.starts_with(s[i..s.len], l.long_point) { out.push_byte('.'); i += l.long_point.len; continue }
+        out.push_byte(if s[i] == '.' { 1 } else { s[i] })
+        i += 1
+    }
+}
+
+/// `-d`, `-i` and `-f` by this language's letters.
+priv fn lang_filter(l: Lang, s: [u8], f: KeyFlags, mut out: std.bytes.Bytes) {
+    for c in s {
+        let kept: bool = if !l.own_bytes { !key_ignored(c, f) }
+            else if f.dictionary { lang_blank(l, c) || (lang_class(l, c) & CTYPE_ALNUM) != 0 }
+            else if f.ignore_nonprinting { (lang_class(l, c) & CTYPE_PRINT) != 0 }
+            else { true }
+        if kept { out.push_byte(if f.ignore_case { lang_upper(l, c) } else { c }) }
+    }
+}
+
+/// What `-R` hashes: the text's sort key, so that texts the language finds equal stay together.
+priv fn lang_hashed(l: Lang, s: [u8], mut out: std.bytes.Bytes) {
+    if l.salt is .Some(b) { out.push_bytes(b) }
+    if !l.hard { out.push_bytes(s); return }
+    let i: u64 = 0
+    while i < s.len {
+        let e: u64 = std.bytes.find_byte(s, i, s.len, 0)
+        l.order.push_key(s[i..e], mut out)
+        out.push_byte(0)
+        i = e + 1
+    }
+}
+
+/// The text the comparison of a `Language` key works on, in the form the C comparison understands.
+priv fn lang_text(l: Lang, s: [u8], f: KeyFlags, mut out: std.bytes.Bytes) {
+    if f.base is .Random || f.base is .Byte || f.base is .Version || f.base is .Month {
+        if !types_has_text_mods(f) {
+            if f.base is .Random { lang_hashed(l, s, mut out) } else { out.push_bytes(s) }
+            return
+        }
+        if f.base is .Random {
+            let t: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+            lang_filter(l, s, f, mut t)
+            lang_hashed(l, t.view_of(), mut out)
+        } else { lang_filter(l, s, f, mut out) }
+        return
+    }
+    if f.ignore_case {
+        let t: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+        lang_filter(l, s, f, mut t)
+        lang_value(l, t.view_of(), f, mut out)
+    } else { lang_value(l, s, f, mut out) }
+}
+
+priv fn lang_value(l: Lang, s: [u8], f: KeyFlags, mut out: std.bytes.Bytes) {
+    if f.base is .GeneralNumeric { lang_float(l, s, mut out) } else { lang_number(l, s, f.base is .HumanNumeric, mut out) }
+}
+
+/// Compares two `Language` keys.
+priv fn lang_cmp(l: Lang, a: [u8], b: [u8], f: KeyFlags, seed: u64) -> std.Ordering {
+    let mods: bool = types_has_text_mods(f)
+    if f.base is .Byte && !mods { return l.order.cmp(a, b) }
+    if f.base is .Numeric && lang_number_plain(l, a) && lang_number_plain(l, b) { return cmp_numeric(a, b) }
+    if f.base is .HumanNumeric && lang_number_plain(l, a) && lang_number_plain(l, b) { return cmp_human_numeric(a, b, f.ignore_case) }
+    let x: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len + 1)
+    let y: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len + 1)
+    lang_text(l, a, f, mut x)
+    lang_text(l, b, f, mut y)
+    match f.base {
+        .Byte => l.order.cmp(x.view_of(), y.view_of()),
+        .Numeric => cmp_numeric(x.view_of(), y.view_of()),
+        .HumanNumeric => cmp_human_numeric(x.view_of(), y.view_of(), false),
+        .GeneralNumeric => cmp_general_numeric(x.view_of(), y.view_of()),
+        .Version => cmp_version(x.view_of(), y.view_of()),
+        .Month => { let (m, _) = lang_month(l, x.view_of()); let (n, _) = lang_month(l, y.view_of()); m.cmp(n) },
+        _ => {
+            let r: std.Ordering = if l.salt is .Some(_) { std.bytes.cmp(std.crypto.md5(x.view_of()), std.crypto.md5(y.view_of())) }
+                else { std.hash.wyhash(x.view_of(), seed).cmp(std.hash.wyhash(y.view_of(), seed)) }
+            if r is .Equal { std.bytes.cmp(x.view_of(), y.view_of()) } else { r }
+        },
+    }
+}
+
+/// The word a `Language` key is first sorted by: a smaller word proves an earlier place.
+priv fn lang_head(l: Lang, s: [u8], f: KeyFlags, seed: u64, mut buf: std.bytes.Bytes) -> u64 {
+    let mods: bool = types_has_text_mods(f)
+    if f.base is .Byte && !mods { return if l.order.is_bytes() { rdx_bytes(s) } else { l.order.head(s) } }
+    if f.base is .Numeric && lang_number_plain(l, s) { return rdx_number_fast(s) }
+    if f.base is .HumanNumeric && lang_number_plain(l, s) { return rdx_human_key(s, f.ignore_case) }
+    buf.clear()
+    lang_text(l, s, f, mut buf)
+    let t: [u8] = buf.view_of()
+    match f.base {
+        .Byte => if l.order.is_bytes() { rdx_bytes(t) } else { l.order.head(t) },
+        .Numeric => rdx_number_fast(t),
+        .HumanNumeric => rdx_human_key(t, false),
+        .GeneralNumeric => cmp_general_key(t).hi,
+        .Version => rdx_version(t, 0),
+        .Month => { let (m, _) = lang_month(l, t); m.to_u64() },
+        _ => if l.salt is .Some(_) { rdx_bytes(std.crypto.md5(t)) } else { std.hash.wyhash(t, seed) },
+    }
+}

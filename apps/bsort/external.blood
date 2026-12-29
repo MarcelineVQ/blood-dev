@@ -31,7 +31,9 @@ priv fn ext_buf_chunk_cap(cap: u64) -> u64 {
 /// and no closed reader can look open.
 priv enum ExtIn {
     Stdin,
-    File { fd: std.os.Fd },
+    File { fd: std.os.Fd, name: str },
+    /// `--compress-program -d`, reading one of our runs.
+    Unpacked { child: std.sys.ReadPipeChild, program: str },
 }
 
 priv struct RunReader {
@@ -73,35 +75,37 @@ priv fn sig_check(watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals 
 }
 
 /// Opens path read-only, or answers standard input, which the process owns.
-priv fn ext_open_input(path: std.path.OsPath) -> ExtIn needs { std.sys.Fs } fails { SortFault } {
+priv fn ext_open_input(path: std.path.OsPath, opts: Options) -> ExtIn needs { std.sys.Fs, std.sys.Process } fails { SortFault } {
     if path.is_dash() {
         return ExtIn.Stdin
     }
+    if opts.compress is .Some(program) && std.bytes.ends_with(path.view_of(), EXT_PACKED) { return ext_unpack(path, program.view_of())? }
     let shown: str = path.display_safe()
     let fd: std.os.Fd = try {
         std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?
     } catch {
         std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot read: $shown: $kind" }
     }
-    ExtIn.File { fd }
+    ExtIn.File { fd, name: io_shown(path) }
 }
 
 /// Spends one input: a descriptor this run opened is closed, standard input is left alone.
-priv fn ext_close_input(move src: ExtIn) needs { std.sys.Fs } {
+priv fn ext_close_input(move src: ExtIn) needs { std.sys.Fs, std.sys.Process } {
     match move src {
-        ExtIn.File { fd } => std.sys.close_quiet(move fd),
+        ExtIn.File { fd, .. } => std.sys.close_quiet(move fd),
+        ExtIn.Unpacked { child, .. } => { let _ = try child.close() },
         ExtIn.Stdin => (),
     }
 }
 
 /// Spends one reader's descriptor.
-priv fn ext_close_reader(move r: RunReader) needs { std.sys.Fs } {
+priv fn ext_close_reader(move r: RunReader) needs { std.sys.Fs, std.sys.Process } {
     let RunReader { src, .. } = r
     ext_close_input(move src)
 }
 
 /// Spends every descriptor still owned by readers.
-priv fn ext_close_readers(move readers: Vec<RunReader>) needs { std.sys.Fs } {
+priv fn ext_close_readers(move readers: Vec<RunReader>) needs { std.sys.Fs, std.sys.Process } {
     Vec.drain_with<RunReader>(move readers, |move r: RunReader| {
         ext_close_reader(move r)
     })
@@ -109,20 +113,38 @@ priv fn ext_close_readers(move readers: Vec<RunReader>) needs { std.sys.Fs } {
 
 /// Appends one read of an owned file descriptor onto into; 0 means end of file. The
 /// descriptor stays with the reader, so this only borrows it.
-priv fn ext_read_fd(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { SortFault } {
+priv fn ext_read_fd(fd: std.os.Fd, name: str, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { SortFault } {
     let got: u64 = try {
         std.sys.Fs.read_some(fd, mut into)?
     } catch {
-        _ => fail SortFault.Io { msg: "bsort: read failed" }
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: read failed: $name: ${kind.message()}" }
     }
     got
 }
 
 /// Appends one read of an input onto into; 0 means end of input.
-priv fn ext_read_input(src: ExtIn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+priv fn ext_read_input(mut src: ExtIn, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { SortFault } {
+    if src is .Unpacked { .. } {
+        // Reading changes the child, so it leaves its place for the time of the read. At its end it does not come back.
+        let taken: ExtIn = std.mem.replace(mut src, ExtIn.Stdin)
+        match move taken {
+            ExtIn.Unpacked { child, program } => {
+                let got: u64 = try { child.read_some(mut into)? } catch { std.sys.IoError { .. } => 0 }
+                if got == 0 {
+                    let ended = try child.close()
+                    if !(ended is .Ok(.Code(0))) { fail SortFault.Io { msg: "bsort: $program [-d] terminated abnormally" } }
+                    return 0
+                }
+                ext_close_input(std.mem.replace(mut src, ExtIn.Unpacked { child: move child, program }))
+                return got
+            },
+            other => ext_close_input(move other),
+        }
+    }
     match src {
         ExtIn.Stdin => ext_read_stdin(mut into)?,
-        ExtIn.File { fd } => ext_read_fd(fd, mut into)?,
+        ExtIn.File { fd, name } => ext_read_fd(fd, name, mut into)?,
+        ExtIn.Unpacked { .. } => 0,
     }
 }
 
@@ -131,7 +153,7 @@ priv fn ext_read_stdin(mut into: std.bytes.Bytes) -> u64 needs { std.sys.Stdio }
     let got: u64 = try {
         std.sys.Stdio.read_in(mut into)?
     } catch {
-        _ => fail SortFault.Io { msg: "bsort: read failed on standard input" }
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: read failed: -: ${kind.message()}" }
     }
     got
 }
@@ -139,7 +161,7 @@ priv fn ext_read_stdin(mut into: std.bytes.Bytes) -> u64 needs { std.sys.Stdio }
 /// Reuse the existing window until it runs dry. Move only a partial final
 /// record, at most once per refill, resuming the scan at the first new byte.
 /// A record wider than the window grows its own reader, not the whole tree.
-priv fn ext_advance(mut r: RunReader, slot: u64, delim: u8, plan: Primary, window: u64, watch: Option<std.sys.SignalWatcher>, mut filter_buf: std.bytes.Bytes) -> RunHead needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { SortFault } {
+priv fn ext_advance(mut r: RunReader, slot: u64, delim: u8, plan: Primary, window: u64, watch: Option<std.sys.SignalWatcher>, mut filter_buf: std.bytes.Bytes) -> RunHead needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } fails { SortFault } {
     r.lo = r.next
     let start = r.lo
     loop {
@@ -164,7 +186,7 @@ priv fn ext_advance(mut r: RunReader, slot: u64, delim: u8, plan: Primary, windo
             r.lo = 0
         }
         start = r.bytes.len()
-        let got = ext_read_input(r.src, mut r.bytes)?
+        let got = ext_read_input(mut r.src, mut r.bytes)?
         if got == 0 { r.eof = true }
     }
 }
@@ -210,7 +232,7 @@ priv fn ext_plain_loses(a: RunHead, b: RunHead, readers: [RunReader], reverse: b
 /// Cold refill path for plain-byte merge when no delimiter remains in `r.bytes[r.next..]`.
 @cold
 @overflow(wrap)
-priv fn ext_advance_plain_slow(mut r: RunReader, slot: u64, delim: u8, rev_mask: u64, window: u64, watch: Option<std.sys.SignalWatcher>) -> RunHead needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { SortFault } {
+priv fn ext_advance_plain_slow(mut r: RunReader, slot: u64, delim: u8, rev_mask: u64, window: u64, watch: Option<std.sys.SignalWatcher>) -> RunHead needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } fails { SortFault } {
     let init_end: u64 = r.bytes.len()
     if r.next > init_end { r.next = init_end }
     r.lo = r.next
@@ -237,7 +259,7 @@ priv fn ext_advance_plain_slow(mut r: RunReader, slot: u64, delim: u8, rev_mask:
             r.lo = 0u64
         }
         start = r.bytes.len()
-        let got: u64 = ext_read_input(r.src, mut r.bytes)?
+        let got: u64 = ext_read_input(mut r.src, mut r.bytes)?
         if got == 0u64 { r.eof = true }
     }
 }
@@ -245,7 +267,7 @@ priv fn ext_advance_plain_slow(mut r: RunReader, slot: u64, delim: u8, rev_mask:
 /// Power-of-two loser-tree merge for `2..=64` pre-primed plain-byte inputs with inline SIMD
 /// scanning and 32-byte wild-copy output buffering.
 @overflow(wrap)
-priv fn ext_merge_plain_loop(mut readers: Vec<RunReader>, heads: [RunHead], k: u64, opts: Options, window: u64, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { SortFault } {
+priv fn ext_merge_plain_loop(mut readers: Vec<RunReader>, heads: [RunHead], k: u64, opts: Options, window: u64, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } fails { SortFault } {
     if k < 2u64 || k > 64u64 || k > readers.len_linear() || heads.len() < k { return }
     let delim: u8 = types_delim(opts)
     let reverse: bool = opts.global.reverse
@@ -497,7 +519,7 @@ priv fn ext_read_window(opts: Options, k: u64) -> u64 {
 /// Leaves are `k..2*k`; each internal node caches the winner of its
 /// children. Replaying only the winner's path needs one comparison per
 /// level and handles non-power-of-two batches without padding.
-priv fn ext_merge_paths(paths: [std.path.OsPath], opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+priv fn ext_merge_paths(paths: [std.path.OsPath], opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc } fails { SortFault } {
     let k = paths.len
     if k == 0 { return }
     let plan = rdx_primary(opts)
@@ -519,7 +541,7 @@ priv fn ext_merge_paths(paths: [std.path.OsPath], opts: Options, mut sink: OutSi
                 }
                 seen_stdin = true
             }
-            readers.push_linear(RunReader { src: ext_open_input(paths[i])?, bytes: std.bytes.Bytes.with_capacity(window) })
+            readers.push_linear(RunReader { src: ext_open_input(paths[i], opts)?, bytes: std.bytes.Bytes.with_capacity(window) })
             heads[i] = ext_advance_plain_slow(mut readers[i], i, delim, rev_mask, window, watch)?
         }
         ext_merge_plain_loop(mut readers, heads, k, opts, window, mut sink, watch)?
@@ -537,7 +559,7 @@ priv fn ext_merge_paths(paths: [std.path.OsPath], opts: Options, mut sink: OutSi
             }
             seen_stdin = true
         }
-        readers.push_linear(RunReader { src: ext_open_input(paths[i])?, bytes: std.bytes.Bytes.with_capacity(window) })
+        readers.push_linear(RunReader { src: ext_open_input(paths[i], opts)?, bytes: std.bytes.Bytes.with_capacity(window) })
         tree[k + i] = ext_advance(mut readers[i], i, delim, plan, window, watch, mut filter_buf)?
     }
     let parent = k
@@ -608,14 +630,11 @@ priv fn ext_remove_files(temps: TempSet) needs { std.sys.Fs } {
 @overflow(wrap)
 priv fn ext_temp(opts: Options, mut temps: TempSet) -> (std.path.OsPath, OutSink) needs { std.sys.Fs } fails { SortFault } {
     let d = opts.temp_dirs.len()
-    let name: std.path.OsPath = if d == 0 {
-        std.os.temp_name_bytes_in(std.path.host_flavor(), temps.fallback.view_of(), b"bsort", temps.pid, temps.nonce)
-    } else {
-        std.os.temp_name_bytes_in(std.path.host_flavor(), opts.temp_dirs[temps.next_dir].view_of(), b"bsort", temps.pid, temps.nonce)
-    }
+    let dir: std.path.OsPath = if d == 0 { temps.fallback.clone() } else { opts.temp_dirs[temps.next_dir].clone() }
+    let name: std.path.OsPath = std.os.temp_name_bytes_in(std.path.host_flavor(), dir.view_of(), b"bsort", temps.pid, temps.nonce)
     temps.nonce += 1
     if d > 0 { temps.next_dir = (temps.next_dir + 1) % d }
-    let out = io_sink_temp(name)?
+    let out = io_sink_temp(name, dir)?
     temps.names.push(name.clone())
     (name, out)
 }
@@ -639,14 +658,62 @@ priv fn ext_emit_chunk(data: [u8], opts: Options, workers: u64, work_cap: u64, m
     eng_emit_sorted(data, run, opts, mut sink)?
 }
 
-priv fn ext_write_run(data: [u8], opts: Options, workers: u64, work_cap: u64, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+/// Ends the name of a run that went through `--compress-program`.
+priv const EXT_PACKED: [u8] = b".bsort-packed"
+
+/// Closes a finished run and, with `--compress-program`, packs it. Its path is the last of `temps.names`.
+// ponytail: the run is on the disk unpacked until it is packed; pipe the sink through the program if that room ever matters.
+priv fn ext_finish_temp(move out: OutSink, path: std.path.OsPath, opts: Options, mut temps: TempSet) -> std.path.OsPath needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { SortFault } {
+    io_sink_finish(move out)?
+    let .Some(program) = opts.compress else { return path.clone() }
+    let name: std.bytes.Bytes = standin.bytes_of(path.view_of())
+    name.push_bytes(EXT_PACKED)
+    let packed: std.path.OsPath = std.path.OsPath.from_bytes(name.view_of())
+    let shown: str = std.text.from_utf8_lossy(standin.quoteaf(program.view_of(), true).view_of())
+    let inherit: std.sys.SpawnOptions = ext_inherit()
+    let cmd: std.sys.RawCommand = ext_shell(b"command -v \"$0\" >/dev/null || exit 127; umask 077; exec \"$0\" <\"$1\" >\"$2\"", [program.view_of(), path.view_of(), name.view_of()])
+    let code: i64 = match try std.sys.run_raw_inherit(cmd, inherit) { .Ok(.Code(c)) => c.to_i64(), .Ok(_) => 1, .Err(_) => 127 }
+    if code == 127 {
+        std.sys.Stdio.eprintln("bsort: could not run compress program $shown: No such file or directory")
+        return path.clone()
+    }
+    temps.names.push(packed.clone())
+    if code != 0 { fail SortFault.Io { msg: "bsort: $shown [-d] terminated abnormally" } }
+    let _ = try std.sys.Fs.remove_os(path)
+    let last: u64 = temps.names.len() - 1
+    temps.names.truncate(last - 1)
+    temps.names.push(packed.clone())
+    packed
+}
+
+priv fn ext_inherit() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+}
+
+/// `sh` running `script` with `words` as `$0`, `$1` and so on: it connects files to a program's input and output.
+priv fn ext_shell(script: [u8], words: [[u8]]) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = [standin.bytes_of("/bin/sh"), standin.bytes_of("-c"), standin.bytes_of(script)]
+    for w in words { argv.push(standin.bytes_of(w)) }
+    std.sys.RawCommand.new(move argv)
+}
+
+priv fn ext_unpack(path: std.path.OsPath, program: [u8]) -> ExtIn needs { std.sys.Process } fails { SortFault } {
+    let shown: str = std.text.from_utf8_lossy(standin.quoteaf(program, true).view_of())
+    let cmd: std.sys.RawCommand = ext_shell(b"exec \"$0\" -d <\"$1\"", [program, path.view_of()])
+    let child: std.sys.ReadPipeChild = try { std.sys.spawn_stdout_raw(cmd, ext_inherit())? } catch {
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: could not run compress program $shown -d: ${kind.message()}" },
+    }
+    ExtIn.Unpacked { child, program: shown }
+}
+
+priv fn ext_write_run(data: [u8], opts: Options, workers: u64, work_cap: u64, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     sig_check(watch)?
-    let (_, out) = ext_temp(opts, mut temps)?
+    let (path, out) = ext_temp(opts, mut temps)?
     {
         errdefer io_sink_close_quiet(move out)
         ext_emit_chunk(data, opts, workers, work_cap, mut out)?
     }
-    io_sink_finish(move out)?
+    let _ = ext_finish_temp(move out, path, opts, mut temps)?
     sig_check(watch)?
     ext_compact(opts, mut temps, watch)?
 }
@@ -655,7 +722,7 @@ priv fn ext_write_run(data: [u8], opts: Options, workers: u64, work_cap: u64, mu
 /// ordinary queue is full, carry adjacent equal-height groups like digits
 /// in base `batch`. A run is copied at most once per level and cannot
 /// overtake an older run with the same key.
-priv fn ext_compact(opts: Options, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+priv fn ext_compact(opts: Options, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc } fails { SortFault } {
     let batch = opts.batch_size
     let height: u64 = 0
     temps.levels.push(height)
@@ -672,7 +739,7 @@ priv fn ext_compact(opts: Options, mut temps: TempSet, watch: Option<std.sys.Sig
             errdefer io_sink_close_quiet(move out)
             ext_merge_paths(temps.names.view_of()[start..n], opts, mut out, watch)?
         }
-        io_sink_finish(move out)?
+        path = ext_finish_temp(move out, path, opts, mut temps)?
         for i in start..n {
             try {
                 std.sys.Fs.remove_os(temps.names[i])?
@@ -692,7 +759,7 @@ priv fn ext_compact(opts: Options, mut temps: TempSet, watch: Option<std.sys.Sig
 /// fan-in of 16, merge the first two once, not all 17 twice. All batches
 /// consume contiguous inputs, preserving original order across equal keys.
 /// Only the prefix `owned` contains our own temporaries; `-m` files never do.
-priv fn ext_merge_queue(move queue: Vec<std.path.OsPath>, opts: Options, mut temps: TempSet, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+priv fn ext_merge_queue(move queue: Vec<std.path.OsPath>, opts: Options, mut temps: TempSet, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc } fails { SortFault } {
     let batch = opts.batch_size
     let list = move queue
     let owned: u64 = if opts.merge { 0 } else { list.len() }
@@ -713,8 +780,7 @@ priv fn ext_merge_queue(move queue: Vec<std.path.OsPath>, opts: Options, mut tem
                     errdefer io_sink_close_quiet(move out)
                     ext_merge_paths(paths[at..at + take], opts, mut out, watch)?
                 }
-                io_sink_finish(move out)?
-                next.push(path)
+                next.push(ext_finish_temp(move out, path, opts, mut temps)?)
                 owned += 1
                 for i in at..at + take {
                     if i < prev_owned {
@@ -735,7 +801,7 @@ priv fn ext_merge_queue(move queue: Vec<std.path.OsPath>, opts: Options, mut tem
     ext_merge_paths(list.view_of(), opts, mut sink, watch)?
 }
 
-priv fn ext_merge_files(opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc } fails { SortFault } {
+priv fn ext_merge_files(opts: Options, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc } fails { SortFault } {
     let temps = ext_temp_set(opts)
     defer { ext_remove_files(temps) }
     let queue: Vec<std.path.OsPath> = if opts.files.len() == 0 { [std.path.OsPath.from_str("-")] } else { opts.files.clone() }
@@ -816,7 +882,7 @@ priv fn ext_fit(src: [u8], left: u64, limits: RunLimits) -> (u64, u64) {
 /// Only complete records are eligible to spill. If the entire window
 /// holds one unfinished record, scan only new bytes until its terminator;
 /// never repeatedly rescan a long line, and release its excess capacity.
-priv fn ext_feed(src: [u8], opts: Options, limits: RunLimits, mut chunk: RunWindow, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+priv fn ext_feed(src: [u8], opts: Options, limits: RunLimits, mut chunk: RunWindow, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     let at: u64 = 0
     while at < src.len {
         if chunk.used < limits.work {
@@ -855,13 +921,13 @@ priv fn ext_feed(src: [u8], opts: Options, limits: RunLimits, mut chunk: RunWind
 /// input. Read into a separate fixed-size buffer: `Fs.read_some` can fill
 /// *all* spare capacity, even in a buffer grown for a previous long line.
 /// The buffer is owned by the caller so every input file reuses one allocation.
-priv fn ext_stream_file(move src: ExtIn, opts: Options, mut limits: RunLimits, mut probed: bool, mut chunk: RunWindow, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>, mut read_buf: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+priv fn ext_stream_file(move src: ExtIn, opts: Options, mut limits: RunLimits, mut probed: bool, mut chunk: RunWindow, mut temps: TempSet, watch: Option<std.sys.SignalWatcher>, mut read_buf: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
     defer ext_close_input(move src)
     let terminated = true
     loop {
         sig_check(watch)?
         read_buf.clear()
-        let got = ext_read_input(src, mut read_buf)?
+        let got = ext_read_input(mut src, mut read_buf)?
         if got == 0 { break }
         terminated = read_buf.byte(got - 1) == limits.delim
         let worst_add = got.saturating_add(1).saturating_mul(limits.per_line + 1)
@@ -881,7 +947,7 @@ priv fn ext_stream_file(move src: ExtIn, opts: Options, mut limits: RunLimits, m
 /// opening the tournament's input readers. When `cap_hint` is `.None`, host
 /// memory is probed lazily before a run's worst-case charged work exceeds
 /// `EXT_PAR_SPILL_MIN` so short streams skip `/proc/meminfo` and `sysctl`.
-priv fn ext_sort_external(opts: Options, cap_hint: Option<u64>, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+priv fn ext_sort_external(opts: Options, cap_hint: Option<u64>, mut sink: OutSink, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
     sig_check(watch)?
     let limits = ext_limits(opts, ext_buf_chunk_cap(cap_hint ?? EXT_BASE_CHUNK))
     let probed = cap_hint is .Some(_) || limits.work <= EXT_PAR_SPILL_MIN
@@ -894,9 +960,9 @@ priv fn ext_sort_external(opts: Options, cap_hint: Option<u64>, mut sink: OutSin
         let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(EXT_WINDOW)
         for i in 0..count {
             let src: ExtIn = if opts.files.len() == 0 {
-                ext_open_input(std.path.OsPath.from_str("-"))?
+                ext_open_input(std.path.OsPath.from_str("-"), opts)?
             } else {
-                ext_open_input(opts.files[i])?
+                ext_open_input(opts.files[i], opts)?
             }
             ext_stream_file(move src, opts, mut limits, mut probed, mut chunk, mut temps, watch, mut read_buf)?
         }

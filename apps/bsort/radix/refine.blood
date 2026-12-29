@@ -167,7 +167,7 @@ priv fn rdx_refine_after_key(data: [u8], mut rows: [LineRec], mut tmp: [LineRec]
                 let off: u64 = r.off.to_u64()
                 let len: u64 = r.len.to_u64()
                 let s = rdx_span(data[off..off + len], next)
-                let k: u64 = rdx_pack(s, next.spec.flags, next.seed, 0u64, mut filter_buf)
+                let k: u64 = rdx_pack(s, next.spec.flags, next.seed, next.lang, 0u64, mut filter_buf)
                 rows[i].key = k
                 if k < min_k { min_k = k }
                 if k > max_k { max_k = k }
@@ -190,9 +190,11 @@ priv fn rdx_refine_after_key(data: [u8], mut rows: [LineRec], mut tmp: [LineRec]
         return
     }
     if opts.stable || opts.unique || plan.plain { return }
-    if opts.collate {
+    if !opts.lang.order.is_bytes() {
         std.slice.sort_unstable_by(mut rows, |a: LineRec, b: LineRec| -> Ordering {
-            cmp_lines_last(rdx_line(data, a), rdx_line(data, b), opts)
+            // Different lines can be equal in a language's order; those keep their places.
+            let r: Ordering = cmp_lines_last(rdx_line(data, a), rdx_line(data, b), opts)
+            if r is .Equal { a.off.cmp(b.off) } else { r }
         })
         return
     }

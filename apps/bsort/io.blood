@@ -19,6 +19,10 @@ priv enum Destination {
 priv struct OutSink {
     priv buf: std.bytes.Bytes,
     priv dest: Destination,
+    /// What messages call it.
+    priv name: str = "'standard output'",
+    /// One of our own runs: failing to write it is not also an error of the output.
+    priv temp: bool = false,
 }
 
 priv fn io_new_sink(move dest: Destination) -> OutSink {
@@ -43,6 +47,8 @@ priv fn io_stream_sink(path: Option<std.path.OsPath>) -> OutSink {
     }
 }
 
+priv fn io_shown(path: std.path.OsPath) -> str { std.text.from_utf8_lossy(standin.quotef(path.view_of(), true).view_of()) }
+
 priv fn io_open_output(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails { SortFault } {
     let shown: str = path.display_safe()
     try {
@@ -57,14 +63,16 @@ priv fn io_sink_file_os(path: std.path.OsPath) -> OutSink needs { std.sys.Fs } f
     io_sink_fd(move opened)
 }
 
-priv fn io_sink_temp(path: std.path.OsPath) -> OutSink needs { std.sys.Fs } fails { SortFault } {
-    let shown: str = path.display_safe()
+priv fn io_sink_temp(path: std.path.OsPath, dir: std.path.OsPath) -> OutSink needs { std.sys.Fs } fails { SortFault } {
     let fd = try {
         std.sys.Fs.open_mode_os(path, .CreateNew, 384u32)?
     } catch {
-        std.sys.IoError { .. } => fail SortFault.Io { msg: "bsort: cannot create temporary file $shown" },
+        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot create temporary file in ${std.text.from_utf8_lossy(standin.quoteaf(dir.view_of(), true).view_of())}: ${kind.message()}" },
     }
-    io_sink_fd(move fd)
+    let sink = io_sink_fd(move fd)
+    sink.name = io_shown(path)
+    sink.temp = true
+    sink
 }
 
 priv fn io_sink_fd(move opened: std.os.Fd) -> OutSink {
@@ -73,27 +81,32 @@ priv fn io_sink_fd(move opened: std.os.Fd) -> OutSink {
 
 /// The OS entry point handles a downstream reader leaving after all
 /// deferred cleanup has run. Other write errors are always fatal.
+priv fn io_write_fault(name: str, kind: std.sys.IoKind, len: u64, last: bool = true) -> SortFault {
+    // GNU writes through a buffer of a page: what fits in it fails only when that is emptied at the end.
+    SortFault.Io { msg: "bsort: ${if len > 4096 { "write failed" } else { "fflush failed" }}: $name: ${kind.message()}${if last { "\nbsort: write error" } else { "" }}" }
+}
+
 priv fn io_emit_stdout(data: [u8]) needs { std.sys.Stdio } fails { SortFault } {
     let ok = try { std.sys.Stdio.write_out_or_broken_pipe(data)? } catch {
-        std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot write to standard output ($kind)" },
+        std.sys.IoError { kind, .. } => fail io_write_fault("'standard output'", kind, data.len),
     }
     if !ok { fail SortFault.BrokenPipe }
 }
 
 /// Writes `data` through a descriptor the sink keeps open.
-priv fn io_emit_file(fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { SortFault } {
+priv fn io_emit_file(fd: std.os.Fd, data: [u8], name: str, last: bool) needs { std.sys.Fs } fails { SortFault } {
     let result = try std.sys.Fs.write_all(fd, data)
     if result is .Err(e) {
         let kind = e.kind
         if kind is .BrokenPipe { fail SortFault.BrokenPipe }
-        fail SortFault.Io { msg: "bsort: cannot write output ($kind)" }
+        fail io_write_fault(name, kind, data.len, last)
     }
 }
 
 priv fn io_emit(sink: OutSink, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
     match sink.dest {
         .Stdout => io_emit_stdout(data)?,
-        .Open { fd } => io_emit_file(fd, data)?,
+        .Open { fd } => io_emit_file(fd, data, sink.name, !sink.temp)?,
         .Pending { .. } => fail SortFault.Io { msg: "bsort: output is not open" },
     }
 }
@@ -112,12 +125,14 @@ priv fn io_sink_preallocate(mut sink: OutSink, total: u64) needs { std.sys.Fs, s
 priv fn io_sink_flush(mut sink: OutSink) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
     if sink.dest is .Pending(path) {
         let fd = io_open_output(path)?
+        let shown: str = io_shown(path)
         let prev: Destination = move sink.dest
         match move prev {
             .Stdout | .Pending { .. } => (),
             .Open { fd: old } => std.sys.close_quiet(move old),
         }
         sink.dest = .Open { fd }
+        sink.name = shown
     }
     if sink.buf.len() == 0 { return }
     io_emit(sink, sink.buf.view_of())?
@@ -322,11 +337,10 @@ priv fn io_read_files(files: Vec<std.path.OsPath>, delim: u8, total: u64) -> std
     let buf = std.bytes.Bytes.with_capacity(total + files.len())
     for name in files {
         let before = buf.len()
-        let shown: str = name.display_safe()
         try {
             std.sys.Fs.read_into_os(name, mut buf)?
         } catch {
-            std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: cannot read: $shown: $kind" },
+            std.sys.IoError { kind, .. } => fail SortFault.Io { msg: "bsort: read failed: ${io_shown(name)}: ${kind.message()}" },
         }
         if buf.len() > before && buf.byte(buf.len() - 1) != delim {
             buf.push_byte(delim)

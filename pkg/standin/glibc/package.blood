@@ -6,5 +6,5 @@ Package {
     caps: []
     test_caps: [.Env, .Clock, .Fs]
     test_deps: [Dep { name: "standin", caps: [.Env, .Clock, .Fs] }, Dep { name: "verify" }]
-    ffi: Ffi { symbols: ["setlocale", "fnmatch", "wcwidth", "strcoll"] }
+    ffi: Ffi { symbols: ["setlocale", "fnmatch", "wcwidth", "strcoll", "strxfrm"] }
 }

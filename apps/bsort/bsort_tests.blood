@@ -44,13 +44,13 @@ priv fn budget_version_filtered(a: [u8], b: [u8], flags: KeyFlags) -> std.Orderi
 
 /// Guards the `.Version` arm of `rdx_pack` when reusing a caller-allocated scratch buffer.
 @budget(max_heap_allocs: 0)
-priv fn budget_rdx_version(s: [u8], flags: KeyFlags, mut scratch: std.bytes.Bytes) -> u64 { rdx_pack(s, flags, 0, 0, mut scratch) }
+priv fn budget_rdx_version(s: [u8], flags: KeyFlags, mut scratch: std.bytes.Bytes) -> u64 { rdx_pack(s, flags, 0, lang_none(), 0, mut scratch) }
 
 /// Guards the `.Random` arm of `rdx_pack` with an isolated zero-capacity scratch buffer.
 @budget(max_heap_allocs: 0)
 priv fn budget_rdx_random(s: [u8], flags: KeyFlags, seed: u64) -> u64 {
     let scratch = std.bytes.Bytes.new()
-    rdx_pack(s, flags, seed, 0, mut scratch)
+    rdx_pack(s, flags, seed, lang_none(), 0, mut scratch)
 }
 
 @budget(max_heap_allocs: 0)
@@ -108,9 +108,10 @@ priv fn cli_parse_args(
     words: Vec<str>,
     seed: u64,
     limits: CliContext,
-) -> Options fails { SortFault } {
+) -> Options from {} fails { SortFault } {
     let raw = cli_raw_of_words(words.view_of())
-    cli_parse_raw_args(prog, raw.view_of(), seed, limits)?
+    let o: Options = cli_parse_raw_args(prog, raw.view_of(), seed, limits)?
+    Options { lang: lang_none(), prog_name: o.prog_name.clone(), global: o.global, keys: o.keys.clone(), sep: o.sep, unique: o.unique, stable: o.stable, check: o.check, merge: o.merge, zero_terminated: o.zero_terminated, output_path: o.output_path.clone(), buffer_size: o.buffer_size, temp_dirs: o.temp_dirs.clone(), parallel: o.parallel, batch_size: o.batch_size, random_seed: o.random_seed, files: o.files.clone(), action: o.action }
 }
 
 priv fn cli_raw_of_words(words: [str]) -> Vec<std.bytes.Bytes> {
@@ -357,7 +358,7 @@ priv fn capture_check(data: [u8], opts: Options) -> (u8, str) needs { std.os.Lib
     }
 }
 
-priv fn capture_ext(op: ExtOp, opts: Options) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
+priv fn capture_ext(op: ExtOp, opts: Options) -> (Vec<u8>, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { SortFault } {
     provide { std.sys.Signals.Test, FallbackDarwinHostMem, std.sys.Stdio.Capture } {
         let watch: Option<std.sys.SignalWatcher> = .None
         defer { sig_close_quiet(move watch) }
@@ -871,7 +872,7 @@ test "default merge batch size caps at descriptor limit and fails below two" {
     }
     assert cli_parse_args("bsort", ["--help"], 7, CliContext { max_batch: 0 })?.action is .Help
     assert cli_parse_args("bsort", ["--version"], 7, CliContext { max_batch: 0 })?.action is .Version
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-lowfd")?
         defer td.close_quiet()
         let tmpdir = make_tmp_sub(td, "tmp")?
@@ -2574,7 +2575,7 @@ test "signal watcher exit codes, interruption propagation, deferred temp removal
 }
 
 test "external merge plain loser-tree and reader guards handle dead heads, 0xFF, and invalid bounds" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Signals.Test } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.sys.Signals.Test } {
         let dead = ext_head_dead()
         let ff_live = run_head(std.u64.MAX, 0)
         let empty_rs: Vec<RunReader> = []
@@ -2912,7 +2913,7 @@ priv fn pick_valid_flags(mut t: std.Tape) -> KeyFlags {
 priv fn push_rand_line(mode: SortMode, delim: u8, alpha: CheckAlphabet, mut t: std.Tape, mut out: std.bytes.Bytes) {
     if t.pick(4) == 0 { for _ in 0..(1 + t.pick(3)) { out.push_byte(if t.bool() { ' ' } else { '\t' }) } }
     match mode {
-        .Byte | .Random | .Collate => {
+        .Byte | .Random | .Language => {
             if t.pick(3) == 0 { out.push_str("shared_pfx_") }
             let tier = t.pick(4)
             let ln = if tier == 0 { t.pick(8) } else if tier == 1 { 8 + t.pick(8) } else if tier == 2 { 16 + t.pick(16) } else { 32 + t.pick(16) }
@@ -3122,7 +3123,7 @@ test "seeded comparators satisfy preorder axioms and check agrees with the first
 test "seeded k-way merge matches sorting the concatenation across flags and delimiters" (seed: u64) {
     let t = std.tape.fresh(seed)
     let modes: [SortMode; 4] = [.Byte, .Numeric, .Month, .Version]
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-smerge")?
         defer td.close_quiet()
         let tmpdir = make_tmp_sub(td, "tmp")?
@@ -3166,7 +3167,7 @@ test "seeded external spill matches in-memory radix sort across -z, CRLF, and un
     let t = std.tape.fresh(seed)
     let modes: [SortMode; 4] = [.Byte, .Numeric, .Version, .Random]
     let bufs: [u64; 3] = [256, 512, 1024]
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let td = std.r#test.TempDir.with_prefix("bsort-sspill")?
         defer td.close_quiet()
         let tmpdir = make_tmp_sub(td, "tmp")?

@@ -29,7 +29,7 @@ priv fn rdx_uniform(data: [u8], rows: [LineRec], plan: Primary) -> bool {
     let first = rdx_span(rdx_line(data, rows[0]), plan)
     for i in 1..rows.len {
         let s = rdx_span(rdx_line(data, rows[i]), plan)
-        if !std.bytes.eq(first, s) && !(cmp_single_key_slices(first, s, plan.spec.flags, plan.seed) is .Equal) {
+        if !std.bytes.eq(first, s) && !(cmp_single_key_slices(first, s, plan.spec.flags, plan.seed, plan.lang) is .Equal) {
             return false
         }
     }

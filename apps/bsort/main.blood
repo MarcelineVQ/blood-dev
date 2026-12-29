@@ -28,23 +28,14 @@ pub fn main() -> u8 {
     } {
         provide { SystemDarwinHostMem } {
             let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
-            let as_sort: Option<bool> = .None
-            if standin.called("sort") {
-                as_sort = try { provide { StdinSys, std.os.FdAtSys } { main_stands_in(raw_args.view_of())? } } catch {
-                    StdinLost { kind } => {
-                        std.sys.Stdio.eprintln("sort: cannot keep standard input: $kind")
-                        return main_EXIT_FAULT
-                    },
-                }
-                if as_sort is .None { provide { std.sys.ProcSys } { standin.hand_over("sort", raw_args.view_of()) } }
-            }
+            let as_sort: bool = standin.called("sort")
             let guard: Option<std.sys.SigpipeGuard> = try {
                 .Some(std.sys.ignore_sigpipe_scoped()?)
             } catch {
                 std.os.Errno { .. } => .None,
             }
-            let (code, caught) = if as_sort is .Some(collate) {
-                provide { standin.Named } { exec_raw_with_prog_status("sort", raw_args.view_of(), collate) }
+            let (code, caught) = if as_sort {
+                provide { standin.Named } { exec_raw_with_prog_status("sort", raw_args.view_of(), true) }
             } else { exec_raw_with_prog_status(CLI_PROG, raw_args.view_of()) }
             let broken_pipe: bool = false
             if caught is .Some(number) {
@@ -66,101 +57,6 @@ pub fn main() -> u8 {
             code
         }
     }
-}
-
-priv extern service StdinSys {
-    @target(os: "linux") fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
-    @target(os: "linux") fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2";
-}
-
-/// Standard input was partly read and could not be put back, so neither program can sort all of it.
-priv struct StdinLost { priv kind: std.sys.IoKind }
-
-/// For a `sort` command line this program answers exactly as GNU `sort` does, whether text is in
-/// US English order; `None` hands the line over. Outside the C locale that depends on the input:
-/// only ASCII has a built-in order, and `1,000` is one number to `-n`. So the input is read through
-/// first, and standard input is left where either program can read it from the start.
-priv fn main_stands_in(raw: [std.bytes.Bytes]) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, StdinSys, std.os.FdAtSys } fails { StdinLost } {
-    if !std.os.linux() { return .None }
-    for category in ["LC_COLLATE", "LC_NUMERIC", "LC_CTYPE"] {
-        let l: str = standin.locale(category)
-        if !standin.is_c(l) && !standin.is_en(l) { return .None }
-    }
-    let collate: bool = !standin.is_c(standin.locale("LC_COLLATE"))
-    let opts: Options = try { cli_parse_raw_args("sort", raw, 0, CliContext {})? } catch { _ => return .None }
-    if !(opts.action is .Run) || !(opts.check is .None) || opts.merge { return .None }
-    let flags: Vec<KeyFlags> = [opts.global]
-    for k in opts.keys { flags.push(k.flags) }
-    let grouped: bool = false
-    for f in flags {
-        if f.mode is .Random || (collate && types_has_text_mods(f)) { return .None }
-        if f.mode is .Numeric | .HumanNumeric { grouped = true }
-    }
-    if standin.is_c(standin.locale("LC_NUMERIC")) || opts.sep == .Some(',') { grouped = false }
-    // A missing file or a folder: the system's own words for it.
-    for path in opts.files {
-        if !path.is_dash() && !(io_stat_follow_os(path) is .Present(st) && !(st.kind is .Dir)) { return .None }
-    }
-    if !collate && !grouped { return .Some(false) }
-    let ok: bool = try {
-        let stdin_seen: bool = false
-        let clean: bool = true
-        if opts.files.len() == 0 { clean = main_scan_stdin(collate, grouped)? }
-        for path in opts.files {
-            if path.is_dash() {
-                if stdin_seen { return .None }
-                stdin_seen = true
-                if !main_scan_stdin(collate, grouped)? { clean = false }
-            } else if clean {
-                let st = std.sys.Fs.stat_follow_os(path)?
-                if !(st.kind is .File) { clean = false; continue }
-                let fd = std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?
-                defer std.sys.close_quiet(move fd)
-                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(main_COPY_CHUNK)
-                while clean && std.sys.Fs.read_some(fd, mut buf)? > 0 {
-                    clean = main_plain_text(buf.view_of(), collate, grouped)
-                    buf.clear()
-                }
-            }
-        }
-        clean
-    } catch { std.sys.IoError { .. } => false, _ => ? }
-    if ok { .Some(collate) } else { .None }
-}
-
-/// Whether `data` holds nothing whose order or value only the system's `sort` knows.
-priv fn main_plain_text(data: [u8], collate: bool, grouped: bool) -> bool {
-    (!collate || (std.bytes.is_ascii(data) && std.bytes.find_byte(data, 0, data.len, 0) == data.len))
-        && (!grouped || std.bytes.find_byte(data, 0, data.len, ',') == data.len)
-}
-
-/// Reads standard input through and leaves it rewound: a file is sought back, and a pipe is replaced
-/// by an in-memory copy of what it held.
-// ponytail: that copy costs memory the size of the input, on top of the sort's own.
-priv fn main_scan_stdin(collate: bool, grouped: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, StdinSys, std.os.FdAtSys } fails { StdinLost } {
-    try { main_copy_stdin(collate, grouped)? } catch {
-        std.sys.IoError { kind, .. } => fail StdinLost { kind },
-        std.os.Errno { code } => fail StdinLost { kind: std.sys.io_of(code, "").kind },
-    }
-}
-
-priv fn main_copy_stdin(collate: bool, grouped: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, StdinSys, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno } {
-    let is_file: bool = std.sys.stdin_stat() is .Some(st) && st.kind is .File
-    let back: i64 = if is_file { std.os.FdAtSys.lseek(0, 0, 1)? } else { 0 }
-    let copy: i32 = if is_file { 0 } else { StdinSys.memfd_create(c"sort", 1)? }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(main_COPY_CHUNK)
-    let clean: bool = true
-    while std.sys.Stdio.read_in(mut buf)? > 0 {
-        if clean { clean = main_plain_text(buf.view_of(), collate, grouped) }
-        if !is_file {
-            let at: u64 = 0
-            while at < buf.len() { at += std.os.FdAtSys.write(copy, buf.view_of()[at..buf.len()])?.to_u64() }
-        } else if !clean { break }
-        buf.clear()
-    }
-    if !is_file { let _ = StdinSys.dup2(copy, 0)? }
-    let _ = std.os.FdAtSys.lseek(0, back, 0)?
-    clean
 }
 
 /// Sends `sig` to the current process on Linux and macOS, ignoring delivery errors.
@@ -283,15 +179,33 @@ priv fn main_probe_chunk_cap(opts: Options) -> u64 needs { std.sys.Fs, DarwinHos
     std.num.clamp<u64>(budget, EXT_PAR_SPILL_MIN, ceiling)
 }
 
+priv fn main_language_file(places: [standin.Place], category: u64) -> std.ReadMap needs { std.sys.Fs } {
+    if places.len == 0 { std.ReadMap.empty() } else { places[category].map() }
+}
+
 /// The embedded status and, separately, a signal to re-raise at the
 /// process boundary. Every output, including help, uses the same writer.
-priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], collate: bool = false) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
+priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], as_sort: bool = false) -> (u8, Option<i32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } {
     let (_, seed) = std.sys.Fs.temp_seed(CLI_PROG)
+    let places: Vec<standin.Place> = if as_sort { standin.places() } else { [] }
+    // The files stay mapped while the sort runs: its comparisons read them in place.
+    let ctype: std.ReadMap = main_language_file(places, standin.LC_CTYPE)
+    defer standin.close_map(move ctype)
+    let numeric: std.ReadMap = main_language_file(places, standin.LC_NUMERIC)
+    defer standin.close_map(move numeric)
+    let time: std.ReadMap = main_language_file(places, standin.LC_TIME)
+    defer standin.close_map(move time)
+    let collate: std.ReadMap = main_language_file(places, standin.LC_COLLATE)
+    defer standin.close_map(move collate)
     try {
         let files = std.os.nofile_soft_limit()
-        let limits = CliContext { physical: main_physical_bytes_raw(raw), max_batch: cli_max_batch(files) }
-        let opts = cli_parse_raw_args(prog, raw, seed, limits)?
-        if collate { coll_apply(mut opts) }
+        let opts = if as_sort {
+            let lang: Lang = lang_new(places[standin.LC_CTYPE].data(ctype.view_of()), places[standin.LC_NUMERIC].data(numeric.view_of()),
+                places[standin.LC_TIME].data(time.view_of()), places[standin.LC_COLLATE].data(collate.view_of()))
+            let place = GnuPlace { prog: prog.clone(), lang, missing: standin.locale_missing(places), seed, memory: main_physical_bytes_raw(raw), files }
+            gnu_options(place, raw)?
+        } else { cli_parse_raw_args(prog, raw, seed, CliContext { physical: main_physical_bytes_raw(raw), max_batch: cli_max_batch(files) })? }
+        if as_sort { let lang: Lang = opts.lang; lang_apply(lang, mut opts) }
         match opts.action {
             .Help => {
                 io_emit_stdout(cli_help_text())?
@@ -303,10 +217,30 @@ priv fn exec_raw_with_prog_status(prog: str, raw: [std.bytes.Bytes], collate: bo
             },
             .Run => (),
         }
-        (exec_opts(opts)?, .None)
+        (if opts.debug { main_debug(mut opts)? } else { exec_opts(opts)? }, .None)
     } catch {
         fault => main_report(prog, fault),
     }
+}
+
+/// Sorts into a temporary file, then shows it line by line with the keys marked.
+// ponytail: `--debug` is for people to read, so it may take a second pass over the disk.
+priv fn main_debug(mut opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+    let temps = ext_temp_set(opts)
+    defer { ext_remove_files(temps) }
+    let (path, made) = ext_temp(opts, mut temps)?
+    io_sink_finish(move made)?
+    opts.output_path = .Some(path.clone())
+    let code: u8 = exec_opts(opts)?
+    let map: std.ReadMap = try { std.sys.Fs.mmap_ro_os(path)? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+    defer standin.close_map(move map)
+    let sink = io_sink_stdout()
+    {
+        errdefer io_sink_close_quiet(move sink)
+        dbg_lines(map.view_of(), opts, mut sink)?
+    }
+    io_sink_finish(move sink)?
+    code
 }
 
 /// Shell-convention exit status for a process terminated by `sig`.
@@ -345,7 +279,7 @@ priv fn main_report(prog: str, fault: SortFault) -> (u8, Option<i32>) needs { st
             std.sys.Stdio.eprintln("$prog: $msg\nValid arguments are:\n$valid\nTry '$prog --help' for more information.")
             return (1, .None)
         },
-        SortFault.Io { msg } => { std.sys.Stdio.eprintln(msg); () },
+        SortFault.Io { msg } => { for m in msg.lines() { std.sys.Stdio.eprintln(m) } },
         SortFault.Interrupted { sig } => return (main_signal_exit(sig), .Some(std.sys.Signal.number(sig))),
         SortFault.BrokenPipe => return (0, .Some(std.sys.SIGPIPE)),
     }
@@ -355,7 +289,7 @@ priv fn main_report(prog: str, fault: SortFault) -> (u8, Option<i32>) needs { st
 /// Mapping an overlapping output would invalidate our own input. Otherwise
 /// try a read-only mapping, accepting it only if both the data and the exact
 /// index fit the run budget. Unknown inputs (including pipes) stream.
-priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
+priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.os.Libc, std.tasks.Tasks, DarwinHostMem } fails { SortFault } {
     if !(opts.check is .None) { return eng_check_inputs(opts)? }
     let overlaps = match opts.output_path {
         .Some(path) => io_output_overlaps_inputs_os(path, opts.files),
@@ -398,8 +332,7 @@ priv fn exec_opts(opts: Options) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
                     errdefer io_sink_close_quiet(move sink)
                     ext_merge_files(opts, mut sink, watch)?
                 }
-                io_sink_finish(move sink)?
-                path
+                ext_finish_temp(move sink, path, opts, mut temps)?
             }
             main_copy_in_place_os(tmp, out, watch)?
             return 0

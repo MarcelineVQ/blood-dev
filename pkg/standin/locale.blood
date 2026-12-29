@@ -1,0 +1,232 @@
+/// The system's compiled language files (`localedef` writes them), found the way glibc finds them.
+namespace standin
+
+/// The categories in the order glibc numbers them; the empty one is `LC_ALL`.
+priv const CATEGORIES: [str; 13] = [
+    "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES", "",
+    "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
+]
+pub const LC_CTYPE: u64 = 0
+pub const LC_NUMERIC: u64 = 1
+pub const LC_TIME: u64 = 2
+pub const LC_COLLATE: u64 = 3
+
+priv const LOCALE_DIR: str = "/usr/lib/locale"
+
+/// Where one category's data lies: `len` bytes at `at` in the file `path`. No bytes: the C locale.
+pub struct Place { priv path: str, priv at: u64, priv len: u64 }
+
+/// One category's data, read in place. Every read outside it gives zero or nothing.
+@derive(Copy)
+pub struct Data { priv d: [u8] }
+
+/// Where each category's data lies for this process's environment. As `setlocale(LC_ALL, "")` does,
+/// one category without data puts all of them in the C locale.
+pub fn places() -> Vec<Place> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    for c in CATEGORIES { names.push(if c.len() == 0 { "C" } else { locale(c) }) }
+    places_named(names, std.sys.Env.var("LOCPATH") ?? "")
+}
+
+/// [[places]] for one locale name per category; `path` stands for `LOCPATH`.
+pub fn places_named(names: [str], path: str) -> Vec<Place> needs { std.sys.Fs } {
+    let out: Vec<Place> = []
+    let archive: std.ReadMap = if path.len() == 0 && !all_c(names) { map_or_empty("$LOCALE_DIR/locale-archive") } else { std.ReadMap.empty() }
+    for i in 0..names.len {
+        let found: Option<Place> = if names[i] == "C" || names[i] == "POSIX" { .Some(Place { path: "", at: 0, len: 0 }) }
+            else if valid_name(names[i]) { find_place(archive.view_of(), names[i], path, i) } else { .None }
+        match move found {
+            .Some(p) => out.push(move p),
+            .None => {
+                out.clear()
+                for _j in 0..names.len { out.push(Place { path: "", at: 0, len: 0 }) }
+                break
+            },
+        }
+    }
+    close_map(move archive)
+    out
+}
+
+priv fn all_c(names: [str]) -> bool {
+    for n in names { if n != "C" && n != "POSIX" { return false } }
+    true
+}
+
+/// Whether the environment asks for a language that is not installed, so that `places` fell back to C.
+pub fn locale_missing(found: [Place]) -> bool needs { std.sys.Env } {
+    for p in found { if p.len > 0 { return false } }
+    for c in CATEGORIES { if c.len() > 0 { let n: str = locale(c); if n != "C" && n != "POSIX" { return true } } }
+    false
+}
+
+pub fn Place.is_c(p: Place) -> bool { p.len == 0 }
+
+/// Maps the file the data lies in; [[Place.data]] then cuts the data out of it.
+pub fn Place.map(p: Place) -> std.ReadMap needs { std.sys.Fs } {
+    if p.len == 0 { std.ReadMap.empty() } else { map_or_empty(p.path) }
+}
+
+pub fn Place.data(p: Place, map: [u8]) -> Data {
+    if p.at + p.len <= map.len { Data { d: map[p.at..p.at + p.len] } } else { Data { d: map[0..0] } }
+}
+
+pub fn close_map(move m: std.ReadMap) { let _ok: bool = try { m.close()?; true } catch { std.os.Errno { .. } => false } }
+
+priv fn map_or_empty(path: str) -> std.ReadMap needs { std.sys.Fs } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch { std.sys.IoError { .. } => std.ReadMap.empty() }
+}
+
+/// No data: the C locale.
+pub fn Data.empty() -> Data from {} { Data { d: b"" } }
+pub fn Data.is_empty(t: Data) -> bool { t.d.len == 0 }
+
+/// Everything from item `n`'s first byte on.
+pub fn Data.from(t: Data, n: u64) -> [u8] {
+    let at: u64 = word_at(t.d, 8 + 4 * n).to_u64()
+    if n >= word_at(t.d, 4).to_u64() || at > t.d.len { t.d[0..0] } else { t.d[at..t.d.len] }
+}
+
+/// Item `n` as a number.
+pub fn Data.word(t: Data, n: u64) -> u32 { word_at(t.from(n), 0) }
+
+/// Item `n` as text, without its closing zero byte.
+pub fn Data.text(t: Data, n: u64) -> [u8] {
+    let s: [u8] = t.from(n)
+    s[0..std.bytes.find_byte(s, 0, s.len, 0)]
+}
+
+@inline
+/// Character `c`'s byte in the three-step table `n` (glibc's `wcwidth_table_lookup`), 0xFF when it has none.
+pub fn Data.lookup8(t: Data, n: u64, c: u32) -> u32 {
+    let d: [u8] = t.from(n)
+    let i: u32 = if d.len < 20 { return 0xFF } else { c >> (word_at(d, 0) & 31) }
+    if i >= word_at(d, 4) { return 0xFF }
+    let two: u32 = word_at(d, 20 + 4 * i.to_u64())
+    if two == 0 { return 0xFF }
+    let three: u32 = word_at(d, two.to_u64() + 4 * ((c >> (word_at(d, 8) & 31)) & word_at(d, 12)).to_u64())
+    let at: u64 = three.to_u64() + (c & word_at(d, 16)).to_u64()
+    if three == 0 || at >= d.len { 0xFF } else { d[at].to_u32() }
+}
+
+priv fn word_at(d: [u8], at: u64) -> u32 {
+    if at + 4 <= d.len { std.bytes.load_u32_le(d, at) } else { 0 }
+}
+
+/// What glibc's `valid_locale_name` accepts.
+priv fn valid_name(n: str) -> bool {
+    if n.len() > 255 || n == ".." || n.starts_with("../") || n.ends_with("/..") || n.contains("/../") { return false }
+    n.starts_with("/") || !n.contains("/")
+}
+
+/// The archive under the name itself, then under its alias, then the folders.
+priv fn find_place(archive: [u8], name: str, path: str, category: u64) -> Option<Place> needs { std.sys.Fs } {
+    if path.len() == 0 && in_archive(archive, name, category) is .Some(p) { return .Some(p) }
+    let real: str = alias_of(name) ?? name.clone()
+    if path.len() == 0 && real != name && in_archive(archive, real, category) is .Some(p) { return .Some(p) }
+    in_folders(real, if path.len() == 0 { LOCALE_DIR } else { path }, category)
+}
+
+/// `utf8` for `UTF-8`, and `iso88591` for `8859-1`.
+priv fn plain_codeset(c: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let letters: bool = false
+    for x in std.bytes.of_str(c) {
+        let l: u8 = x | 32
+        if l >= 'a' && l <= 'z' { b.push_byte(l); letters = true } else if x >= '0' && x <= '9' { b.push_byte(x) }
+    }
+    let s: str = std.text.from_utf8_lossy(b.view_of())
+    if letters { s } else { "iso$s" }
+}
+
+/// The name's parts: language, `_territory`, `.codeset` and `@modifier`, each with its mark or empty.
+priv struct NameParts { priv language: str, priv territory: str, priv codeset: str, priv modifier: str }
+
+priv fn name_parts(n: str) -> NameParts {
+    let end: u64 = n.len()
+    let at: u64 = std.bytes.find_byte(n, 0, end, '@')
+    let dot: u64 = std.bytes.find_byte(n, 0, at, '.')
+    let under: u64 = std.bytes.find_byte(n, 0, dot, '_')
+    NameParts { language: n[0..under].clone(), territory: n[under..dot].clone(), codeset: n[dot..at].clone(), modifier: n[at..end].clone() }
+}
+
+/// `locale-archive`: a head of 14 words, a table of names, and per name a record of offsets and lengths.
+priv fn in_archive(a: [u8], name: str, category: u64) -> Option<Place> {
+    if word_at(a, 0) != 0xde020109 { return .None }
+    let p: NameParts = name_parts(name)
+    let want: str = if p.codeset.len() < 2 { name.clone() } else {
+        let c: str = plain_codeset(p.codeset[1..p.codeset.len()])
+        "${p.language}${p.territory}.$c${p.modifier}"
+    }
+    let first: u64 = word_at(a, 8).to_u64()
+    for i in 0..word_at(a, 16).to_u64() {
+        let text: u64 = word_at(a, first + 12 * i + 4).to_u64()
+        let record: u64 = word_at(a, first + 12 * i + 8).to_u64()
+        if text == 0 || record == 0 || text + want.len() >= a.len { continue }
+        if !std.bytes.eq(a[text..text + want.len()], want) || a[text + want.len()] != 0 { continue }
+        let at: u64 = word_at(a, record + 4 + 8 * category).to_u64()
+        let len: u64 = word_at(a, record + 8 + 8 * category).to_u64()
+        // `LC_ALL` has no data of its own.
+        if category == 6 { return .Some(Place { path: "", at: 0, len: 0 }) }
+        if at + len > a.len || len < 8 { return .None }
+        return .Some(Place { path: "$LOCALE_DIR/locale-archive", at, len })
+    }
+    .None
+}
+
+/// `path` is a list of folders with one folder per locale. Parts of the name are left out one by one,
+/// as glibc's `_nl_make_l10nflist` does, until a file is there.
+priv fn in_folders(name: str, path: str, category: u64) -> Option<Place> needs { std.sys.Fs } {
+    if category == 6 { return .Some(Place { path: "", at: 0, len: 0 }) }
+    let p: NameParts = name_parts(name)
+    let plain: str = if p.codeset.len() < 2 { "" } else { let c: str = plain_codeset(p.codeset[1..p.codeset.len()]); ".$c" }
+    let mask: u64 = (if plain.len() > 0 && plain != p.codeset { 1u64 } else { 0 }) | (if p.codeset.len() > 1 { 2u64 } else { 0 })
+        | (if p.territory.len() > 1 { 4u64 } else { 0 }) | (if p.modifier.len() > 1 { 8u64 } else { 0 })
+    let file: str = if category == 5 { "LC_MESSAGES/SYS_LC_MESSAGES" } else { CATEGORIES[category].clone() }
+    let cut: u64 = mask + 1
+    while cut > 0 {
+        cut -= 1
+        if (cut & ~mask) != 0 || (cut & 3) == 3 { continue }
+        let folder: str = p.language.clone()
+        if (cut & 4) != 0 { folder.push(p.territory) }
+        if (cut & 2) != 0 { folder.push(p.codeset) }
+        if (cut & 1) != 0 { folder.push(plain) }
+        if (cut & 8) != 0 { folder.push(p.modifier) }
+        for dir in path.split(":") {
+            let full: str = if folder.starts_with("/") { "$folder/$file" } else if dir.len() == 0 { "./$folder/$file" } else { "$dir/$folder/$file" }
+            let m: std.ReadMap = map_or_empty(full)
+            let len: u64 = m.len()
+            let good: bool = len >= 8 && word_at(m.view_of(), 0) == category_mark(category)
+                && (plain.len() == 0 || same_codeset(Data { d: m.view_of() }, category, plain))
+            close_map(move m)
+            if good { return .Some(Place { path: full, at: 0, len }) }
+        }
+    }
+    .None
+}
+
+/// The first word of a category's file.
+priv fn category_mark(category: u64) -> u32 {
+    (if category == LC_COLLATE { 0x20051014u32 } else if category == LC_CTYPE { 0x20090720 } else { 0x20031115 }) ^ category.to_u32()
+}
+
+/// Whether the file is for the character set its name asked for.
+// ponytail: compares the names; glibc also knows other names of a set (`latin1`), which `localedef` never writes.
+priv fn same_codeset(t: Data, category: u64, plain: str) -> bool {
+    if category > LC_COLLATE { return true }
+    let item: u64 = [14u64, 5, 110, 18][category]
+    let own: str = plain_codeset(std.text.from_utf8_lossy(t.text(item)))
+    ".$own" == plain
+}
+
+/// The locale that `/usr/share/locale/locale.alias` gives `name`.
+priv fn alias_of(name: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text("/usr/share/locale/locale.alias")? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    for line in text.lines() {
+        if line.starts_with("#") { continue }
+        let words: Vec<str> = []
+        for w in line.replace("\t", " ").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+        if words.len() >= 2 && words[0] == name { return .Some(words[1].clone()) }
+    }
+    .None
+}

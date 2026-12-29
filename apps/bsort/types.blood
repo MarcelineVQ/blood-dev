@@ -10,8 +10,8 @@ priv enum SortMode {
     Version,
     Month,
     Random,
-    /// Text in the language order of [[cmp_collate]] instead of byte order.
-    Collate,
+    /// Ordered as `base` says, but by the rules of the language in force ([[lang_cmp]]).
+    Language,
 }
 
 /// Ordering flags for global defaults or an individual `-k` key.
@@ -25,6 +25,7 @@ priv struct KeyFlags {
     priv dictionary: bool = false,
     priv ignore_nonprinting: bool = false,
     priv has_local_opts: bool = false,
+    priv base: SortMode = SortMode.Byte,
 }
 
 /// Parsed `-k F[.C][OPTS][,F[.C][OPTS]]` specification.
@@ -81,8 +82,11 @@ priv struct Options {
     priv random_seed: u64,
     priv files: Vec<std.path.OsPath>,
     priv action: CliAction,
-    /// Lines whose keys are equal are ordered by [[cmp_collate]] too.
-    priv collate: bool = false,
+    priv lang: Lang,
+    /// `--debug`: underline each line's keys.
+    priv debug: bool = false,
+    /// `--compress-program`.
+    priv compress: Option<std.bytes.Bytes> = .None,
 }
 
 /// Byte span `[lo, hi)` inside a buffer.

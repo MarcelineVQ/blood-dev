@@ -6,6 +6,7 @@ pub extern service Glibc {
     priv fn fnmatch(@ptr pattern: [u8], @ptr text: [u8], flags: i32) -> i32 = "fnmatch"
     fn wcwidth(c: i32) -> i32 = "wcwidth"
     priv fn strcoll(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strcoll"
+    priv fn strxfrm(@ptr mut out: [u8], @ptr text: [u8], room: u64) -> u64 = "strxfrm"
 }
 
 /// Switches the whole process to `name`; `false` when the system lacks that locale.
@@ -30,4 +31,14 @@ pub fn order(a: [u8], b: [u8]) -> std.Ordering needs { Glibc } {
     let y: Vec<u8> = b.to_vec()
     y.push(0)
     Glibc.strcoll(x.view_of(), y.view_of()).cmp(0)
+}
+
+/// The C library's sort key for a text without zero bytes.
+pub fn sort_key(s: [u8]) -> Vec<u8> needs { Glibc } {
+    let z: Vec<u8> = s.to_vec()
+    z.push(0)
+    let room: u64 = 64 * z.len()
+    let out: Vec<u8> = Vec.filled<u8>(room, 0)
+    let n: u64 = Glibc.strxfrm(mut out, z.view_of(), room)
+    out.slice(0, n)
 }

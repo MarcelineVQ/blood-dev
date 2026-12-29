@@ -317,10 +317,10 @@ priv fn rdx_reverse(k: u64, reverse: bool) -> u64 {
     if reverse { k ^ std.u64.MAX } else { k }
 }
 
-priv fn rdx_pack(s: [u8], flags: KeyFlags, seed: u64, skip: u64, mut filter_buf: std.bytes.Bytes) -> u64 {
+priv fn rdx_pack(s: [u8], flags: KeyFlags, seed: u64, lang: Lang, skip: u64, mut filter_buf: std.bytes.Bytes) -> u64 {
     let key: u64 = match flags.mode {
         .Byte => rdx_text(s, flags, skip),
-        .Collate => rdx_collate(s),
+        .Language => lang_head(lang, s, flags, seed, mut filter_buf),
         .Numeric => rdx_number_fast(s),
         .GeneralNumeric => cmp_general_key(s).hi,
         .HumanNumeric => rdx_human_key(s, flags.ignore_case),
@@ -343,7 +343,7 @@ priv fn rdx_pack(s: [u8], flags: KeyFlags, seed: u64, skip: u64, mut filter_buf:
 @inline
 priv fn rdx_key(s: [u8], plan: Primary, mut filter_buf: std.bytes.Bytes) -> u64 {
     if plan.plain { return rdx_reverse(rdx_bytes(s), plan.spec.flags.reverse) }
-    rdx_pack(rdx_span(s, plan), plan.spec.flags, plan.seed, 0, mut filter_buf)
+    rdx_pack(rdx_span(s, plan), plan.spec.flags, plan.seed, plan.lang, 0, mut filter_buf)
 }
 
 /// A stripe starts as a delimiter-aligned slice of the input. After transposing

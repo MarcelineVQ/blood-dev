@@ -532,7 +532,7 @@ priv fn cmp_version_filtered(a: [u8], b: [u8], flags: KeyFlags) -> std.Ordering 
 }
 
 /// One key field compared by the ordering its flags select, then reversed if asked.
-priv fn cmp_single_key_slices(a: [u8], b: [u8], flags: KeyFlags, seed: u64) -> std.Ordering {
+priv fn cmp_single_key_slices(a: [u8], b: [u8], flags: KeyFlags, seed: u64, lang: Lang) -> std.Ordering {
     let r: std.Ordering = if flags.mode is SortMode.Numeric {
         cmp_numeric(a, b)
     } else if flags.mode is SortMode.GeneralNumeric {
@@ -545,8 +545,8 @@ priv fn cmp_single_key_slices(a: [u8], b: [u8], flags: KeyFlags, seed: u64) -> s
         } else {
             cmp_version(a, b)
         }
-    } else if flags.mode is SortMode.Collate {
-        cmp_collate(a, b)
+    } else if flags.mode is SortMode.Language {
+        lang_cmp(lang, a, b, flags, seed)
     } else if flags.mode is SortMode.Month {
         cmp_month(a, b)
     } else if flags.mode is SortMode.Random {
@@ -569,7 +569,8 @@ priv fn cmp_single_key_slices(a: [u8], b: [u8], flags: KeyFlags, seed: u64) -> s
 @inline
 priv fn cmp_lines_full(data: [u8], a: LineRec, b: LineRec, opts: Options) -> Ordering {
     let ord = cmp_slices_full(rdx_line(data, a), rdx_line(data, b), opts)
-    if ord is .Equal && (opts.stable || opts.unique) { a.off.cmp(b.off) } else { ord }
+    // Different lines can be equal in a language's order; those keep their places.
+    if ord is .Equal && (opts.stable || opts.unique || !opts.lang.order.is_bytes()) { a.off.cmp(b.off) } else { ord }
 }
 
 /// Compare two indexed records by their keys alone, without the stability or
@@ -598,16 +599,17 @@ priv fn cmp_lines_from(data: [u8], a: LineRec, b: LineRec, opts: Options, start_
         let spec: KeySpec = opts.keys[i]
         let span_a: Span = key_extract(data, oa, la_n, spec, opts.sep)
         let span_b: Span = key_extract(data, ob, lb_n, spec, opts.sep)
-        let r: std.Ordering = cmp_single_key_slices(data[span_a.lo..span_a.hi], data[span_b.lo..span_b.hi], spec.flags, opts.random_seed)
+        let r: std.Ordering = cmp_single_key_slices(data[span_a.lo..span_a.hi], data[span_b.lo..span_b.hi], spec.flags, opts.random_seed, opts.lang)
         if !(r is std.Ordering.Equal) { return r }
     }
     if opts.stable || opts.unique { return a.off.cmp(b.off) }
-    cmp_lines_last(data[oa..oa + la_n], data[ob..ob + lb_n], opts)
+    let last: std.Ordering = cmp_lines_last(data[oa..oa + la_n], data[ob..ob + lb_n], opts)
+    if last is .Equal { a.off.cmp(b.off) } else { last }
 }
 
 /// GNU's last resort for lines whose keys are all equal: the whole line, in text order.
 priv fn cmp_lines_last(a: [u8], b: [u8], opts: Options) -> std.Ordering {
-    let lr: std.Ordering = if opts.collate { cmp_collate(a, b) } else { cmp_bytes_fast(a, b) }
+    let lr: std.Ordering = if opts.lang.order.is_bytes() { cmp_bytes_fast(a, b) } else { opts.lang.order.cmp(a, b) }
     if opts.global.reverse { lr.reverse() } else { lr }
 }
 
@@ -617,13 +619,13 @@ priv fn cmp_slices_keys_only(a: [u8], b: [u8], opts: Options) -> std.Ordering {
         let skip: bool = opts.global.ignore_blanks_start
         let ta: [u8] = if skip { key_skip_leading_blanks(a) } else { a }
         let tb: [u8] = if skip { key_skip_leading_blanks(b) } else { b }
-        return cmp_single_key_slices(ta, tb, opts.global, opts.random_seed)
+        return cmp_single_key_slices(ta, tb, opts.global, opts.random_seed, opts.lang)
     }
     for i in 0..opts.keys.len() {
         let spec: KeySpec = opts.keys[i]
         let span_a: Span = key_extract(a, 0, a.len, spec, opts.sep)
         let span_b: Span = key_extract(b, 0, b.len, spec, opts.sep)
-        let r: std.Ordering = cmp_single_key_slices(a[span_a.lo..span_a.hi], b[span_b.lo..span_b.hi], spec.flags, opts.random_seed)
+        let r: std.Ordering = cmp_single_key_slices(a[span_a.lo..span_a.hi], b[span_b.lo..span_b.hi], spec.flags, opts.random_seed, opts.lang)
         if !(r is std.Ordering.Equal) { return r }
     }
     std.Ordering.Equal

@@ -1,0 +1,207 @@
+/// `sort --debug`: GNU's warnings about keys, and a line under each line that marks its keys.
+namespace bsort
+
+priv fn dbg_say(place: GnuPlace, m: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${place.prog}: $m") }
+
+/// GNU's remarks about the language and the keys, in its order (`main` and `key_warnings`).
+priv fn dbg_warnings(place: GnuPlace, o: Options, keys: Vec<GnuKey>, global: GnuKey, only_global: bool) needs { std.sys.Stdio, std.sys.Env } {
+    let l: Lang = place.lang
+    if place.missing { dbg_say(place, "failed to set locale") }
+    dbg_say(place, if l.hard { "${gnu_quote("text ordering performed using ", standin.locale("LC_COLLATE"), l.utf8)} sorting rules" } else { "text ordering performed using simple byte comparison" })
+    let u: GnuKey = global
+    let (basic, general, basic_span, general_span): (bool, bool, bool, bool) = (false, false, false, false)
+    for i in 0..keys.len() {
+        let k: GnuKey = keys[i]
+        let n: u64 = i + 1
+        if k.general { general = true } else if gnu_is_number(k) { basic = true }
+        if k.old {
+            let from: u64 = if k.start == GNU_NONE { 0 } else { k.start }
+            let old: str = "+$from"
+            let new: str = "-k ${from + 1}"
+            if k.end != GNU_NONE { old.push(" -${k.end + 1}"); new.push(",${k.end + 1 + if k.end_char == GNU_NONE { 1 } else { 0 }}") }
+            dbg_say(place, "${gnu_quote("obsolescent key ", old, l.utf8)} used; ${gnu_quote("consider ", new, l.utf8)} instead")
+        }
+        let empty: bool = k.start != GNU_NONE && k.end < k.start
+        if empty { dbg_say(place, "key $n has zero width and will be ignored") }
+        let skips: bool = gnu_is_number(k) || k.month
+        if !empty && !only_global && o.sep is .None && !(k.end == 0 && k.end_char != 0)
+            && ((!k.blanks_start && !skips) || (!k.blanks_start && k.skip != 0) || (!k.blanks_end && k.end_char != 0)) {
+            dbg_say(place, "leading blanks are significant in key $n; consider also specifying 'b'")
+        }
+        if !only_global && gnu_is_number(k) {
+            let from: u64 = if k.start == GNU_NONE { 1 } else { k.start + 1 }
+            if k.end == GNU_NONE || from < k.end + 1 {
+                dbg_say(place, "key $n is numeric and spans multiple fields")
+                if k.general { general_span = true } else { basic_span = true }
+            }
+        }
+        if k.dict { u.dict = false }
+        if k.print { u.print = false }
+        if k.fold { u.fold = false }
+        if k.blanks_start { u.blanks_start = false }
+        if k.blanks_end { u.blanks_end = false }
+        if k.month { u.month = false }
+        if k.numeric { u.numeric = false }
+        if k.general { u.general = false }
+        if k.human { u.human = false }
+        if k.random { u.random = false }
+        if k.version { u.version = false }
+        if k.reverse { u.reverse = false }
+    }
+    let warned: bool = false
+    let sep: i32 = if o.sep is .Some(c) { c.to_i32() } else { -1 }
+    if basic_span && l.comma >= 0 && (sep == l.comma || (sep < 0 && lang_blank(l, l.comma.to_u8()))) {
+        dbg_say(place, "${gnu_quote("field separator ", [l.comma.to_u8()], l.utf8)} is treated as a group separator in numbers")
+        warned = true
+    }
+    if basic_span || general_span {
+        let what: str = if sep == l.point.to_i32() { "decimal point" } else if sep == '-' { "minus sign" } else if general_span && sep == '+' { "plus sign" } else { "" }
+        if what.len() > 0 { dbg_say(place, "${gnu_quote("field separator ", [sep.to_u8()], l.utf8)} is treated as a $what in numbers") }
+        if sep == l.point.to_i32() { warned = true }
+    }
+    if (basic || general) && !warned { dbg_say(place, "${gnu_quote("numbers use ", [l.point], l.utf8)} as a decimal point in this locale") }
+    if basic && l.long_comma { dbg_say(place, "the multi-byte number group separator in this locale is not supported") }
+    let last: bool = !(o.stable || o.unique)
+    if !gnu_plain(u) || (u.reverse && !last && keys.len() > 0) {
+        let shown: GnuKey = u
+        if last { shown.reverse = false }
+        let letters: str = gnu_shown(shown)
+        dbg_say(place, if letters.len() == 1 { "option '-$letters' is ignored" } else { "options '-$letters' are ignored" })
+    }
+    if u.reverse && last && keys.len() > 0 { dbg_say(place, "option '-r' only applies to last-resort comparison") }
+}
+
+/// Writes the sorted lines of `data`, tabs as `>`, each with its keys marked below it.
+priv fn dbg_lines(data: [u8], o: Options, mut out: OutSink) needs { std.sys.Fs, std.sys.Stdio } fails { SortFault } {
+    let keys: Vec<KeySpec> = o.keys.clone()
+    let whole: bool = keys.len() == 0
+    let g: KeyFlags = o.global
+    // Without `-k` the options before it make one key of the whole line.
+    let byte: bool = g.mode is .Byte || (g.mode is .Language && g.base is .Byte)
+    if whole && !(byte && !types_has_text_mods(g) && !g.ignore_blanks_start && !g.ignore_blanks_end) { keys.push(KeySpec { start_field: 1, start_char: 0, end_field: 0, end_char: 0, flags: g }); whole = false }
+    let at: u64 = 0
+    while at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, types_delim(o))
+        let line: [u8] = data[at..end]
+        let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 * line.len + 2)
+        for c in line { text.push_byte(if c == '\t' { '>' } else { c }) }
+        text.push_byte('\n')
+        for k in keys { let s: Span = dbg_span(line, k, o); dbg_mark(o.lang, line, s.lo, s.hi, mut text) }
+        if whole || !(o.unique || o.stable) { dbg_mark(o.lang, line, 0, line.len, mut text) }
+        io_sink_write(mut out, text.view_of())?
+        at = end + 1
+    }
+}
+
+priv fn dbg_mark(l: Lang, line: [u8], lo: u64, hi: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..dbg_width(l, line[0..lo]) { out.push_byte(' ') }
+    let n: u64 = dbg_width(l, line[lo..hi])
+    if n == 0 { out.push_str("^ no match for key") }
+    for _ in 0..n { out.push_byte('_') }
+    out.push_byte('\n')
+}
+
+/// The part of `line` that decides key `k`: for numbers and months only what is read as one.
+priv fn dbg_span(line: [u8], k: KeySpec, o: Options) -> Span {
+    let l: Lang = o.lang
+    // A key from the line's first byte on skips blanks only as far as its own end.
+    let first: bool = k.start_field <= 1 && k.start_char <= 1
+    let spec: KeySpec = k
+    if first { spec.flags.ignore_blanks_start = false }
+    let s: Span = key_extract(line, 0, line.len, spec, o.sep)
+    let mode: SortMode = if k.flags.mode is .Language { k.flags.base } else { k.flags.mode }
+    let plain: bool = !(mode is .Month | .Numeric | .HumanNumeric | .GeneralNumeric)
+    if plain && !(first && k.flags.ignore_blanks_start) { return s }
+    let key: [u8] = line[0..s.hi]
+    let lo: u64 = s.lo
+    while lo < s.hi && lang_blank(l, key[lo]) { lo += 1 }
+    if plain { return Span { lo, hi: s.hi } }
+    let hi: u64 = lo
+    if mode is .Month {
+        if l.own_months { let (m, n) = lang_month(l, key[lo..s.hi]); if m != 0 { hi = lo + n } }
+        else if cmp_month_val(key[lo..s.hi]) != 0 { hi = lo + 3 }
+    } else if mode is .GeneralNumeric { hi = dbg_float_end(l, key, lo) }
+    else {
+        let (end, top) = lang_raw_number(l, key, if lo < s.hi && key[lo] == '-' { lo + 1 } else { lo })
+        if top != 0 { hi = if mode is .HumanNumeric && end < s.hi && CMP_UNIT_LUT[key[end].to_u64()] > 0 { end + 1 } else { end } }
+    }
+    Span { lo, hi }
+}
+
+/// Where the number that `strtold` reads at `from` ends; `from` itself when there is none.
+priv fn dbg_float_end(l: Lang, s: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len && key_is_space(s[i]) { i += 1 }
+    if i < s.len && (s[i] == '-' || s[i] == '+') { i += 1 }
+    if cmp_eq_ci(s, i, "infinity") { return i + 8 }
+    if cmp_eq_ci(s, i, "inf") { return i + 3 }
+    if cmp_eq_ci(s, i, "nan") {
+        let j: u64 = i + 3
+        if j < s.len && s[j] == '(' {
+            j += 1
+            while j < s.len && (key_is_alnum(s[j]) || s[j] == '_') { j += 1 }
+            if j < s.len && s[j] == ')' { return j + 1 }
+        }
+        return i + 3
+    }
+    let hex: bool = i + 1 < s.len && s[i] == '0' && (s[i + 1] | 32) == 'x'
+    if hex { let end: u64 = dbg_digits_end(l, s, i + 2, true); return if end == i + 2 { i + 1 } else { end } }
+    let end: u64 = dbg_digits_end(l, s, i, false)
+    if end == i { from } else { end }
+}
+
+/// Digits, one decimal mark among them, and an exponent; `from` when there is no digit.
+priv fn dbg_digits_end(l: Lang, s: [u8], from: u64, hex: bool) -> u64 {
+    let i: u64 = from
+    let (digits, point): (bool, bool) = (false, false)
+    while i < s.len {
+        if key_is_digit(s[i]) || (hex && (s[i] | 32) >= 'a' && (s[i] | 32) <= 'f') { digits = true; i += 1 }
+        else if !point && std.bytes.starts_with(s[i..s.len], l.long_point) { point = true; i += l.long_point.len }
+        else { break }
+    }
+    if !digits { return from }
+    if i < s.len && (s[i] | 32) == (if hex { 'p' } else { 'e' }) {
+        let j: u64 = i + 1
+        if j < s.len && (s[j] == '-' || s[j] == '+') { j += 1 }
+        if j < s.len && key_is_digit(s[j]) {
+            while j < s.len && key_is_digit(s[j]) { j += 1 }
+            return j
+        }
+    }
+    i
+}
+
+/// Columns `s` takes on the screen, tabs and what cannot be printed counting one, controls none.
+// ponytail: text in a many-byte set other than UTF-8 counts by the byte until `standin` can read those sets.
+priv fn dbg_width(l: Lang, s: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let c: u8 = s[i]
+        if c == '\t' { n += 1; i += 1; continue }
+        if c < 128 || !l.utf8 {
+            let control: bool = c < 32 || c == 127 || (!l.ctype.is_empty() && (lang_class(l, c) & 2) != 0)
+            if !control { n += 1 }
+            i += 1
+            continue
+        }
+        let len: u64 = if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        match try std.bytes.decode_utf8_at(s, i) {
+            .Ok(d) => { n += dbg_char_width(l, d.c); i += len },
+            .Err(_) => {
+                n += 1
+                // A character cut short by the end of the text counts once.
+                let cut: bool = c >= 0xC2 && c < 0xF5 && i + len > s.len
+                for j in i + 1..s.len { if (s[j] & 0xC0) != 0x80 { cut = false } }
+                i = if cut { s.len } else { i + 1 }
+            },
+        }
+    }
+    n
+}
+
+/// `wcwidth` from the language's own table; what has no width there counts one unless it is a control.
+priv fn dbg_char_width(l: Lang, c: u32) -> u64 {
+    let w: u32 = l.ctype.lookup8(12, c)
+    if w != 0xFF { w.to_u64() } else if (c >= 0x80 && c < 0xA0) || c == 0x2028 || c == 0x2029 { 0 } else { 1 }
+}

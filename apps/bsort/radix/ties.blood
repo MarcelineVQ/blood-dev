@@ -440,7 +440,7 @@ priv fn rdx_ties(data: [u8], mut rows: [LineRec], mut tmp: [LineRec], plan: Prim
         }
     }
     let batch_plain: bool = plan.plain
-    let batch_lr: bool = !plan.plain && last_key && !opts.stable && !opts.unique && !opts.collate
+    let batch_lr: bool = !plan.plain && last_key && !opts.stable && !opts.unique && opts.lang.order.is_bytes()
     if rn >= 64u64 && !(opts.stable && last_key) && (batch_field || batch_plain || batch_lr) && skip < 96u64 {
         let first_tie: u64 = 1u64
         while first_tie < rn && rows[first_tie].key != rows[first_tie - 1u64].key {
@@ -466,7 +466,7 @@ priv fn rdx_ties(data: [u8], mut rows: [LineRec], mut tmp: [LineRec], plan: Prim
         while i < rn && rows[i].key == key { i += 1u64 }
         if rdx_key_exact(key, plan) {
             if !plan.plain && !(last_key && (opts.stable || opts.unique)) {
-                if last_key && i - lo == 2u64 && !opts.collate {
+                if last_key && i - lo == 2u64 && opts.lang.order.is_bytes() {
                     let lr_skip: u64 = if plan.tie_month && plan.no_nul { 7u64 } else { 0u64 }
                     if rdx_cmp_plain_from(data, rows[lo], rows[lo + 1u64], lr_skip, opts.global.reverse) is .Greater {
                         let t: LineRec = rows[lo]
@@ -599,7 +599,7 @@ priv fn rdx_repack(data: [u8], plan: Primary, skip: u64, mut part: Stripe) {
     let filter_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     for row in mut rows {
         let s = rdx_span(rdx_line(data, row), plan)
-        let key = rdx_pack(s, flags, plan.seed, skip, mut filter_buf)
+        let key = rdx_pack(s, flags, plan.seed, plan.lang, skip, mut filter_buf)
         row.key = key
         if key < min { min = key }
         if key > max { max = key }

@@ -213,7 +213,7 @@ priv fn cli_consume_raw_value(mut o: Options, mut bits: u16, mut has_batch: bool
 /// Once `--help` or `--version` appears, the same scanner stays in the loop to
 /// enforce the UTF-8 argument contract on the remaining tail without applying
 /// further options or semantic errors (turning strict after any unknown option).
-priv fn cli_parse_raw_args_for(os: std.os.Os, prog: str, raw: [std.bytes.Bytes], seed: u64, limits: CliContext) -> Options fails { SortFault } {
+priv fn cli_parse_raw_args_for(os: std.os.Os, prog: str, raw: [std.bytes.Bytes], seed: u64, limits: CliContext) -> Options from {} fails { SortFault } {
     let o = Options {
         prog_name: prog.clone(),
         global: KeyFlags {},
@@ -230,6 +230,7 @@ priv fn cli_parse_raw_args_for(os: std.os.Os, prog: str, raw: [std.bytes.Bytes],
         parallel: 0,
         batch_size: CLI_DEFAULT_BATCH,
         random_seed: seed,
+        lang: lang_none(),
         files: [],
         action: CliAction.Run,
     }
@@ -365,7 +366,7 @@ priv fn cli_parse_raw_args_for(os: std.os.Os, prog: str, raw: [std.bytes.Bytes],
 }
 
 /// Parses raw OS-byte `argv[1..]` operands for the current target OS.
-priv fn cli_parse_raw_args(prog: str, raw: [std.bytes.Bytes], seed: u64, limits: CliContext) -> Options fails { SortFault } {
+priv fn cli_parse_raw_args(prog: str, raw: [std.bytes.Bytes], seed: u64, limits: CliContext) -> Options from {} fails { SortFault } {
     cli_parse_raw_args_for(std.os.target(), prog, raw, seed, limits)?
 }
 
@@ -564,14 +565,14 @@ priv struct CliCount {
     priv overflow: bool = false,
 }
 
-priv fn cli_digits(s: str, mut at: u64) -> Option<CliCount> {
-    while at < s.len && std.bytes.is_space(s.byte(at)) { at += 1 }
-    if at < s.len && s.byte(at) == '+' { at += 1 }
+priv fn cli_digits(s: [u8], mut at: u64) -> Option<CliCount> {
+    while at < s.len && std.bytes.is_space(s[at]) { at += 1 }
+    if at < s.len && s[at] == '+' { at += 1 }
     let first = at
     let n: u64 = 0
     let overflow = false
-    while at < s.len && std.text.is_ascii_digit(s.byte(at)) {
-        let d = (s.byte(at) - '0').to_u64()
+    while at < s.len && std.text.is_ascii_digit(s[at]) {
+        let d = (s[at] - '0').to_u64()
         if n > (std.u64.MAX - d) / 10 {
             overflow = true
             n = std.u64.MAX
@@ -633,7 +634,7 @@ priv fn cli_mode_bit(m: SortMode) -> u16 {
         .Month => CLI_BIT_M,
         .Random => CLI_BIT_R,
         .Version => CLI_BIT_V,
-        .Byte | .Collate => 0,
+        .Byte | .Language => 0,
     }
 }
 
