@@ -125,7 +125,7 @@ priv fn sed_options(raw: [std.bytes.Bytes], l: standin.Letters, mut f: GnuFiles,
                     'u' => { s.opt.unbuffered = true },
                     'v' => {
                         let m: std.bytes.Bytes = standin.bytes_of(f.prog.view_of())
-                        m.push_str(" (GNU sed) 4.10\nBlood's own version of it, $VERSION.\n")
+                        m.push_str(" ($VERSION)\n")
                         f.write(OUT_STDOUT, m.view_of())?
                         f.close_stream(0)?
                         return .Some(0)
