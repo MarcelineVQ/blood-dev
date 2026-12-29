@@ -224,6 +224,22 @@ priv fn lang_float(l: Lang, s: [u8], mut out: std.bytes.Bytes) {
 
 /// `-d`, `-i` and `-f` by this language's letters.
 priv fn lang_filter(l: Lang, s: [u8], f: KeyFlags, mut out: std.bytes.Bytes) {
+    if !f.dictionary && !f.ignore_nonprinting {
+        // `-f` alone, in loops that take many bytes at a time.
+        let at: u64 = out.len()
+        out.push_bytes(s)
+        if !f.ignore_case { return }
+        let t: [u8] = out.slice_mut(at, at + s.len)
+        if l.own_bytes {
+            // Four bytes per letter, for -128 to 255.
+            let whole: [u8] = l.ctype.from(1)
+            if whole.len < 1536 { return }
+            let up: [u8] = whole[512..1536]
+            for i in 0..t.len { t[i] = up[4 * t[i].to_u64()] }
+        }
+        else { for i in 0..t.len { t[i] = key_to_upper(t[i]) } }
+        return
+    }
     for c in s {
         let kept: bool = if !l.own_bytes { !key_ignored(c, f) }
             else if f.dictionary { lang_blank(l, c) || (lang_class(l, c) & CTYPE_ALNUM) != 0 }
