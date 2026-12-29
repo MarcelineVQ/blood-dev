@@ -235,12 +235,26 @@ priv fn category_mark(category: u64) -> u32 {
 }
 
 /// Whether the file is for the character set its name asked for.
-// ponytail: compares the names; glibc also knows other names of a set (`latin1`), which `localedef` never writes.
-priv fn same_codeset(t: Data, category: u64, plain: str) -> bool {
+priv fn same_codeset(t: Data, category: u64, plain: str) -> bool needs { std.sys.Fs } {
     if category > LC_COLLATE { return true }
     let item: u64 = [14u64, 5, 110, 18][category]
     let own: str = plain_codeset(std.text.from_utf8_lossy(t.text(item)))
-    ".$own" == plain
+    ".$own" == plain || (own.len() > 0 && set_name(own.clone()) == set_name(plain[1..plain.len()].clone()))
+}
+
+/// The one name a set goes by among the C library's converters: `sjis` for `SHIFT_JIS`.
+// ponytail: reads the lists where glibc puts them by default; Debian's folder has the machine's name in it.
+priv fn set_name(plain: str) -> str needs { std.sys.Fs } {
+    for file in ["gconv-modules", "gconv-modules.d/gconv-modules-extra.conf"] {
+        let text: str = try { std.sys.Fs.read_text("/usr/lib/gconv/$file")? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        for line in text.lines() {
+            if !line.starts_with("alias") { continue }
+            let words: Vec<str> = []
+            for w in line.replace("\t", " ").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+            if words.len() >= 3 && plain_codeset(words[1]) == plain { return plain_codeset(words[2]) }
+        }
+    }
+    plain.clone()
 }
 
 /// The locale that `/usr/share/locale/locale.alias` gives `name`.

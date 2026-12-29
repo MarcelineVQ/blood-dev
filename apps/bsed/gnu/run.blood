@@ -662,7 +662,9 @@ fn GnuRun.go(mut r: GnuRun, l: standin.Letters) -> u8 needs { std.os.FdAtSys, st
 /// What must happen however the run ends: output already made is written, the unfinished file goes,
 /// and standard input is left where `sed` stopped reading.
 fn GnuRun.leave(mut r: GnuRun) needs { std.os.FdAtSys, GnuSys } {
-    for k in 0..r.f.streams.len() { let _ok: bool = try { r.f.streams[k].flush()?; true } catch { std.os.Errno { .. } => false } }
+    // Newest first, as the C library does when a program ends early.
+    let k: u64 = r.f.streams.len()
+    while k > 0 { k -= 1; let _ok: bool = try { r.f.streams[k].flush()?; true } catch { std.os.Errno { .. } => false } }
     if r.temp.len() > 0 { let _gone: bool = try { let _ = GnuSys.unlink(c_name(r.temp.view_of()))?; true } catch { std.os.Errno { .. } => false } }
     r.ins[0].give_back()
 }

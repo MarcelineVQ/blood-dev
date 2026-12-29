@@ -287,14 +287,23 @@ fn Regex.before(r: Regex, l: Letters, s: [u8], i: u64, inside: bool) -> u64 need
 /// How many bytes node `n` takes at `s[i]`, where the character `c` is; 0 when it does not match.
 fn Regex.takes(r: Regex, l: Letters, n: ReNode, s: [u8], i: u64, c: ReChar) -> u64 needs { Chars } {
     match n.kind {
-        RE_CHAR => if r.fine && !r.bytes { if c.byte.to_u32() == n.val { 1 } else { 0 } } else if c.code == n.val && !c.long && (c.good || n.val >= 128) { c.len } else { 0 },
+        RE_CHAR => if r.fine && !r.bytes { if c.byte.to_u32() == n.val { 1 } else { 0 } } else if (if c.code < 256 || c.len > 1 { c.code } else { s[i].to_u32() }) == n.val && !c.long && (c.good || n.val >= 128) { c.len } else { 0 },
         RE_LETTER => if c.good && c.code == n.val { c.len } else { 0 },
-        RE_SIMPLE => if c.good && c.code < 256 && !c.long && r.sets[n.val].has(c.code.to_u8()) { c.len } else { 0 },
-        RE_PERIOD => if (c.good || !l.wide) && !(c.code == '\n' && r.opt.lines) { c.len } else { 0 },
+        // A byte of its own may stand for a character past 255, as half-width kana do in Shift-JIS.
+        RE_SIMPLE => {
+            let b: u32 = if c.code < 256 { c.code } else if c.len == 1 && l.wide { (if r.opt.ignore_case { l.byte_case(s[i], 0) } else { s[i] }).to_u32() } else { 256 }
+            if (c.good || r.half(l, c)) && b < 256 && !c.long && r.sets[n.val].has(b.to_u8()) { c.len } else { 0 }
+        },
+        RE_PERIOD => if (c.good || !l.wide || r.half(l, c)) && !(c.code == '\n' && r.opt.lines) { c.len } else { 0 },
         RE_UTF8_PERIOD => if c.code < 128 { if c.code == '\n' && r.opt.lines { 0 } else { 1 } } else { long_utf8(s, i) },
         RE_COMPLEX => r.takes_set(l, r.sets[n.val], s, i, c),
         _ => 0,
     }
+}
+
+/// Whether `c`, a byte inside a character of an older set, would be a character on its own. glibc takes it for one.
+fn Regex.half(r: Regex, l: Letters, c: ReChar) -> bool needs { Chars } {
+    r.fine && (l.set is .System) && !c.good && l.wide_of(c.byte) != NO_CHAR
 }
 
 /// How the second byte of a long character is checked, by its first byte: how many bytes, and the least the second may be.
