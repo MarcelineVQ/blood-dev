@@ -5,7 +5,7 @@
 > The aim of the changes is to make Blood's command-line tools drop-in replacements for the ones they're modelled on, so existing scripts run unchanged:
 >
 > - **`bawk`** (`apps/bawk2`), for gawk. Adds `strtonum`, `strftime`, `gensub`, bit functions, `match` with an array, hex and octal numbers, and patterns like `\s` and `\<`. gawk features it doesn't support, such as `IGNORECASE` and `FPAT`, now stop with an error instead of being ignored. Missing columns behave as in gawk. [Details](apps/bawk2/README.md)
-> - **`bsed`** (`apps/bsed`), for GNU sed. Handles accented and other non-English letters as whole characters. When installed as `sed`, it passes anything it doesn't support to the system's own `sed`. [Details](apps/bsed/README.md)
+> - **`bwc`, `bdu`, `bsort` and `bsed`** (in `apps/`), for GNU `wc`, `du`, `sort` and `sed` on Linux with glibc. Installed or linked under the GNU name, each takes the same options and gives the same output, messages and exit codes, in every installed language, without calling the system's tool. They are replacements, not the originals: `--version` and `--help` give their own text, and a few rare cases differ. Most jobs run faster than with GNU's tools; a few, mainly very small ones, are slightly slower. Under their own names they keep Blood's own style. Details: [`bwc`](apps/bwc/README.md), [`bdu`](apps/bdu/README.md), [`bsort`](apps/bsort/README.md), [`bsed`](apps/bsed/README.md)
 >
 > We also changed the [Blood skill](skills/blood/SKILL.md) for coding agents: it now tells them to write property tests first for parsers, matchers, encoders, sorts and anything that can be compared with a reference.
 >

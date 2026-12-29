@@ -10,8 +10,9 @@ C locale: regexes match bytes with ASCII classes and ASCII case folding, as `LC_
 In a UTF-8 locale (`LC_ALL`, `LC_CTYPE`, `LANG`) they match characters, as GNU `sed` does there; text
 that is all ASCII still takes the byte engines.
 
-Started under the name `sed`, it is GNU `sed` 4.10 instead (`gnu/`): all its options and commands, its
-messages and exit codes, and its pattern rules in every language. Nothing is passed on to another `sed`.
+Started under the name `sed`, on Linux with glibc, it behaves like GNU `sed` 4.10 instead (`gnu/`): all its options
+and commands, its messages and exit codes, and its pattern rules in every language. It is not the original, and
+`--version` says so. Nothing is passed on to another `sed`. This mode uses `pkg/standin`, which has a small C file.
 
 Known differences in a UTF-8 locale: `\b`, `\<` and `\>` count a combining accent as part of the word, `I`
 does not match `ſ` for `s` when the pattern is plain ASCII, and an empty match never splits a character

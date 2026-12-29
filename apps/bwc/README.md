@@ -5,6 +5,11 @@ line, from 256 KiB reads over SIMD fast paths (`0` `unsafe`, no C files). It
 follows GNU `wc` except where [Compatibility with GNU `wc`](#compatibility-with-gnu-wc) lists a
 difference.
 
+Started under the name `wc`, on Linux with glibc, it behaves like GNU `wc` 9.12 instead: the same options, output,
+messages and exit codes in every installed language. It is not the original, and `--version` says so. Nothing is
+passed on to another `wc`. This mode uses `pkg/standin`, which has a small C file. The rest of this page is about
+the name `bwc`.
+
 ## Run
 
 `bwc` has no release archives yet. Build it from a checkout of this repository with

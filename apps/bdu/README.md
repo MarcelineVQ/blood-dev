@@ -8,6 +8,11 @@ abnormal-exit cleanup live in `std/rt/term_exit/` (including `host.blood`); Wind
 C sources; binds Darwin's `getattrlistbulk` syscall on macOS). The scan, reports and exports are
 pure Blood.
 
+Started under the name `du`, on Linux with glibc, it behaves like GNU `du` 9.12 instead: the same options, output,
+messages and exit codes in every installed language. It is not the original, and `--version` says so. Nothing is
+passed on to another `du`. This mode uses `pkg/standin`, which has a small C file. The rest of this page is about
+the name `bdu`.
+
 ## Highlights
 
 - **Interactive async streaming TUI:** Paints immediately before any filesystem call finishes, streams live byte/file/dir counters during scanning, surfaces paths wedged in the kernel after 2 seconds, and exits cleanly within 12 ms on `q` / `Esc` even when a worker is blocked in `openat`.

@@ -4,6 +4,11 @@ A Blood sort for C-locale text and binary records (declares `sysctl` via FFI in 
 compare numbers and versions, check order, merge sorted inputs, and sort files larger
 than memory. `-o` can name an input, including through a hard link or symlink.
 
+Started under the name `sort`, on Linux with glibc, it behaves like GNU `sort` 9.12 instead: the same options, output,
+messages and exit codes in every installed language, sort order included. It is not the original, and `--version` says so. Nothing is
+passed on to another `sort`. This mode uses `pkg/standin`, which has a small C file. The rest of this page is about
+the name `bsort`.
+
 ## Install
 
 ```sh
