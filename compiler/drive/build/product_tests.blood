@@ -429,6 +429,15 @@ test "a wasm32 module keeps a finished receipt that hits warm and misses on outp
         assert blood.drive_core.disk_read(mut disk, out)? != edited
         assert bp_build(db, root, wasm)? == 0
         assert blood.drive_core.disk_read(mut disk, out)? == edited
+
+        // A different --wasm-stack-size over the same path reaches wasm-ld and keeps its own slot.
+        let big_stack = Command.Build { entry: "app.main", out: out.clone(), target: "wasm32-unknown-unknown", wasm_stack_size: .Some(2_097_152u32) }
+        assert bp_build(db, root, big_stack)? == 0
+        let big_bytes = blood.drive_core.disk_read(mut disk, out)?
+        assert bp_wasm_magic(big_bytes.view_of()) && big_bytes != edited
+        let big_ino = bp_ino(out)
+        assert bp_build(db, root, big_stack)? == 0
+        assert bp_ino(out) == big_ino
     }
 }
 
@@ -785,14 +794,14 @@ test "refuses installing BuildFast when an external proved header disappears bef
         let fast = build_fast_proof(spec, proof, cutoff1, root_key, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk) ?? fail std.sys.io(std.sys.IoKind.Invalid, "expected settled BuildFast")
         assert build_fast_holds(fast, spec, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
         assert blood.emit.native_c_driver_id(cc_path, cc, host, disk) == .Some(fast.c_driver_id.clone())
-        let stale_fast = BuildFast { c_driver_id: "cfg2:absent:argv0:other", ..fast.clone() }
+        let stale_fast = BuildFast { c_driver_id: "cfg3:absent:argv0:other", ..fast.clone() }
         assert !build_fast_holds(stale_fast, spec, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk)
         let unv_cc = blood.emit.CcIdentity { trust: .Unverified, ..cc.clone() }
         assert blood.emit.native_c_driver_id(cc_path, unv_cc, host, disk) is .None
         assert !build_fast_holds(fast, spec, .Dev, .Executable, host, objs_dir, cc_path, unv_cc, mut disk)
         assert build_fast_stamps(spec, proof, cutoff1, root_key, .Dev, .Executable, host, objs_dir, cc_path, unv_cc, mut disk) is .Err(_)
         let stale_proof = proof.clone()
-        stale_proof.c_driver_id = "cfg2:absent:argv0:other"
+        stale_proof.c_driver_id = "cfg3:absent:argv0:other"
         assert build_fast_stamps(spec, stale_proof, cutoff1, root_key, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk) is .Err(e) && e == "C driver moved"
         stale_proof.c_driver_id = ""
         assert build_fast_stamps(spec, stale_proof, cutoff1, root_key, .Dev, .Executable, host, objs_dir, cc_path, cc, mut disk) is .Err(e) && e == "no C driver id"
@@ -2062,7 +2071,7 @@ test "build_product_install_dev_image rejects output digest mismatch and mid-bui
 
         let disk = blood.drive_core.system_disk()
         let vroot = V2Root { product: blood.query.member_product(blood_core.DefId { hi: 1, lo: 1 }, .Link), name: "app.main", native: blood.emit.NativeLinkSpec {}, path: "$dir/app" }
-        let .Some(pre) = build_product_probe_dev(vroot.native, host.clone(), objs_dir.clone(), false, mut disk) else { return }
+        let assert .Some(pre) = build_product_probe_dev(vroot.native, host.clone(), objs_dir.clone(), false, mut disk)
         let ximg = blood.dev_x64.Image { root: prov.clone(), provider: so_id, bodies: [], roots: .Program(true) }
         let pub_ok = blood.emit.DevPublished { image: .X64(ximg.clone()), primary_digest: .Some(out_digest), provider_tool: .Some(pre.provider_tool.clone()), provider_cc: .Some(pre.provider_cc.clone()) }
         let pub_none = blood.emit.DevPublished { image: .X64(ximg.clone()), primary_digest: .None, provider_tool: .Some(pre.provider_tool.clone()), provider_cc: .Some(pre.provider_cc.clone()) }
@@ -2655,7 +2664,7 @@ test "dev_x64 receipt uses sealed units manifest past BUILD_PRODUCT_DEV_MAX_COMP
         }
 
         let vroot = V2Root { product: blood.query.member_product(blood_core.DefId { hi: 1, lo: 1 }, .Link), name: "app.main", native: blood.emit.NativeLinkSpec {}, path: "src/main.blood" }
-        let .Some(pre) = build_product_probe_dev(vroot.native, host.clone(), objs_dir.clone(), false, mut disk) else { return }
+        let assert .Some(pre) = build_product_probe_dev(vroot.native, host.clone(), objs_dir.clone(), false, mut disk)
         let ximg = blood.dev_x64.Image { root: prov.clone(), provider: so_id, bodies: bodies.clone(), roots: .Program(true) }
         let published = blood.emit.DevPublished {
             image: .X64(ximg.clone()),

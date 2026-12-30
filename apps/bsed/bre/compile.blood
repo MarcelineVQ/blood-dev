@@ -277,14 +277,11 @@ priv fn push_regex_flags(mut out: str, flags: RegexFlags, lf_multiline: bool, nu
 
 /// Compile a raw sed pattern for the locale in `flags`: the byte engines, marked with where they need
 /// their Unicode-mode twin, or that twin alone for a pattern that is not ASCII.
-priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlags) -> CompiledRegex fails { SedError } {
-    if !flags.utf8 { return compile_regex_as(raw_pat, dialect, flags)? }
-    if merge_high_escapes(raw_pat) is .Some(merged) {
-        if std.bytes.is_valid_utf8(merged) { return compile_sed_regex(merged, dialect, flags)? }
-        // Part of a character.
-        return compile_regex_as(raw_pat, dialect, flags)?
-    }
-    if !std.bytes.is_valid_utf8(raw_pat) { return compile_regex_as(raw_pat, dialect, flags)? }
+priv fn compile_sed_regex(src_pat: [u8], dialect: RegexDialect, flags: RegexFlags) -> CompiledRegex fails { SedError } {
+    // Expanding escapes first makes `\xc3\xa9` the character `é`.
+    let norm = normalize_regex_escapes(src_pat, flags)?
+    let raw_pat: [u8] = norm.view_of()
+    if !flags.utf8 || !std.bytes.is_valid_utf8(raw_pat) { return compile_regex_as(raw_pat, dialect, flags)? }
     if !std.bytes.is_ascii(raw_pat) {
         let wide: RegexFlags = flags
         wide.wide = true
@@ -300,7 +297,8 @@ priv fn compile_sed_regex(raw_pat: [u8], dialect: RegexDialect, flags: RegexFlag
     re
 }
 
-/// Compile a raw sed pattern into the cheapest exact engine, over bytes or (`flags.wide`) characters.
+/// Compile a pattern already passed through `normalize_regex_escapes` into the cheapest exact engine, over
+/// bytes or (`flags.wide`) characters.
 ///
 /// Non-multiline patterns carry `(?s-u)` (dot matches LF); LF-multiline carries `(?m-u)`;
 /// NUL-multiline (`-z` with `m`/`M`) carries `(?-msu)` because callers split on NUL so `^`/`$`

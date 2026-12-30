@@ -18,30 +18,6 @@ priv const WIDE_SPACE: str = r"\x09-\x0d\x20\x{1680}\x{2000}-\x{2006}\x{2008}-\x
 priv const WIDE_ALNUM: str = r"\p{Alphabetic}\p{Nd}";
 priv const WIDE_CNTRL: str = r"\x00-\x1f\x7f-\x9f\x{2028}\x{2029}";
 
-/// `raw` with every escape for a byte of 128 or more (`\xc3`, `\o303`, `\d195`) replaced by that byte,
-/// so `\xc3\xa9` is `é`. `.None` when there is no such escape.
-priv fn merge_high_escapes(raw: [u8]) -> Option<Vec<u8>> {
-    let out: Vec<u8> = []
-    let found: bool = false
-    let i: u64 = 0u64
-    while i < raw.len {
-        if raw[i] == '\\' && i + 1u64 < raw.len {
-            let esc: SedEscape = gnu_escape(raw, i + 1u64, .Allow) ?? SedEscape {}
-            if esc.found && esc.val >= 128u8 {
-                out.push(esc.val)
-                found = true
-                i = esc.next
-                continue
-            }
-            out.push(raw[i])
-            i += 1u64
-        }
-        out.push(raw[i])
-        i += 1u64
-    }
-    if found { .Some(move out) } else { .None }
-}
-
 /// Whether the bracket items `inner` may hold non-ASCII characters: a named class, or a letter
 /// range in a dictionary-ordered locale.
 priv fn bracket_goes_wide(inner: [u8], flags: RegexFlags) -> bool {
@@ -154,6 +130,9 @@ priv fn wide_len(hay: [u8], at: u64) -> u64 {
     if want == 1u64 || want > hay.len - at || !std.bytes.is_valid_utf8(hay[at..at + want]) { return 1u64 }
     want
 }
+
+/// The code point `cp` as glibc compares it with the `I` flag: as a capital letter.
+priv fn fold_cp(cp: u32) -> u32 { std.text.upper_char(std.text.Char(cp)) }
 
 /// The code point of the valid character `c` (1 to 4 bytes).
 priv fn wide_cp(c: [u8]) -> u32 {
