@@ -24,6 +24,10 @@ pub const ARR_TAG_INT: u8 = 2u8;
 pub const ARR_TAG_FLOAT: u8 = 3u8;
 pub const ARR_TAG_STR: u8 = 4u8;
 pub const ARR_TAG_STRNUM: u8 = 5u8;
+/// A number made by `mkbool`.
+pub const ARR_TAG_BOOL: u8 = 6u8;
+/// The payload of an `ARR_TAG_STR` that is a typed regex.
+priv const ARR_REGEX_MARK: u64 = 0x6267_7265_7865_7021;
 
 pub const ARR_PAGE_SHIFT: u64 = 16;
 pub const ARR_PAGE_SIZE: u64 = 65_536;
@@ -86,6 +90,10 @@ pub fn AwkArray.new() -> AwkArray {
         last_key_len: 0u32, last_key_b0: 0u8, last_key_bm: 0u8, last_key_bl: 0u8,
     }
 }
+
+/// Whether nothing was ever stored in or cleared from it: gawk calls such a variable `untyped`.
+// ponytail: only looking (`k in a`, `for (k in a)`) makes it an array in gawk but not here.
+pub fn AwkArray.untouched(arr: AwkArray) -> bool { arr.clear_epoch == 0 && arr.entry_count == 0 && arr.used_slots == 0 }
 
 @inline(always)
 @overflow(wrap)
@@ -252,7 +260,14 @@ priv fn AwkArray.read_entry_val(arr: AwkArray, p: u64, s: u64) -> Val {
     if t == ARR_TAG_FLOAT { return Val.float(std.f64.from_bits(arr.payload_pages[p][s])) }
     if t == ARR_TAG_STR {
         let sid: StrId = if p < arr.str_id_pages.len() { arr.str_id_pages[p][s] } else { STR_EMPTY }
-        return Val.str_val(sid)
+        let v: Val = Val.str_val(sid)
+        if arr.payload_pages[p][s] == ARR_REGEX_MARK { v.flags = VAL_FLAG_REGEX }
+        return v
+    }
+    if t == ARR_TAG_BOOL {
+        let v: Val = Val.int(arr.payload_pages[p][s].to_i64())
+        v.flags = VAL_FLAG_BOOL
+        return v
     }
     if t == ARR_TAG_STRNUM {
         let sid: StrId = if p < arr.str_id_pages.len() { arr.str_id_pages[p][s] } else { STR_EMPTY }
@@ -265,14 +280,14 @@ priv fn AwkArray.read_entry_val(arr: AwkArray, p: u64, s: u64) -> Val {
 priv fn AwkArray.write_entry_val(mut arr: AwkArray, mut pool: StrPool, p: u64, s: u64, new_val: Val) {
     let old_t: u8 = arr.tag_pages[p][s]
     if old_t <= ARR_TAG_FLOAT && (new_val.is_int() || new_val.is_float()) {
-        arr.tag_pages[p][s] = if new_val.is_int() { ARR_TAG_INT } else { ARR_TAG_FLOAT }
+        arr.tag_pages[p][s] = if new_val.is_int() { if new_val.flags == VAL_FLAG_BOOL { ARR_TAG_BOOL } else { ARR_TAG_INT } } else { ARR_TAG_FLOAT }
         arr.payload_pages[p][s] = new_val.payload
         return
     }
     let slot: Val = arr.read_entry_val(p, s)
     replace_slot(mut pool, mut slot, new_val)
     if slot.is_int() {
-        arr.tag_pages[p][s] = ARR_TAG_INT
+        arr.tag_pages[p][s] = if slot.flags == VAL_FLAG_BOOL { ARR_TAG_BOOL } else { ARR_TAG_INT }
         arr.payload_pages[p][s] = slot.payload
         arr.clear_str_id_at(p, s)
         return
@@ -286,7 +301,7 @@ priv fn AwkArray.write_entry_val(mut arr: AwkArray, mut pool: StrPool, p: u64, s
     if slot.has_str_id() {
         let sid: StrId = slot.str_id()
         arr.tag_pages[p][s] = if slot.is_str() { ARR_TAG_STR } else { ARR_TAG_STRNUM }
-        arr.payload_pages[p][s] = if slot.is_str() { 0u64 } else { slot.payload }
+        arr.payload_pages[p][s] = if slot.is_str() { if slot.flags == VAL_FLAG_REGEX { ARR_REGEX_MARK } else { 0u64 } } else { slot.payload }
         if sid != STR_EMPTY {
             arr.ensure_str_id_pages()
             arr.str_id_pages[p][s] = sid

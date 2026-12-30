@@ -498,7 +498,7 @@ priv fn pass9_emit_func(
                     }
                     n_v_base
                 }
-                if ins.flags == BuiltinFn.Split.bytecode_tag() {
+                if tag_takes_array(ins.flags) {
                     let drop0: bool = rs.len() >= 1 && (!contig || (fv_last[rs[0].to_u64()] <= i.to_u32() && arg_is_unique_in(rs, 0)))
                     let drop1: bool = rs.len() >= 2 && (!contig || (fv_last[rs[1].to_u64()] <= i.to_u32() && arg_is_unique_in(rs, 1)))
                     let df: u32 = (if drop0 { 8u32 } else { 0u32 }) | (if drop1 { 16u32 } else { 0u32 })

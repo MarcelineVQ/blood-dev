@@ -51,6 +51,11 @@ pub fn StrId.from_dyn(idx: u32) -> StrId {
     StrId { raw: idx & STR_MAX_DYN_ID }
 }
 
+/// In `Val.flags` of a number made by `mkbool`.
+pub const VAL_FLAG_BOOL: u8 = 1;
+/// In `Val.flags` of the text of a typed regex, `@/re/`.
+pub const VAL_FLAG_REGEX: u8 = 2;
+
 /// 16-byte `Copy` tagged AWK value (8-byte aligned; 4 per 64 B cache line).
 /// - `Int`:     `payload` = `i64` bits in `[I53_MIN, I53_MAX]`, never `-0.0`.
 /// - `Float`:   `payload` = `f64.to_bits()` (including `-0.0`, `NaN`, infinities, `|x| > 2^53`).

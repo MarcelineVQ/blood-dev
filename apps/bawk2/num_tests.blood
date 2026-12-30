@@ -297,7 +297,7 @@ test "negative zero, non-finite, %a/%A, large precision, flags, and format_awk_n
     assert nt_bytes_eq(nt_fmt_awk(1e19, "%.6g"), "10000000000000000000")
     assert nt_bytes_eq(nt_fmt_awk(1e20, "%.6g"), "100000000000000000000")
     assert nt_bytes_eq(nt_fmt_awk(-1e20, "%.6g"), "-100000000000000000000")
-    assert nt_bytes_eq(nt_fmt_awk(1e30, "%.6g"), "1.00000000000000001988462483866e+30")
+    assert nt_bytes_eq(nt_fmt_awk(1e30, "%.6g"), "1000000000000000019884624838656")
     assert nt_bytes_eq(nt_fmt_awk(-9223372036854775808.0, "%.6g"), "-9223372036854775808")
     assert nt_bytes_eq(nt_fmt_awk(9223372036854775808.0, "%.6g"), "9223372036854775808")
     assert nt_bytes_eq(nt_fmt_awk(1.0 / 3.0, "%.6g"), "0.333333")

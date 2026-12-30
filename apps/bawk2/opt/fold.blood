@@ -17,7 +17,8 @@ priv fn inst_is_pure_dce_safe(ins: IrInst) -> bool {
             .Some(BuiltinFn.Atan2) | .Some(BuiltinFn.Cos) | .Some(BuiltinFn.Sin)
             | .Some(BuiltinFn.Exp) | .Some(BuiltinFn.Int) | .Some(BuiltinFn.Index)
             | .Some(BuiltinFn.Substr)
-            | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper) => true,
+            | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper)
+            | .Some(BuiltinFn.Typeof) | .Some(BuiltinFn.Isarray) | .Some(BuiltinFn.Mkbool) => true,
             _ => false,
         },
         _ => false,
@@ -52,7 +53,7 @@ priv fn inst_clobbers_mem(ins: IrInst) -> bool {
     match ins.kind {
         .CallFn | .SubOp | .Getline | .StG | .StL | .StSpec | .StFld | .IncFld
         | .ArrSt | .ArrAdd | .ArrDel | .ArrDelAll | .ForInBeg | .ForInNext | .ForInEnd => true,
-        .CallBuiltin => ins.flags == BuiltinFn.Split.bytecode_tag() || ins.flags == BuiltinFn.Match.bytecode_tag()
+        .CallBuiltin => tag_takes_array(ins.flags) || ins.flags == BuiltinFn.Match.bytecode_tag()
             || ins.flags == BuiltinFn.MatchCaps.bytecode_tag(),
         _ => false,
     }

@@ -436,7 +436,7 @@ priv fn vm_op_getline_slow(mut vm: Vm, d_abs: u64, aux_off: u64, flags: u8, i_ba
 }
 
 priv fn vm_op_getline(mut vm: Vm, d_abs: u64, aux_off: u64, flags: u8, i_base: u64, v_base: u64, slot_base: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    if !(std.os.target() is .Windows) && vm.rs.len() == 1 {
+    if !(std.os.target() is .Windows) && vm.rs.len() == 1 && !vm.prog.uses_rt {
         let sep: u8 = vm.rs.view_of()[0]
         if flags == VM_GL_INTO_VAR && !(vm.reader.src is ReaderSource.Closed) && vm.prog.aux[aux_off] == VM_TGT_GLOBAL_V {
             if take_delimited_for(mut vm.reader, sep, false) is .Some((lo, hi)) {

@@ -1,11 +1,7 @@
-/// The gawk builtins `bawk` supports: `strtonum`, `strftime`, `gensub`, the bit functions, and
-/// the capture half of `match(s, re, arr)` (the parser splits its groups into `arr`).
+/// The gawk builtins `bawk` supports. The ones that fill arrays (`match` with three arguments,
+/// `split` with four, `patsplit`, `asort`, `asorti`) put their entries in `vm.hold`, and the
+/// `ArrFill` calls the parser wraps around them store those.
 namespace bawk2;
-
-/// Separates the groups `match(s, re, arr)` hands to `split`.
-/// ponytail: text holding these two control bytes in a row splits wrongly; fill `arr` directly if that ever matters.
-/// A group that took no part in the match is set to `""`; gawk leaves it out of `arr`.
-priv const CAPS_SEP: str = "\x1c\x1d"
 
 /// Compiled patterns kept for their groups; a program uses a handful, so a full list just starts over.
 priv const CAPS_KEEP: u64 = 32
@@ -13,6 +9,38 @@ priv const CAPS_KEEP: u64 = 32
 priv struct CapsRegex {
     pat: std.bytes.Bytes,
     m: regex.Matcher,
+    /// For each group the one around it, 0 being the whole match.
+    outer: Vec<u64>,
+}
+
+/// Which group stands directly in which, from the pattern's brackets.
+priv fn group_nesting(pat: [u8]) -> Vec<u64> {
+    let outer: Vec<u64> = [0u64]
+    let open: Vec<u64> = [0u64]
+    let i: u64 = 0
+    while i < pat.len {
+        let b: u8 = pat[i]
+        i += 1
+        if b == '\\' { i += 1; continue }
+        if b == '[' {
+            if i < pat.len && pat[i] == '^' { i += 1 }
+            if i < pat.len && pat[i] == ']' { i += 1 }
+            while i < pat.len && pat[i] != ']' {
+                if pat[i] == '[' && i + 1 < pat.len && is_posix_bracket_kind(pat[i + 1]) {
+                    let kind: u8 = pat[i + 1]
+                    i += 2
+                    while i + 1 < pat.len && !(pat[i] == kind && pat[i + 1] == ']') { i += 1 }
+                    i += 1
+                } else if pat[i] == '\\' { i += 1 }
+                i += 1
+            }
+            i += 1
+        } else if b == '(' {
+            outer.push(open[open.len() - 1])
+            open.push(outer.len() - 1)
+        } else if b == ')' && open.len() > 1 { let _ = open.pop() ?? 0 }
+    }
+    outer
 }
 
 priv fn vm_arg_bytes(mut vm: Vm, reg: u64) -> std.bytes.Bytes {
@@ -34,45 +62,319 @@ priv fn vm_groups(mut vm: Vm, pat: [u8], text: [u8]) -> Vec<Option<(u64, u64)>> 
         let m: regex.Matcher = compile_caps(pat, vm.enc, vm.posix_mode) catch { e => fail vm_regex_err(e) }
         let key: std.bytes.Bytes = std.bytes.Bytes.new()
         key.push_bytes(pat)
-        vm.caps_res.push(CapsRegex { pat: move key, m: move m })
+        vm.caps_res.push(CapsRegex { pat: move key, m: move m, outer: group_nesting(pat) })
     }
     let out: Vec<Option<(u64, u64)>> = []
     let found: buf<regex.Captures> = regex.pike_captures_all_bytes(vm.caps_res[at].m, text)
     if found.len() > 0 {
         for g in 1..found[0].len() { out.push(found[0].group(g)) }
+        // A repeated group's inner groups count only from its last round: earlier ones lie outside it.
+        for g in 0..out.len() {
+            let .Some((lo, hi)) = out[g] else { continue }
+            let up: u64 = vm.caps_res[at].outer[g + 1]
+            if up == 0 { continue }
+            let inside: bool = match out[up - 1] { .Some((ulo, uhi)) => lo >= ulo && hi <= uhi, .None => false }
+            if !inside { out[g] = .None }
+        }
     }
     out
 }
 
-/// `match` for the three-argument form: sets `RSTART`/`RLENGTH`, keeps the matched text for
-/// [[BuiltinFn.MatchText]], and returns the groups joined by [[CAPS_SEP]].
+/// An entry on its way into an array.
+pub struct HoldEnt {
+    key: std.bytes.Bytes,
+    val: Val,
+}
+
+/// Empties both holding lists; an error between a builtin and its `ArrFill` can leave entries behind.
+priv fn vm_hold_clear(mut vm: Vm) {
+    for w in 0..2 {
+        for i in 0..vm.hold[w].len() { drop_slot(mut vm.str_pool, mut vm.hold[w][i].val) }
+        vm.hold[w].clear()
+    }
+}
+
+priv fn hold_num(mut hold: Vec<HoldEnt>, n: u64, val: Val) {
+    let key: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    key.push_u64(n)
+    hold.push(HoldEnt { key: move key, val })
+}
+
+/// `match` for the three-argument form: sets `RSTART`/`RLENGTH`, holds the whole match and its
+/// groups with their positions (a group that took no part is left out), and returns `RSTART`.
 @cold
-priv fn vm_match_caps(mut vm: Vm, base: u64) -> Val fails { RuntimeError } {
-    let hay: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+priv fn vm_match_caps(mut vm: Vm, base: u64) -> f64 fails { RuntimeError } {
+    vm_hold_clear(mut vm)
+    let hay_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let hay: [u8] = hay_b.view_of()
     let pat: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 1)
     let h: RegexHandle = vm.re_cache.get_or_compile(pat.view_of(), vm.enc, vm.posix_mode, false) catch { e => fail vm_regex_err(e) }
-    let hit: Option<MatchSpan> = vm.re_cache.find_from(h, hay.view_of(), 0, 0)
+    let hit: Option<MatchSpan> = vm.re_cache.find_from(h, hay, 0, 0)
     vm_drop_opt_val(mut vm.str_pool, mut vm.rstart_ov)
     vm_drop_opt_val(mut vm.str_pool, mut vm.rlength_ov)
-    vm.caps_text.clear()
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    match hit {
-        .Some(sp) => {
-            let c0: u64 = byte_off_to_char_idx(hay.view_of(), sp.lo, vm.enc)
-            let c1: u64 = byte_off_to_char_idx(hay.view_of(), sp.hi, vm.enc)
-            vm.rstart = (c0 + 1).to_f64()
-            vm.rlength = (c1 - c0).to_f64()
-            let text: [u8] = hay.view_range(sp.lo, sp.hi)
-            vm.caps_text.push_bytes(text)
-            let groups: Vec<Option<(u64, u64)>> = vm_groups(mut vm, pat.view_of(), text)?
-            for g in 0..groups.len() {
-                if g > 0 { out.push_str(CAPS_SEP) }
-                if groups[g] is .Some((lo, hi)) { out.push_bytes(text[lo..hi]) }
+    vm.rstart = 0.0
+    vm.rlength = -1.0
+    if hit is .Some(sp) {
+        let spans: Vec<Option<(u64, u64)>> = [.Some((0, sp.hi - sp.lo))]
+        for g in vm_groups(mut vm, pat.view_of(), hay[sp.lo..sp.hi])? { spans.push(g) }
+        for g in 0..spans.len() {
+            let .Some((lo, hi)) = spans[g] else { continue }
+            let c0: u64 = byte_off_to_char_idx(hay, sp.lo + lo, vm.enc)
+            let c1: u64 = byte_off_to_char_idx(hay, sp.lo + hi, vm.enc)
+            let text: Val = materialize_bytes(mut vm.str_pool, hay[sp.lo + lo..sp.lo + hi], true)?
+            hold_num(mut vm.hold[0], g, text)
+            for (name, n) in [("start", c0 + 1), ("length", c1 - c0)] {
+                let key: std.bytes.Bytes = std.bytes.Bytes.new()
+                key.push_u64(g)
+                key.push_bytes(vm.subsep.view_of())
+                key.push_str(name)
+                vm.hold[0].push(HoldEnt { key: move key, val: Val.int(n.to_i64()) })
             }
-        },
-        .None => { vm.rstart = 0.0; vm.rlength = -1.0 },
+            if g == 0 { vm.rstart = (c0 + 1).to_f64(); vm.rlength = (c1 - c0).to_f64() }
+        }
     }
-    Val.str_val(vm.str_pool.alloc_bytes(out.view_of())?)
+    vm.rstart
+}
+
+/// `split` with separators: holds the fields, then what stood between them.
+@cold
+priv fn vm_split_seps(mut vm: Vm, base: u64) -> f64 fails { RuntimeError } {
+    vm_hold_clear(mut vm)
+    let src_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let src: [u8] = src_b.view_of()
+    let sep: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 1)
+    let is_re: bool = vm_vreg_to_num(mut vm, base + 2)? != 0.0
+    let snap: FsSnap = vm_compile_fs_snap_ex(sep.view_of(), false, is_re, vm.enc, vm.posix_mode, mut vm.re_cache)?
+    split_slice_fields(src, snap, vm.enc, mut vm.split_rec.fields, mut vm.re_cache)
+    vm_unpin_fs_snap(mut vm.re_cache, snap)
+    let n: u64 = vm.split_rec.fields.len()
+    let at: u64 = 0
+    for i in 0..n {
+        let fr: FieldRef = vm.split_rec.fields[i]
+        // Only blanks before the first field and after the last one count, and only if there are any.
+        if i > 0 || fr.lo > 0 { hold_num(mut vm.hold[1], i, materialize_bytes(mut vm.str_pool, src[at..fr.lo], true)?) }
+        hold_num(mut vm.hold[0], i + 1, materialize_bytes(mut vm.str_pool, src[fr.lo..fr.hi()], true)?)
+        at = fr.hi()
+    }
+    if snap is .DefaultSpace && at < src.len { hold_num(mut vm.hold[1], n, materialize_bytes(mut vm.str_pool, src[at..src.len], true)?) }
+    n.to_f64()
+}
+
+/// `patsplit`: holds what the pattern matches, then what stood before, between and after.
+@cold
+priv fn vm_patsplit(mut vm: Vm, base: u64) -> f64 fails { RuntimeError } {
+    vm_hold_clear(mut vm)
+    let src_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let src: [u8] = src_b.view_of()
+    let pat: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 1)
+    if pat.is_empty() { fail RuntimeError { msg: "patsplit: third argument must be non-null" } }
+    if src.len == 0 { return 0.0 }
+    let h: RegexHandle = vm.re_cache.get_or_compile(pat.view_of(), vm.enc, vm.posix_mode, false) catch { e => fail vm_regex_err(e) }
+    let n: u64 = 0
+    let done: u64 = 0
+    let at: u64 = 0
+    let prev_end: Option<u64> = .None
+    while at <= src.len {
+        // gawk starts afresh after each match: `^` and `\<` can match there again.
+        let .Some(sp) = vm.re_cache.find_from(h, src[at..src.len], 0, 0) else { break }
+        sp.lo += at
+        sp.hi += at
+        let empty: bool = sp.lo == sp.hi
+        // An empty match right after a real one doesn't count, as in gsub.
+        if !(empty && prev_end is .Some(pe) && pe == sp.lo) {
+            hold_num(mut vm.hold[1], n, materialize_bytes(mut vm.str_pool, src[done..sp.lo], true)?)
+            n += 1
+            hold_num(mut vm.hold[0], n, materialize_bytes(mut vm.str_pool, src[sp.lo..sp.hi], true)?)
+            done = sp.hi
+        }
+        if empty {
+            if sp.lo >= src.len { break }
+            at = sp.lo + decode_unit(src, sp.lo, vm.enc).byte_len
+        } else {
+            prev_end = .Some(sp.hi)
+            at = sp.hi
+        }
+    }
+    hold_num(mut vm.hold[1], n, materialize_bytes(mut vm.str_pool, src[done..src.len], true)?)
+    n.to_f64()
+}
+
+priv fn hold_array(mut hold: Vec<HoldEnt>, arr: AwkArray, mut pool: StrPool) {
+    let cur: u64 = 0
+    while arr.iter_next_idx(mut cur, arr.entry_count, arr.clear_epoch) is .Some(i) {
+        let key: std.bytes.Bytes = std.bytes.Bytes.new()
+        arr.copy_key_into(i, mut key)
+        hold.push(HoldEnt { key: move key, val: copy_slot(mut pool, arr.read_entry_at(i)) })
+    }
+}
+
+/// Holds a copy of the array stored at `(tag, id)`.
+priv fn vm_hold_load(mut vm: Vm, tag: u8, id: u64) needs { std.sys.Env } {
+    vm_hold_clear(mut vm)
+    if tag == 0u8 { hold_array(mut vm.hold[0], vm.globals_arr[id], mut vm.str_pool) }
+    else if tag == 1u8 { hold_array(mut vm.hold[0], vm.array_pool.arrays[id], mut vm.str_pool) }
+    else if tag == 2u8 { hold_array(mut vm.hold[0], vm.argv_arr, mut vm.str_pool) }
+    else { vm_ensure_environ_loaded(mut vm); hold_array(mut vm.hold[0], vm.environ_arr, mut vm.str_pool) }
+}
+
+/// Gives the loop just begun over `(tag, id)` its keys in the order `PROCINFO["sorted_in"]` names, if any.
+@cold
+priv fn vm_sort_loop(mut vm: Vm, info: u64, tag: u8, id: u64) needs { std.sys.Env } fails { RuntimeError } {
+    if vm.hold_ready { vm.hold_ready = false; return vm_loop_over_held(mut vm) }
+    let how: std.bytes.Bytes = std.bytes.Bytes.new()
+    if vm.globals_arr[info].get("sorted_in", vm.sip_key) is .Some(v) { vm_val_to_bytes_into(mut vm, v, mut how) }
+    if how.is_empty() { return }
+    vm_hold_load(mut vm, tag, id)
+    vm_hold_sort(mut vm, std.text.from_utf8_lossy(how.view_of()))?
+    vm_loop_over_held(mut vm)
+}
+
+priv fn vm_loop_over_held(mut vm: Vm) {
+    let keys: Vec<std.bytes.Bytes> = []
+    for i in 0..vm.hold[0].len() { keys.push(std.mem.take(mut vm.hold[0][i].key)) }
+    vm_hold_clear(mut vm)
+    vm.sorted.push(move keys)
+    vm.iters[vm.iters.len() - 1].sorted = vm.sorted.len()
+}
+
+/// `ArrLoad(v, arr)` holds a copy of `arr`; `ArrFill(v, arr)` replaces `arr` with the first held
+/// list. Both return `v`. The operands are laid out as for `split`.
+@cold
+priv fn vm_arr_op(mut vm: Vm, load: bool, aux_off: u64, v_base: u64, slot_base: u64) -> Val needs { std.sys.Env } fails { RuntimeError } {
+    let kind: u8 = (vm.prog.aux[aux_off + 2] & 3u32).to_u8()
+    let root: VarRoot = vm_resolve_arr_root(mut vm, kind, vm.prog.aux[aux_off + 3], slot_base)?
+    let (tag, id) = vm_root_to_storage(vm, root)?
+    if load { vm_hold_load(mut vm, tag, id) } else {
+        vm_arr_clear(mut vm, tag, id)
+        let next: Vec<HoldEnt> = std.mem.take(mut vm.hold[1])
+        let ents: Vec<HoldEnt> = std.mem.replace(mut vm.hold[0], move next)
+        for i in 0..ents.len() { vm_arr_set(mut vm, tag, id, ents[i].key.view_of(), ents[i].val) }
+    }
+    let r: u64 = v_base + vm.prog.aux[aux_off].to_u64()
+    vm_pin_vreg(mut vm, r)?
+    copy_slot(mut vm.str_pool, vm.v_regs[r])
+}
+
+/// What `SORT_BY_FUNCTION` in the parser does with the held entries: 0 gives one more than their number if `a`
+/// names a compare function, 1 and 2 give the key and value of entry `a`, 3 starts anew, 4 adds key `a` with value `b`,
+/// 5 has the next loop take them if they were sorted.
+@cold
+priv fn vm_held(mut vm: Vm, base: u64, argc: u64) -> Val fails { RuntimeError } {
+    let what: i64 = vm_vreg_to_num(mut vm, base)?.to_i64()
+    if what == 0 {
+        let name: str = std.text.from_utf8_lossy(vm_arg_bytes(mut vm, base + 1).view_of())
+        for f in vm.prog.funcs {
+            if f.name == name && f.n_params >= 4 && !name.starts_with("__bawk_") {
+                // gawk finds whole numbers in rising order, which shows when entries tie.
+                vm_hold_sort(mut vm, "@ind_num_asc")?
+                return Val.num((vm.hold[0].len() + 1).to_f64())
+            }
+        }
+    } else if what <= 2 {
+        let i: u64 = vm_vreg_to_num(mut vm, base + 1)?.to_u64() - 1
+        return if what == 1 { materialize_bytes(mut vm.str_pool, vm.hold[0][i].key.view_of(), false)? } else { copy_slot(mut vm.str_pool, vm.hold[0][i].val) }
+    } else if what == 3 { vm_hold_clear(mut vm) } else if what == 4 {
+        let key: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 1)
+        vm_pin_vreg(mut vm, base + 2)?
+        let val: Val = copy_slot(mut vm.str_pool, vm.v_regs[base + 2])
+        vm.hold[0].push(HoldEnt { key: move key, val })
+    } else {
+        vm.hold_ready = std.bytes.eq(vm_arg_bytes(mut vm, base + 1).view_of(), "@unsorted")
+        if !vm.hold_ready { vm_hold_clear(mut vm) }
+    }
+    Val.int(0)
+}
+
+/// What sorting looks at in a held entry.
+priv struct SortKey {
+    at: u64,
+    key: std.bytes.Bytes,
+    key_num: f64,
+    text: std.bytes.Bytes,
+    num: f64,
+    is_num: bool,
+}
+
+/// Numeric order with NaN after everything else.
+priv fn cmp_nums(a: f64, b: f64) -> std.Ordering {
+    if a < b || (b.is_nan() && !a.is_nan()) { return .Less }
+    if a > b || (a.is_nan() && !b.is_nan()) { return .Greater }
+    .Equal
+}
+
+priv fn whole_index(k: [u8]) -> bool {
+    for c in k { if c < '0' || c > '9' { return false } }
+    k.len > 0 && (k.len == 1 || k[0] != '0')
+}
+
+/// gawk's named orders, `what` being one of `ind_str`, `ind_num`, `val_str`, `val_num`, `val_type`.
+/// Entries that tie are put in index order, so the result doesn't depend on how arrays are stored.
+priv fn cmp_sort_keys(a: SortKey, b: SortKey, what: str, down: bool) -> std.Ordering {
+    let by_text: std.Ordering = std.bytes.cmp(a.text.view_of(), b.text.view_of())
+    let first: std.Ordering = if what == "ind_str" { .Equal }
+        else if what == "ind_num" { cmp_nums(a.key_num, b.key_num) }
+        else if what == "val_str" { by_text }
+        else if what == "val_num" { let c = cmp_nums(a.num, b.num); if c is .Equal { by_text } else { c } }
+        else if a.is_num != b.is_num { if a.is_num { .Less } else { .Greater } }
+        else if a.is_num { cmp_nums(a.num, b.num) } else { by_text }
+    if !(first is .Equal) { return first }
+    // As in gawk, whole numbers that tie stay in rising order in both directions, after anything that sorts before digits.
+    let (na, nb): (bool, bool) = (whole_index(a.key.view_of()), whole_index(b.key.view_of()))
+    if what.starts_with("ind") || !(na || nb) { return std.bytes.cmp(a.key.view_of(), b.key.view_of()) }
+    if na && nb { return if down { cmp_nums(b.key_num, a.key_num) } else { cmp_nums(a.key_num, b.key_num) } }
+    let other: [u8] = if na { b.key.view_of() } else { a.key.view_of() }
+    let before: bool = !down && (other.len == 0 || other[0] < '0')
+    if before == na { .Greater } else { .Less }
+}
+
+/// Puts the held entries in the order `how` names.
+priv fn vm_hold_sort(mut vm: Vm, how: str) fails { RuntimeError } {
+    if how == "@unsorted" { return }
+    let down: bool = how.ends_with("_desc")
+    let what: str = how.replace("@", "").replace("_desc", "").replace("_asc", "")
+    let known: bool = what == "ind_str" || what == "ind_num" || what == "val_str" || what == "val_num" || what == "val_type"
+    if !known || "@${what}_${if down { "desc" } else { "asc" }}" != how {
+        for i in 0..vm.prog.funcs.len() {
+            if vm.prog.funcs[i].name == how { fail RuntimeError { msg: "sort comparison function '$how' takes fewer than 4 arguments" } }
+        }
+        fail RuntimeError { msg: "sort comparison function '$how' is not defined" }
+    }
+    let keys: Vec<SortKey> = []
+    for i in 0..vm.hold[0].len() {
+        let v: Val = vm.hold[0][i].val
+        let text: std.bytes.Bytes = std.bytes.Bytes.new()
+        vm_val_to_bytes_into(mut vm, v, mut text)
+        keys.push(SortKey {
+            at: i,
+            key: vm.hold[0][i].key.clone(),
+            key_num: parse_prefix_f64(vm.hold[0][i].key.view_of()),
+            text: move text,
+            num: val_to_num(v, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of()),
+            is_num: !v.is_str(),
+        })
+    }
+    if down { keys.sort_by { a, b => cmp_sort_keys(b, a, what, true) } } else { keys.sort_by { a, b => cmp_sort_keys(a, b, what, false) } }
+    let out: Vec<HoldEnt> = []
+    for k in 0..keys.len() { out.push(HoldEnt { key: std.mem.take(mut vm.hold[0][keys[k].at].key), val: vm.hold[0][keys[k].at].val }) }
+    vm.hold[0] = out
+}
+
+/// `asort`/`asorti` on the held copy of the source: sorts it and numbers the values (or indices) from 1.
+@cold
+priv fn vm_asort(mut vm: Vm, base: u64, indices: bool) -> f64 fails { RuntimeError } {
+    let how_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let how: str = std.text.from_utf8_lossy(how_b.view_of())
+    if how.is_empty() { how = if indices { "@ind_str_asc" } else { "@val_type_asc" } }
+    vm_hold_sort(mut vm, how)?
+    for i in 0..vm.hold[0].len() {
+        if indices {
+            let v: Val = materialize_bytes(mut vm.str_pool, vm.hold[0][i].key.view_of(), false)?
+            replace_slot(mut vm.str_pool, mut vm.hold[0][i].val, v)
+        }
+        vm.hold[0][i].key.clear()
+        vm.hold[0][i].key.push_u64(i + 1)
+    }
+    vm.hold[0].len().to_f64()
 }
 
 /// Appends a `gensub` replacement: `\0`-`\9` and `&` insert text, any other `\q` is `q`.
@@ -179,60 +481,117 @@ priv fn vm_bits(mut vm: Vm, bf: BuiltinFn, base: u64, argc: u64) -> f64 fails { 
     bits_result(acc)
 }
 
-/// `strftime(format [, seconds [, utc]])`, in English, for the codes that don't depend on the
-/// system's language or time zone names; any other code is an error, not a wrong date.
+/// An argument read as true or false.
+priv fn vm_flag_arg(mut vm: Vm, reg: u64) -> bool fails { RuntimeError } {
+    let u: std.bytes.Bytes = vm_arg_bytes(mut vm, reg)
+    if vm.v_regs[reg].is_str() { u.len() > 0 } else { vm_vreg_to_num(mut vm, reg)? != 0.0 }
+}
+
+/// `strftime([format [, seconds [, utc]]])` in the language of `LC_TIME`, as the C library prints it.
 @cold
-priv fn vm_strftime(mut vm: Vm, base: u64, argc: u64) -> Val needs { std.sys.Clock } fails { RuntimeError } {
-    let fmt_b: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
-    let fmt: [u8] = fmt_b.view_of()
+priv fn vm_strftime(mut vm: Vm, base: u64, argc: u64) -> Val needs { std.sys.Clock, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    let fmt: std.bytes.Bytes = std.bytes.Bytes.new()
+    if argc > 0 { fmt = vm_arg_bytes(mut vm, base) } else { fmt.push_str("%a %b %e %H:%M:%S %Z %Y") }
     let secs: i64 = if argc > 1 { vm_f64_to_i64(vm_vreg_to_num(mut vm, base + 1)?.floor()) } else { std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000) }
-    if secs > 9_223_372_035 || secs < -9_223_372_035 {
-        fail RuntimeError { msg: "strftime: $secs seconds is out of range (is it in milliseconds?)" }
-    }
-    let utc: bool = argc > 2 && {
-        let u: std.bytes.Bytes = vm_arg_bytes(mut vm, base + 2)
-        if vm.v_regs[base + 2].is_str() { u.len() > 0 } else { vm_vreg_to_num(mut vm, base + 2)? != 0.0 }
-    }
-    let t: std.time.Timestamp = std.time.Timestamp { ns: secs * 1_000_000_000 }
-    let off: i64 = if utc { 0 } else {
-        std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => fail RuntimeError { msg: "strftime: can't read the local time zone" } }
-    }
-    let dt: std.time.DateTime = std.time.at_offset(t, off)
+    // The C library gives up where the year needs more than 32 bits.
+    if secs > 67_767_976_233_446_399 || secs < -67_768_040_609_712_000 { return vm_empty_str(mut vm)? }
+    // ponytail: years before 0 are refused, as the shared formatter counts years from 0.
+    if secs < -62_167_132_800 { fail RuntimeError { msg: "strftime: $secs seconds is too long ago" } }
+    let utc: bool = argc > 2 && vm_flag_arg(mut vm, base + 2)?
+    let same: bool = match vm.dates { .Some(d) => std.bytes.eq(d.format.view_of(), fmt.view_of()), .None => false }
+    if !same { vm.dates = .Some(standin.Dates.plain(fmt.view_of())) }
+    let off: Option<i64> = if utc { .None } else { .Some(zone_offset_at(secs)?) }
+    // For `%s` the C library takes Greenwich time for local winter time.
+    let epoch: i64 = if utc { unix_time(mut vm, secs, 0)? } else { secs }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < fmt.len {
-        if fmt[i] != '%' || i + 1 >= fmt.len { out.push_byte(fmt[i]); i += 1; continue }
-        let c: u8 = fmt[i + 1]
-        i += 2
-        let spec: str = match c {
-            'Y' => "%Y", 'y' => "%y", 'm' => "%m", 'd' => "%d", 'e' => "%e", 'H' => "%H", 'M' => "%M",
-            'S' => "%S", 'a' => "%a", 'A' => "%A", 'b' | 'h' => "%b", 'B' => "%B", 'F' => "%F", 'T' => "%T",
-            'R' => "%H:%M", 'D' => "%m/%d/%y", 'n' => "\n", 't' => "\t", '%' => "%%",
-            _ => "",
-        }
-        if spec.len() > 0 { out.push_str(std.time.format_civil(dt, spec)); continue }
-        if c == 's' { out.push_i64(secs); continue }
-        if c == 'p' { out.push_str(if dt.time.hour < 12 { "AM" } else { "PM" }); continue }
-        if c == 'I' {
-            let h12: u64 = (dt.time.hour.to_u64() + 11) % 12 + 1
-            if h12 < 10 { out.push_byte('0') }
-            out.push_u64(h12); continue
-        }
-        if c == 'j' {
-            let jan1: std.time.Date = std.time.Date { year: dt.date.year, month: std.time.Month(1), day: std.time.Day(1) }
-            let n: u64 = (std.time.days_from_civil(dt.date) - std.time.days_from_civil(jan1)).to_u64() + 1
-            if n < 100 { out.push_byte('0') }
-            if n < 10 { out.push_byte('0') }
-            out.push_u64(n); continue
-        }
-        if c == 'z' {
-            let mins: u64 = (if off < 0 { -off } else { off }).to_u64() / 60
-            out.push_byte(if off < 0 { '-' } else { '+' })
-            for d in [mins / 60 / 10, mins / 60 % 10, mins % 60 / 10, mins % 10] { out.push_u64(d) }
-            continue
-        }
-        let shown: str = std.text.from_utf8_lossy(fmt[i - 1..i])
-        fail RuntimeError { msg: "strftime: %$shown isn't supported by bawk; use gawk or another code" }
-    }
+    if vm.dates is .Some(d) { standin.push_plain_date(mut out, d, secs, off, epoch) }
     Val.str_val(vm.str_pool.alloc_bytes(out.view_of())?)
+}
+
+priv fn vm_empty_str(mut vm: Vm) -> Val fails { RuntimeError } { Val.str_val(vm.str_pool.alloc_bytes("")?) }
+
+/// Days from 1970-01-01 to the first of month `m` (counted from January = 0, any size) of year `y`.
+priv fn month_start_day(y0: i64, m: i64) -> i64 {
+    // Years start in March here, so a leap day comes last.
+    let mm: i64 = y0 * 12 + m - 2
+    let y: i64 = std.i64.div_floor(mm, 12)
+    let mp: i64 = mm - y * 12
+    y * 365 + std.i64.div_floor(y, 4) - std.i64.div_floor(y, 100) + std.i64.div_floor(y, 400) + (153 * mp + 2) / 5 - 719_468
+}
+
+/// The local zone's offset at `secs`. After the clock's range (1677-2262) it asks about the same
+/// moment in a year near the end of it that starts on the same weekday and has as many days.
+priv fn zone_offset_at(secs: i64) -> i64 needs { std.sys.Clock } fails { RuntimeError } {
+    let t: i64 = secs
+    if t > 9_000_000_000 {
+        let y: i64 = 1970 + t / 31_556_952
+        if month_start_day(y, 0) * 86_400 > t { y -= 1 }
+        if month_start_day(y + 1, 0) * 86_400 <= t { y += 1 }
+        let start: i64 = month_start_day(y, 0)
+        let days: i64 = month_start_day(y + 1, 0) - start
+        for near_y in 2227..2255 {
+            let near: i64 = near_y.to_i64()
+            let s0: i64 = month_start_day(near, 0)
+            if (start - s0) % 7 == 0 && month_start_day(near + 1, 0) - s0 == days { t += (s0 - start) * 86_400; break }
+        }
+    }
+    if t < -9_000_000_000 { t = -9_000_000_000 }
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: t * 1_000_000_000 }) catch {
+        std.sys.IoError { .. } => fail RuntimeError { msg: "mktime: can't read the local time zone" },
+    }
+}
+
+/// `mktime("YYYY MM DD HH MM SS [DST]" [, utc])`, or -1 when the text isn't a date.
+@cold
+priv fn vm_mktime(mut vm: Vm, base: u64, argc: u64) -> f64 needs { std.sys.Clock, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    let txt: std.bytes.Bytes = vm_arg_bytes(mut vm, base)
+    let s: [u8] = txt.view_of()
+    let f: [i64; 7] = [0, 0, 0, 0, 0, 0, -1]
+    let n: u64 = 0
+    let i: u64 = 0
+    while n < 7 {
+        while i < s.len && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) { i += 1 }
+        let neg: bool = i < s.len && s[i] == '-'
+        if neg || (i < s.len && s[i] == '+') { i += 1 }
+        if i >= s.len || s[i] < '0' || s[i] > '9' { break }
+        let v: i64 = 0
+        while i < s.len && s[i] >= '0' && s[i] <= '9' {
+            if v < 100_000_000_000_000 { v = v * 10 + (s[i] - '0').to_i64() }
+            i += 1
+        }
+        f[n] = if neg { -v } else { v }
+        n += 1
+    }
+    if n < 6 { return -1.0 }
+    for k in 0..5 { if f[k] > 2_147_485_547 || f[k] < -2_147_483_648 { return -1.0 } }
+    let wall: i64 = (month_start_day(f[0], f[1] - 1) + f[2] - 1) * 86_400 + f[3] * 3600 + f[4] * 60 + f[5]
+    if argc > 1 && vm_flag_arg(mut vm, base + 1)? { return wall.to_f64() }
+    unix_time(mut vm, wall, f[6])?.to_f64()
+}
+
+/// The moment local clocks show `wall`, counted in seconds as if in Greenwich. `summer` says whether
+/// summer time applies: 1 or more yes, 0 no, below 0 unknown.
+priv fn unix_time(mut vm: Vm, wall: i64, summer: i64) -> i64 needs { std.sys.Clock, std.sys.Fs, std.sys.Env } fails { RuntimeError } {
+    let before: i64 = zone_offset_at(wall - 86_400)?
+    let after: i64 = zone_offset_at(wall + 86_400)?
+    let big: i64 = if before > after { before } else { after }
+    let small: i64 = before + after - big
+    // A time the clocks skip reads as before the change; one they repeat, as the first of the two.
+    let off: i64 = if zone_offset_at(wall - big)? == big { big } else { small }
+    let t: i64 = wall - off
+    if summer < 0 { return t }
+    if !(vm.zone is .Some(_)) { vm.zone = .Some(standin.Dates.plain("%Z")) }
+    let .Some(z) = vm.zone else { return t }
+    let want: bool = summer > 0
+    if z.summer_at(t, off) == want { return t }
+    // As the C library (`mktime.c`): the offset of the nearest moment that has it so, within seven years.
+    let far: i64 = 601_200
+    while far < 229_222_804 {
+        for near in [t - far, t + far] {
+            let o: i64 = zone_offset_at(near)?
+            if z.summer_at(near, o) == want { return wall - o }
+        }
+        far += 601_200
+    }
+    if want { t - 3600 } else { t + 3600 }
 }

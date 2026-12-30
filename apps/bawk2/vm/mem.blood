@@ -326,7 +326,10 @@ priv fn vm_op_arr_del_all(mut vm: Vm, ak: u8, d: u32, slot_base: u64) -> bool {
 
 priv fn vm_op_arr_len(mut vm: Vm, ak: u8, flags: u8, d_abs: u64, a: u32, slot_base: u64) -> bool needs { std.sys.Env } {
     try {
-        let len: u64 = if (flags & 4u8) != 0u8 {
+        let len: u64 = if (flags & 8u8) != 0u8 {
+            if (flags & 4u8) != 0u8 { vm_uncertain_kind(vm, ak, a, slot_base) }
+            else if ak == VM_ARR_GLOBAL && vm.globals_arr[a.to_u64()].untouched() { 0 } else { KIND_ARRAY }
+        } else if (flags & 4u8) != 0u8 {
             vm_uncertain_len(mut vm, ak, a, slot_base)?
         } else {
             let root: VarRoot = vm_resolve_arr_root(mut vm, ak, a, slot_base)?
@@ -348,6 +351,7 @@ priv fn vm_op_forin_beg(mut vm: Vm, ak: u8, a: u32, slot_base: u64) -> bool need
             else if tag == 2u8 { vm.argv_arr.iter_begin() }
             else { vm.environ_arr.iter_begin() }
         vm.iters.push(ForInIter { arr: root, cursor: 0, limit, clear_epoch })
+        if vm.prog.procinfo_arr is .Some(info) { vm_sort_loop(mut vm, info.to_u64(), tag, id)? }
         true
     } catch { e => vm_set_err(mut vm, move e) }
 }
@@ -356,6 +360,16 @@ priv fn vm_op_forin_next(mut vm: Vm, d_abs: u64, a_abs: u64) -> bool {
     try {
         let top: u64 = vm.iters.len() - 1
         let it: ForInIter = vm.iters[top]
+        if it.sorted > 0 {
+            let n: u64 = vm.sorted[it.sorted - 1].len()
+            vm.iters[top].cursor += 1
+            if it.cursor < n {
+                let kid: StrId = vm.str_pool.alloc_bytes(vm.sorted[it.sorted - 1][it.cursor].view_of())?
+                vm_set_vreg(mut vm, a_abs, Val.str_val(kid))
+            }
+            vm.i_regs[d_abs] = if it.cursor < n { 1 } else { 0 }
+            return true
+        }
         let (tag, id) = vm_root_to_storage(vm, it.arr)?
         let cur: u64 = it.cursor
         let next_idx: Option<u64> = if tag == 0u8 { vm.globals_arr[id].iter_next_idx(mut cur, it.limit, it.clear_epoch) }

@@ -97,3 +97,15 @@ priv fn cased(which: u64) -> Vec<u8> needs { Chars } {
     let l: Letters = Letters.new(Data.empty(), Data.empty())
     [l.byte_case(b.to_u8(), which) for b in 0..256]
 }
+
+test "marks between groups of digits lose none, and stand three apart" {
+    for i in 0..400 {
+        let d: str = "${(i * 2_654_435_761) % (if i % 2 == 0 { 10_000u64 } else { 10_000_000_000u64 })}"
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_grouped(mut out, d, Marks { between: 44, groups: 3 })
+        let s: str = text(out)
+        assert s.replace(",", "") == d
+        for part in s.split(",")[1..s.split(",").len()] { assert part.len() == 3 }
+        assert s.byte(0) != ','
+    }
+}

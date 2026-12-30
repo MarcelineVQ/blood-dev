@@ -177,8 +177,13 @@ priv fn compute_direct_effects(mut ctx: OptCtx, fi: u64) {
                         eff = eff | EFF_WRITES_RSTART | EFF_WRITES_SPECIAL | EFF_MAY_TRAP
                         wspec = wspec | special_bit(SpecialVar.Rstart) | special_bit(SpecialVar.Rlength)
                     },
-                    .Some(BuiltinFn.Split) => {
+                    .Some(BuiltinFn.Split) | .Some(BuiltinFn.ArrLoad) | .Some(BuiltinFn.ArrFill) | .Some(BuiltinFn.Held) => {
                         eff = eff | EFF_SPLIT_DEST | EFF_READS_FS | EFF_MAY_TRAP | EFF_WRITES_GLOBAL
+                    },
+                    // It can be any function that only takes values.
+                    .Some(BuiltinFn.CallNamed) => {
+                        eff = eff | EFF_IO | EFF_SAFE_FORBIDDEN | EFF_MAY_TRAP | EFF_USES_RAND | EFF_WRITES_RSTART | EFF_WRITES_SPECIAL
+                        wspec = wspec | special_bit(SpecialVar.Rstart) | special_bit(SpecialVar.Rlength)
                     },
                     .Some(BuiltinFn.System) => { eff = eff | EFF_IO | EFF_SAFE_FORBIDDEN | EFF_MAY_TRAP },
                     .Some(BuiltinFn.Close) | .Some(BuiltinFn.Fflush) => { eff = eff | EFF_IO },
@@ -242,7 +247,9 @@ priv fn pass2_callgraph_and_kinds(mut ctx: OptCtx) fails { CompileError } {
 
     // Fixpoint: SymKind propagation. Direct and transitive effects (with fail-closed widening)
     // are computed once in Pass 5 after inlining and DCE.
+    // The calls `@name(...)` may turn out to make have a say only once the certain ones are settled.
     let kind_changed: bool = true
+    let maybe: bool = false
     let iter: u64 = 0
     while kind_changed && iter < 64 {
         kind_changed = false
@@ -251,7 +258,7 @@ priv fn pass2_callgraph_and_kinds(mut ctx: OptCtx) fails { CompileError } {
             if !ctx.funcs[fi].active { continue }
             for i in 0..ctx.funcs[fi].insts.len() {
                 let ins: IrInst = ctx.funcs[fi].insts[i]
-                if !(ins.kind is IrKind.CallFn) { continue }
+                if !(ins.kind is IrKind.CallFn) || (ins.flags == CALL_MAYBE) != maybe { continue }
                 let callee_u: u64 = ins.a.to_u64()
                 let cfi: u64 = FN_USER_BASE.to_u64() + callee_u
                 // Propagate SymKind between actual args and formal params.
@@ -271,21 +278,45 @@ priv fn pass2_callgraph_and_kinds(mut ctx: OptCtx) fails { CompileError } {
                     } else {
                         SymKind.Scalar
                     }
-                    let merged: SymKind = merge_kind(pk, ak, ins.line)?
-                    if !(merged == pk) {
-                        ctx.funcs[cfi].local_kinds[p] = merged
+                    // What a function does with a parameter decides; what callers pass only fills in the rest.
+                    let firm: bool = ctx.funcs[cfi].local_firm[p]
+                    let differ: bool = (pk is .Array && ak is .Scalar) || (pk is .Scalar && ak is .Array)
+                    let soft_arg: bool = arg.arg_kind == ARG_KIND_LOCAL && !ctx.funcs[fi].local_firm[arg.slot.to_u64()]
+                    if maybe && differ && arg.arg_kind == ARG_KIND_GLOBAL && arg.snap != OPT_U32_SENTINEL && ctx.maybe_arrays.contains(arg.slot) {
+                        // Nothing but another such call makes it an array: here it is just unset.
+                        ctx.call_metas[mid].args[p] = IrCallArg { arg_kind: ARG_KIND_VREG, slot: arg.snap, snap: OPT_U32_SENTINEL }
+                        kind_changed = true
+                        continue
+                    }
+                    if differ && firm && !soft_arg {
+                        if !maybe { let _ = merge_kind(pk, ak, ins.line)? }
+                        // This function can't take these arguments: calling it is an error, but only then.
+                        let dst: u32 = if ins.dst == OPT_U32_SENTINEL { fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY }) } else { ins.dst }
+                        let none: u32 = push_arg_list(mut ctx, [], ins.line)?
+                        ctx.funcs[fi].insts[i] = mk_ir(.CallBuiltin, BuiltinFn.CallNamed.bytecode_tag(), dst, none, 0, ins.line)
+                        kind_changed = true
+                        break
+                    }
+                    if !firm && !(ak is .Unknown) && pk != ak && !(pk is .Mixed) && !(maybe && ak is .Unknown) {
+                        if !(pk is .Unknown) && ctx.opts.posix_mode { let _ = merge_kind(pk, ak, ins.line)? }
+                        ctx.funcs[cfi].local_kinds[p] = if pk is .Unknown { ak } else { .Mixed }
                         kind_changed = true
                     }
-                    if arg.arg_kind == ARG_KIND_GLOBAL && !(merged == ak) {
-                        ctx.global_kinds[arg.slot.to_u64()] = merged
+                    if !firm || pk is .Mixed || (maybe && !(pk is .Array)) { continue }
+                    if arg.arg_kind == ARG_KIND_GLOBAL && ak is .Unknown {
+                        ctx.global_kinds[arg.slot.to_u64()] = pk
+                        if maybe { ctx.maybe_arrays.push(arg.slot) }
                         kind_changed = true
-                    } else if arg.arg_kind == ARG_KIND_LOCAL && !(merged == ak) {
-                        ctx.funcs[fi].local_kinds[arg.slot.to_u64()] = merged
+                    } else if soft_arg && !maybe {
+                        let a: u64 = arg.slot.to_u64()
+                        ctx.funcs[fi].local_kinds[a] = if differ && a < ctx.funcs[fi].n_params.to_u64() { .Mixed } else { pk }
+                        ctx.funcs[fi].local_firm[a] = true
                         kind_changed = true
                     }
                 }
             }
         }
+        if kind_changed { maybe = false } else if !maybe { maybe = true; kind_changed = true }
     }
     if kind_changed {
         mark_unconverged_array_aliases(mut ctx)
@@ -343,7 +374,7 @@ priv fn mark_unconverged_array_aliases(mut ctx: OptCtx) {
     for fi in 0..nf {
         let base: u64 = local_off[fi]
         for l in 0..ctx.funcs[fi].local_kinds.len() {
-            if ctx.funcs[fi].local_kinds[l] is SymKind.Array { has_arr[base + l] = true }
+            if ctx.funcs[fi].local_kinds[l] is SymKind.Array || ctx.funcs[fi].local_kinds[l] is .Mixed { has_arr[base + l] = true }
         }
     }
     for fi in 0..nf {
@@ -402,19 +433,22 @@ priv fn pass2_resolve_arr_len_func(mut ctx: OptCtx, fi: u64) fails { CompileErro
                     let load_op = if ak == ARR_KIND_GLOBAL { IrKind.LdG } else { IrKind.LdL }
                     let lv = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY })
                     out.push(mk_ir(load_op, BANK_V, lv, ins.a, 0, ins.line))
-                    let al = push_arg_list(mut ctx, [lv], ins.line)?
-                    let rv = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_INT })
-                    let tag = BuiltinFn.Length.bytecode_tag()
+                    // Four arguments ask `typeof` for the number of the kind.
+                    let kind: bool = (ins.flags & 8) != 0
+                    let al = push_arg_list(mut ctx, if kind { [lv, lv, lv, lv] } else { [lv] }, ins.line)?
+                    let rv = fresh_v(mut ctx.funcs[fi], AwkType { bits: if kind { AWK_TY_ANY } else { AWK_TY_INT } })
+                    let tag = (if kind { BuiltinFn.Typeof } else { BuiltinFn.Length }).bytecode_tag()
                     out.push(mk_ir(.CallBuiltin, tag, rv, al, 0, ins.line))
                     out.push(mk_ir(.V2I, 0, ins.dst, rv, 0, ins.line))
                     continue
                 }
-                if sk is .Array {
-                    out.push(mk_ir(.ArrLen, ak, ins.dst, ins.a, 0, ins.line))
+                // What a parameter is can differ per call, unless its function itself settles that.
+                if sk is .Array && !(ak == ARR_KIND_LOCAL && ((ins.flags & 8) != 0 || !ctx.funcs[fi].local_firm[ins.a.to_u64()])) {
+                    out.push(mk_ir(.ArrLen, ak | ins.flags & 8, ins.dst, ins.a, 0, ins.line))
                     continue
                 }
             } else {
-                out.push(mk_ir(.ArrLen, ak, ins.dst, ins.a, 0, ins.line))
+                out.push(mk_ir(.ArrLen, ak | ins.flags & 8, ins.dst, ins.a, 0, ins.line))
                 continue
             }
         }

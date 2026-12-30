@@ -252,10 +252,14 @@ priv fn vm_fill_fmt_args(
     out.clear()
     let kinds: [u8] = plan.arg_kinds.view_of()
     let n_fields: u64 = rec.fields.len()
-    let limit: u64 = if kinds.len < argc { kinds.len } else { argc }
+    let numbered: bool = plan.order.len() > 0
+    let limit: u64 = if numbered || kinds.len < argc { kinds.len } else { argc }
     for ai in 0..limit {
+        let from: u64 = if numbered { plan.order[ai].to_u64() } else { ai }
+        // Too few arguments: the renderer sees that and fails.
+        if from >= argc { return }
         let ak: u8 = kinds[ai]
-        let v: Val = v_regs[base + ai]
+        let v: Val = v_regs[base + from]
         if v.is_rec_span() && ak != 2u8 && v.id > 0u32 {
             let fidx: u64 = (v.id - 1u32).to_u64()
             if fidx < n_fields {
@@ -274,7 +278,7 @@ priv fn vm_fill_fmt_args(
         out.push(vm_val_to_fmt_arg(v, rec, rec0, ak != 1u8, ak == 2u8))
     }
     let ai: u64 = limit
-    while ai < argc {
+    while !numbered && ai < argc {
         out.push(FmtArg.Uninit)
         ai += 1
     }
@@ -288,7 +292,7 @@ priv fn vm_render_fmt_into(
     arg_base_rel: u32,
     argc: u64,
     mut out: std.bytes.Bytes,
-) fails { RuntimeError } {
+) needs { std.sys.Fs, std.sys.Env } fails { RuntimeError } {
     let base: u64 = v_base + arg_base_rel.to_u64()
     let dyn_eidx: u64 = 0
     if !is_const_plan {
@@ -323,6 +327,9 @@ priv fn vm_render_fmt_into(
             vm.rec.ensure_field(max_k, vm.reader.buf.view_of(), mut vm.re_cache, vm.enc)
         }
     }
+    if vm.marks is .None && (if is_const_plan { vm.prog.fmt_plans[plan_or_vreg.to_u64()].grouped } else { vm.fmt_cache.entries[dyn_eidx].plan.grouped }) {
+        vm.marks = .Some(standin.marks())
+    }
     let rec0: [u8] = vm_rec0_slice(vm.rec, vm.reader.buf.view_of())
     let plan: view FmtPlan = if is_const_plan {
         vm.prog.fmt_plans[plan_or_vreg.to_u64()]
@@ -341,6 +348,7 @@ priv fn vm_render_fmt_into(
         rec0,
         vm.convfmt.view_of(),
         vm.enc,
+        vm.marks ?? standin.Marks.plain(),
     )?
 }
 

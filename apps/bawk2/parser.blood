@@ -87,6 +87,8 @@ priv enum StmtFrame {
     DoBody { line: u32 },
     ForBody { line: u32, init: Option<StmtId>, cond: Option<ExprId>, post: Option<StmtId> },
     ForInBody { line: u32, var_name: str, arr_name: str },
+    /// `labels` pairs each `case` value with its place in `bodies`; `dflt` is `default`'s place.
+    Switch { line: u32, labels: Vec<(ExprId, u64)>, bodies: Vec<Vec<StmtId>>, dflt: Option<u64>, set: StmtId },
 }
 
 priv struct Parser {
@@ -96,7 +98,35 @@ priv struct Parser {
     safe_mode: bool,
     ctx: BlockCtx,
     loop_depth: u64,
+    /// Which of `SORT_BY_FUNCTION` and `CALL_BUILTIN` the source got added.
+    added: (bool, bool),
+    /// Calls and loops to finish once every function is known.
+    at_calls: Vec<ExprId>,
+    loops: Vec<StmtId>,
+    sorts: bool,
 }
+
+/// Sorts the held entries with the function named `h`, if that is one, keeping entries that tie in order.
+priv const SORT_BY_FUNCTION: str = """
+function __bawk_sort(h,  n, i, j, k, m, e, w, K, V, O, T) {
+    if (!(n = __bawk_held(0, h))) return h
+    n--
+    for (i = 1; i <= n; i++) { K[i] = __bawk_held(1, i); V[i] = __bawk_held(2, i); O[i] = i }
+    for (w = 1; w < n; w *= 2) {
+        for (k = 1; k <= n; ) {
+            i = k; m = j = i + w; e = j + w
+            for (; k < e && k <= n; k++) T[k] = i < m && (j >= e || j > n || __bawk_compare(h, K[O[i]], V[O[i]], K[O[j]], V[O[j]]) <= 0) ? O[i++] : O[j++]
+        }
+        for (k = 1; k <= n; k++) O[k] = T[k]
+    }
+    __bawk_held(3)
+    for (i = 1; i <= n; i++) __bawk_held(4, K[O[i]], V[O[i]])
+    return "@unsorted"
+}
+function __bawk_compare(h, a, b, c, d) { return @h(a, b, c, d) + 0 }
+""";
+
+priv const CALL_BUILTIN: str = "\nfunction __bawk_call(f, n, a, b, c, d, e, g) { return __bawk_named(f, n, a, b, c, d, e, g) }\n";
 
 // ============================================================================
 // Public Entry Points
@@ -111,18 +141,102 @@ pub fn parse_program_safe(
     enc: Encoding,
     safe_mode: bool,
 ) -> ProgramAst fails { ParseError } {
+    let added: (bool, bool) = (false, false)
+    loop {
+        let p: Parser = parse_with(move src, posix_mode, enc, safe_mode, added)?
+        let (sort, call): (bool, bool) = added
+        let more: (bool, bool) = (sort || (p.sorts && p.any_compares()), call || p.calls_by_name())
+        if more == added {
+            p.finish_calls_by_name()?
+            p.finish_sorted_loops()?
+            return p.ast
+        }
+        // ponytail: such a program is parsed twice; fine for source text.
+        src = std.mem.take(mut p.lx.src)
+        if more.0 && !sort { src.push_str(SORT_BY_FUNCTION) }
+        if more.1 && !call { src.push_str(CALL_BUILTIN) }
+        added = more
+    }
+}
+
+/// Whether some function takes the four arguments of a compare function.
+priv fn Parser.any_compares(p: Parser) -> bool {
+    for f in p.ast.funcs { if f.params.len() >= 4 { return true } }
+    false
+}
+
+/// Whether the program itself has an `@name(...)`; the one added for sorting never calls a builtin.
+priv fn Parser.calls_by_name(p: Parser) -> bool { p.at_calls.len() > (if p.added.0 { 1u64 } else { 0u64 }) }
+
+/// Makes each `@name(args)` into `(it = name) == "f" ? f(args) : it == "g" ? g(args) : ...`, ending in
+/// `__bawk_call(it, ...)` for builtins and mistakes. The `?` in front of a name marks a call that may
+/// never happen, so arguments that don't fit that function are no error yet.
+priv fn Parser.finish_calls_by_name(mut p: Parser) fails { ParseError } {
+    for s in 0..p.at_calls.len() {
+        let id: ExprId = p.at_calls[s]
+        let line: u32 = p.ast.expr_lines[id.raw.to_u64()]
+        let .Call { name, args } = p.ast.exprs[id.raw.to_u64()].clone() else { continue }
+        let in_sort: bool = p.added.0 && name == "@h" && s + 1 == p.at_calls.len()
+        if p.safe_mode && !in_sort { fail ParseError { line, msg: "calling functions by name is unsafe", safe: true } }
+        if args.len() > 6 { fail ParseError { line, msg: "bawk takes at most 6 arguments in a call by name" } }
+        let var: ExprId = p.ast.push_expr(.Var { name: name[1..name.len()].clone() }, line, PREC_ATOM)
+        let it: ExprId = p.ast.push_expr(.Var { name: "called name" }, line, PREC_ATOM)
+        let set: ExprId = p.ast.push_expr(.Assign { op: .Set, target: it, rhs: var }, line, PREC_ATOM)
+        let fits: Vec<str> = []
+        for f in p.ast.funcs { if !f.name.starts_with("__bawk_") && f.params.len() >= args.len() { fits.push(f.name.clone()) } }
+        let rest: Vec<ExprId> = [if fits.is_empty() { set } else { it }, p.ast.push_expr(.NumLit { val: args.len().to_f64() }, line, PREC_ATOM)]
+        for a in args { rest.push(a) }
+        let last: ExprId = if in_sort { it } else { p.ast.push_expr(.Call { name: "?__bawk_call", args: move rest }, line, PREC_ATOM) }
+        for back in 0..fits.len() {
+            let k: u64 = fits.len() - 1 - back
+            let want: ExprId = p.ast.push_expr(.StrLit { bytes: bytes_from(fits[k]) }, line, PREC_ATOM)
+            let cond: ExprId = p.ast.push_expr(.Rel { op: .Eq, lhs: if k == 0 { set } else { it }, rhs: want }, line, PREC_ATOM)
+            let then_e: ExprId = p.ast.push_expr(.Call { name: "?${fits[k]}", args: args.clone() }, line, PREC_ATOM)
+            last = p.ast.push_expr(.Ternary { cond, then_e, else_e: last }, line, PREC_ATOM)
+        }
+        p.ast.exprs[id.raw.to_u64()] = .Group { expr: last }
+    }
+}
+
+priv fn bytes_from(s: str) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.new(); b.push_str(s); b }
+
+/// Before each loop over an array, lets a compare function named by `PROCINFO["sorted_in"]` set the order.
+priv fn Parser.finish_sorted_loops(mut p: Parser) fails { ParseError } {
+    if !p.added.0 || !names_sorted_in(p.lx.src.view_of()) { return }
+    for id in p.loops.clone() {
+        let line: u32 = p.ast.stmt_lines[id.raw.to_u64()]
+        let node: StmtNode = p.ast.stmts[id.raw.to_u64()].clone()
+        let .ForIn { arr_name, .. } = node else { continue }
+        let key: ExprId = p.ast.push_expr(.StrLit { bytes: bytes_from("sorted_in") }, line, PREC_ATOM)
+        let how: ExprId = p.ast.push_expr(.Index { arr_name: "PROCINFO", keys: [key] }, line, PREC_ATOM)
+        let arr: ExprId = p.ast.push_expr(.Var { name: arr_name.clone() }, line, PREC_ATOM)
+        let loaded: ExprId = p.ast.push_expr(.Builtin { func: .ArrLoad, args: [how, arr] }, line, PREC_ATOM)
+        let sorted: ExprId = p.ast.push_expr(.Call { name: "__bawk_sort", args: [loaded] }, line, PREC_ATOM)
+        let five: ExprId = p.ast.push_expr(.NumLit { val: 5.0 }, line, PREC_ATOM)
+        let ready: ExprId = p.ast.push_expr(.Builtin { func: .Held, args: [five, sorted] }, line, PREC_ATOM)
+        let first: StmtId = p.ast.push_stmt(.Expr { expr: ready }, line)
+        let loop_s: StmtId = p.ast.push_stmt(move node, line)
+        p.ast.stmts[id.raw.to_u64()] = .Block { stmts: [first, loop_s] }
+    }
+}
+
+priv fn parse_with(move src: std.bytes.Bytes, posix_mode: bool, enc: Encoding, safe_mode: bool, added: (bool, bool)) -> Parser fails { ParseError } {
     let lx: Lexer = Lexer.new(move src, posix_mode, enc)
     let first: Token = lx.next_token()?
     let p: Parser = Parser {
-        lx: move lx,
         cur: move first,
         ast: ProgramAst.new(posix_mode, enc),
         safe_mode,
         ctx: BlockCtx.Rule,
         loop_depth: 0u64,
+        added,
+        at_calls: [],
+        loops: [],
+        sorts: !posix_mode && names_sorted_in(lx.src.view_of()),
+            lx: move lx,
     }
     p.parse_top_level()?
-    p.ast
+    p
 }
 
 // ============================================================================
@@ -174,7 +288,7 @@ priv fn has_rel_root(ast: ProgramAst, id: ExprId) -> bool {
 @inline
 priv fn can_start_concat(k: TokKind) -> bool {
     match k {
-        .Number | .String | .Ident | .FuncCallIdent | .Dollar | .LParen | .Bang
+        .Number | .String | .Ident | .FuncCallIdent | .TypedRegex | .Dollar | .LParen | .Bang
         | .PlusPlus | .MinusMinus | .KwGetline => true,
         _ => false,
     }
@@ -330,7 +444,7 @@ priv fn Parser.normalize_call_arg(mut p: Parser, kind: CallKind, idx: u64, id: E
             }
             let keep: bool = (idx == 0u64 && (func is BuiltinFn.Sub || func is BuiltinFn.Gsub))
                 || (idx == 1u64 && func is BuiltinFn.Match)
-                || (idx == 2u64 && func is BuiltinFn.Split)
+                || (idx == 2u64 && (func is BuiltinFn.Split || func is BuiltinFn.Patsplit))
                 || (idx == 0u64 && func is BuiltinFn.Gensub)
             if keep { id } else { p.promote_regex(id) }
         },
@@ -338,32 +452,54 @@ priv fn Parser.normalize_call_arg(mut p: Parser, kind: CallKind, idx: u64, id: E
     }
 }
 
-/// `match(s, re, arr)`, from pieces the compiler already knows: the groups are split into `arr`,
-/// the whole match goes into `arr[0]`, and the value is `RSTART`:
-/// `split(caps(s, re), arr, SEP) * 0 + (RSTART ? length(arr[0] = text()) * 0 : 0) + RSTART`.
-priv fn Parser.build_match_groups(mut p: Parser, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
-    let arr_name: str = match p.ast.exprs[args[2].raw.to_u64()] {
-        .Var { name } if !is_special_or_builtin_arr(name) => name.clone(),
-        _ => fail ParseError { line, msg: "syntax error: third argument of match must be an array name" },
+/// A call on array `arr`: `func(val, arr)`, whose value is `val`.
+priv fn Parser.build_arr_op(mut p: Parser, func: BuiltinFn, val: ExprId, arr: ExprId, what: str, line: u32) -> ExprId fails { ParseError } {
+    match p.ast.exprs[arr.raw.to_u64()] {
+        .Var { name } if classify_special_var(name) is .None => (),
+        _ => fail ParseError { line, msg: "syntax error: $what must be an array name" },
     }
-    let sep: std.bytes.Bytes = std.bytes.Bytes.new()
-    sep.push_str(CAPS_SEP)
-    let caps: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.MatchCaps, args: [args[0], args[1]] }, line, PREC_ATOM)
-    let sep_e: ExprId = p.ast.push_expr(ExprNode.StrLit { bytes: move sep }, line, PREC_ATOM)
-    let filled: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.Split, args: [caps, args[2], sep_e] }, line, PREC_ATOM)
-    let zero: ExprId = p.ast.push_expr(ExprNode.NumLit { val: 0.0 }, line, PREC_ATOM)
-    let first: ExprId = p.ast.push_expr(ExprNode.Index { arr_name, keys: [zero] }, line, PREC_ATOM)
-    let text: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.MatchText, args: [] }, line, PREC_ATOM)
-    let set: ExprId = p.ast.push_expr(ExprNode.Assign { op: AssignOp.Set, target: first, rhs: text }, line, PREC_ASSIGN)
-    let set_len: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.Length, args: [set] }, line, PREC_ATOM)
-    let found: ExprId = p.ast.push_expr(ExprNode.Var { name: "RSTART" }, line, PREC_ATOM)
-    let l0: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Mul, lhs: filled, rhs: zero }, line, PREC_ATOM)
-    let r0: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Mul, lhs: set_len, rhs: zero }, line, PREC_ATOM)
-    let pick: ExprId = p.ast.push_expr(ExprNode.Ternary { cond: found, then_e: r0, else_e: zero }, line, PREC_ATOM)
-    let sum: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Add, lhs: l0, rhs: pick }, line, PREC_ATOM)
-    let start: ExprId = p.ast.push_expr(ExprNode.Var { name: "RSTART" }, line, PREC_ATOM)
-    let total: ExprId = p.ast.push_expr(ExprNode.Binary { op: BinOp.Add, lhs: sum, rhs: start }, line, PREC_ATOM)
-    p.ast.push_expr(ExprNode.Group { expr: total }, line, PREC_ATOM)
+    p.ast.push_expr(ExprNode.Builtin { func, args: [val, arr] }, line, PREC_ATOM)
+}
+
+/// gawk's calls that fill arrays: one builtin puts the entries in the VM's holding area and gives
+/// the call's value, then `ArrFill` stores them, e.g. `ArrFill(MatchCaps(s, re), arr)`.
+priv fn Parser.build_arr_call(mut p: Parser, func: BuiltinFn, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
+    let n: u64 = args.len()
+    match func {
+        .Match => {
+            let caps: ExprId = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.MatchCaps, args: [args[0], args[1]] }, line, PREC_ATOM)
+            p.build_arr_op(BuiltinFn.ArrFill, caps, args[2], "third argument of match", line)?
+        },
+        .Asort | .Asorti => {
+            let how: ExprId = if n == 3u64 { args[2] } else { p.ast.push_expr(ExprNode.StrLit { bytes: std.bytes.Bytes.new() }, line, PREC_ATOM) }
+            let loaded: ExprId = p.build_arr_op(BuiltinFn.ArrLoad, how, args[0], "first argument of asort", line)?
+            if n == 3u64 {
+                p.sorts = true
+                if p.added.0 { loaded = p.ast.push_expr(ExprNode.Call { name: "__bawk_sort", args: [loaded] }, line, PREC_ATOM) }
+            }
+            let sorted: ExprId = p.ast.push_expr(ExprNode.Builtin { func, args: [loaded] }, line, PREC_ATOM)
+            p.build_arr_op(BuiltinFn.ArrFill, sorted, args[if n > 1u64 { 1u64 } else { 0u64 }], "second argument of asort", line)?
+        },
+        _ => {
+            if n == 4u64 && p.ast.exprs[args[1].raw.to_u64()] is .Var { name: a } && p.ast.exprs[args[3].raw.to_u64()] is .Var { name: b } && a == b {
+                fail ParseError { line, msg: "split: cannot use the same array for second and fourth args" }
+            }
+            let calc: ExprId = if func is .Split {
+                let is_re: f64 = if is_raw_regex(p.ast, args[2]) { 1.0 } else { 0.0 }
+                let flag: ExprId = p.ast.push_expr(ExprNode.NumLit { val: is_re }, line, PREC_ATOM)
+                p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.SplitSeps, args: [args[0], args[2], flag] }, line, PREC_ATOM)
+            } else {
+                let pat: ExprId = if n > 2u64 { args[2] } else {
+                    let dflt: std.bytes.Bytes = std.bytes.Bytes.new()
+                    dflt.push_str("[^[:space:]]+")
+                    p.ast.push_expr(ExprNode.RegexLit { pat: move dflt }, line, PREC_ATOM)
+                }
+                p.ast.push_expr(ExprNode.Builtin { func, args: [args[0], pat] }, line, PREC_ATOM)
+            }
+            let filled: ExprId = p.build_arr_op(BuiltinFn.ArrFill, calc, args[1], "second argument of split", line)?
+            if n == 4u64 { p.build_arr_op(BuiltinFn.ArrFill, filled, args[3], "fourth argument of split", line)? } else { filled }
+        },
+    }
 }
 
 priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
@@ -378,8 +514,13 @@ priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec
         .Cos | .Sin | .Exp | .Log | .Sqrt | .Int | .Tolower | .Toupper | .System | .Close => {
             if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } }
         },
-        .Strtonum | .Compl => if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } },
-        .Strftime => if n < 1u64 || n > 3u64 { fail ParseError { line, msg: "strftime needs a format, then optionally seconds and a UTC flag" } },
+        .Typeof => {
+            if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } }
+            // A field that isn't there is `unassigned`, anything else without a value `untyped`.
+            if p.ast.exprs[args[0].raw.to_u64()] is .Field { .. } { args.push(args[0]) }
+        },
+        .Strtonum | .Compl | .Isarray | .Mkbool => if n != 1u64 { fail ParseError { line, msg: "builtin function expects 1 argument" } },
+        .Strftime => if n > 3u64 { fail ParseError { line, msg: "strftime takes a format, seconds and a UTC flag at most" } },
         .BitAnd | .BitOr | .BitXor => if n < 2u64 { fail ParseError { line, msg: "bit function expects at least 2 arguments" } },
         .Gensub => {
             if n < 3u64 || n > 4u64 { fail ParseError { line, msg: "gensub expects 3 or 4 arguments" } }
@@ -388,14 +529,25 @@ priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec
                 args.push(p.ast.push_expr(ExprNode.Field { expr: zero }, line, PREC_FIELD))
             }
         },
-        .MatchCaps | .MatchText => (),
-        .Match if n == 3u64 => return p.build_match_groups(move args, line)?,
+        .Held | .CallNamed | .TypedRegex | .MatchCaps | .SplitSeps | .ArrLoad | .ArrFill => (),
+        .Match if n == 3u64 => return p.build_arr_call(func, move args, line)?,
+        .Split if n == 4u64 => return p.build_arr_call(func, move args, line)?,
+        .Patsplit => {
+            if n < 2u64 || n > 4u64 { fail ParseError { line, msg: "patsplit expects 2 to 4 arguments" } }
+            return p.build_arr_call(func, move args, line)?
+        },
+        .Asort | .Asorti => {
+            if n < 1u64 || n > 3u64 { fail ParseError { line, msg: "asort and asorti expect 1 to 3 arguments" } }
+            return p.build_arr_call(func, move args, line)?
+        },
+        .Systime => if n != 0u64 { fail ParseError { line, msg: "function systime takes no arguments" } },
+        .Mktime => if n < 1u64 || n > 2u64 { fail ParseError { line, msg: "mktime expects 1 or 2 arguments" } },
         .Atan2 | .Index | .Match | .Lshift | .Rshift => {
             if n != 2u64 { fail ParseError { line, msg: "builtin function expects 2 arguments" } }
         },
         .Substr => if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "substr expects 2 or 3 arguments" } },
         .Split => {
-            if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "split expects 2 or 3 arguments" } }
+            if n < 2u64 || n > 3u64 { fail ParseError { line, msg: "split expects 2 to 4 arguments" } }
             if !(p.ast.exprs[args[1].raw.to_u64()] is .Var { .. }) {
                 fail ParseError { line, msg: "syntax error: second argument of split must be an array name" }
             }
@@ -414,7 +566,12 @@ priv fn Parser.build_builtin_call(mut p: Parser, func: BuiltinFn, move args: Vec
 priv fn Parser.finish_call(mut p: Parser, move kind: CallKind, move args: Vec<ExprId>, line: u32) -> ExprId fails { ParseError } {
     match move kind {
         .Builtin { func } => p.build_builtin_call(func, move args, line)?,
-        .User { name } => p.ast.push_expr(ExprNode.Call { name, args: move args }, line, PREC_ATOM),
+        .User { name } => {
+            let at: bool = name.starts_with("@")
+            let id: ExprId = p.ast.push_expr(ExprNode.Call { name, args: move args }, line, PREC_ATOM)
+            if at { p.at_calls.push(id) }
+            id
+        },
     }
 }
 
@@ -563,6 +720,83 @@ priv fn Parser.require_record_ctx(p: Parser, line: u32) fails { ParseError } {
     }
 }
 
+/// Hidden variables of `switch`: the value, and which body to start at. The space keeps them out of
+/// a program's reach. Nested switches can share them: a finished body sets the place to 0, first of all.
+priv const SWITCH_VAL: str = "switch value"
+priv const SWITCH_AT: str = "switch place"
+
+priv fn Parser.set_switch_var(mut p: Parser, name: str, val: ExprId, line: u32) -> StmtId {
+    let v: ExprId = p.ast.push_expr(ExprNode.Var { name: name.clone() }, line, PREC_ATOM)
+    let set: ExprId = p.ast.push_expr(ExprNode.Assign { op: AssignOp.Set, target: v, rhs: val }, line, PREC_ASSIGN)
+    p.ast.push_stmt(StmtNode.Expr { expr: set }, line)
+}
+
+/// Reads any `case VALUE:` and `default:` labels here, each starting a new body.
+priv fn Parser.parse_switch_labels(mut p: Parser, mut labels: Vec<(ExprId, u64)>, mut bodies: Vec<Vec<StmtId>>, mut dflt: Option<u64>) fails { ParseError } {
+    loop {
+        p.skip_newlines()?
+        let line: u32 = p.cur.line
+        if !(p.cur.kind is TokKind.Ident || p.cur.kind is TokKind.FuncCallIdent) { return }
+        if p.cur.text == "default" {
+            if dflt is .Some(_) { fail ParseError { line, msg: "duplicate 'default' in switch body" } }
+            let _ = p.advance()?
+            dflt = .Some(bodies.len())
+        } else if p.cur.text == "case" {
+            let _ = p.advance()?
+            let minus: bool = p.cur.kind is TokKind.Minus
+            if minus || p.cur.kind is TokKind.Plus { let _ = p.advance()? }
+            let val: ExprId = match p.cur.kind {
+                .Number => { let t: Token = p.advance()?; p.ast.push_expr(ExprNode.NumLit { val: if minus { -t.num } else { t.num } }, line, PREC_ATOM) },
+                .String => { let t: Token = p.advance()?; p.ast.push_expr(ExprNode.StrLit { bytes: move t.raw }, line, PREC_ATOM) },
+                .Slash | .SlashEq => p.parse_slash_regex()?,
+                .TypedRegex => { let t: Token = p.advance()?; p.ast.push_expr(ExprNode.RegexLit { pat: move t.raw }, line, PREC_ATOM) },
+                _ => fail ParseError { line, msg: "syntax error: case needs a number, string or regular expression" },
+            }
+            labels.push((val, bodies.len()))
+        } else { return }
+        let _ = p.expect(TokKind.Colon, "':'")?
+        bodies.push([])
+    }
+}
+
+/// `switch` from simpler statements: pick the first matching body's number, then run the bodies
+/// from that one on, until a `break`.
+priv fn Parser.build_switch(mut p: Parser, labels: Vec<(ExprId, u64)>, move bodies: Vec<Vec<StmtId>>, dflt: Option<u64>, set: StmtId, line: u32) -> StmtId {
+    p.loop_depth -= 1u64
+    let none: u64 = bodies.len()
+    let pick: ExprId = p.ast.push_expr(ExprNode.NumLit { val: (dflt ?? none).to_f64() + 1.0 }, line, PREC_ATOM)
+    let k: u64 = labels.len()
+    while k > 0 {
+        k -= 1
+        let (val, body) = labels[k]
+        let v: ExprId = p.ast.push_expr(ExprNode.Var { name: SWITCH_VAL }, line, PREC_ATOM)
+        let hit: ExprId = if is_raw_regex(p.ast, val) {
+            p.ast.push_expr(ExprNode.Binary { op: BinOp.Match, lhs: v, rhs: val }, line, PREC_MATCH)
+        } else {
+            p.ast.push_expr(ExprNode.Rel { op: RelOp.Eq, lhs: v, rhs: val }, line, PREC_REL)
+        }
+        let at: ExprId = p.ast.push_expr(ExprNode.NumLit { val: body.to_f64() + 1.0 }, line, PREC_ATOM)
+        pick = p.ast.push_expr(ExprNode.Ternary { cond: hit, then_e: at, else_e: pick }, line, PREC_ATOM)
+    }
+    let steps: Vec<StmtId> = []
+    let n: u64 = 0
+    for stmts in move bodies {
+        n += 1
+        let body: Vec<StmtId> = move stmts
+        let zero: ExprId = p.ast.push_expr(ExprNode.NumLit { val: 0.0 }, line, PREC_ATOM)
+        body.push(p.set_switch_var(SWITCH_AT, zero, line))
+        let run: StmtId = p.ast.push_stmt(StmtNode.Block { stmts: move body }, line)
+        let v: ExprId = p.ast.push_expr(ExprNode.Var { name: SWITCH_AT }, line, PREC_ATOM)
+        let lim: ExprId = p.ast.push_expr(ExprNode.NumLit { val: n.to_f64() }, line, PREC_ATOM)
+        let cond: ExprId = p.ast.push_expr(ExprNode.Rel { op: RelOp.Le, lhs: v, rhs: lim }, line, PREC_REL)
+        steps.push(p.ast.push_stmt(StmtNode.If { cond, then_s: run, else_s: .None }, line))
+    }
+    let all: StmtId = p.ast.push_stmt(StmtNode.Block { stmts: move steps }, line)
+    let once: StmtId = p.ast.push_stmt(StmtNode.Once { body: all }, line)
+    let place: StmtId = p.set_switch_var(SWITCH_AT, pick, line)
+    p.ast.push_stmt(StmtNode.Block { stmts: [set, place, once] }, line)
+}
+
 priv fn Parser.parse_stmt_root(mut p: Parser, require_brace: bool) -> StmtId fails { ParseError } {
     let frames: Vec<StmtFrame> = []
     let want_stmt: bool = true
@@ -617,6 +851,28 @@ priv fn Parser.parse_stmt_root(mut p: Parser, require_brace: bool) -> StmtId fai
                     p.loop_depth += 1u64
                     push_stmt_frame(mut frames, move frame, line)?
                     want_stmt = true
+                },
+                .Ident | .FuncCallIdent if !p.ast.posix_mode && p.cur.text == "switch" => {
+                    let _ = p.advance()?
+                    let val: ExprId = p.parse_paren_cond()?
+                    let val1: ExprId = p.promote_regex(val)
+                    let set: StmtId = p.set_switch_var(SWITCH_VAL, val1, line)
+                    p.skip_newlines()?
+                    let _ = p.expect(TokKind.LBrace, "'{' after switch")?
+                    p.loop_depth += 1u64
+                    let labels: Vec<(ExprId, u64)> = []
+                    let bodies: Vec<Vec<StmtId>> = []
+                    let dflt: Option<u64> = .None
+                    p.parse_switch_labels(mut labels, mut bodies, mut dflt)?
+                    if bodies.len() == 0 && !(p.cur.kind is TokKind.RBrace) { fail ParseError { line: p.cur.line, msg: "syntax error: expected 'case' or 'default'" } }
+                    if p.cur.kind is TokKind.RBrace {
+                        let _ = p.advance()?
+                        cur_stmt = p.build_switch(labels, move bodies, dflt, set, line)
+                        want_stmt = false
+                    } else {
+                        push_stmt_frame(mut frames, StmtFrame.Switch { line, labels: move labels, bodies: move bodies, dflt, set }, line)?
+                        want_stmt = true
+                    }
                 },
                 .KwBreak => {
                     let _ = p.advance()?
@@ -689,6 +945,21 @@ priv fn Parser.parse_stmt_root(mut p: Parser, require_brace: bool) -> StmtId fai
                     want_stmt = true
                 }
             },
+            .Switch { line, labels, bodies, dflt, set } => {
+                let last: u64 = bodies.len() - 1
+                bodies[last].push(cur_stmt)
+                p.skip_seps()?
+                p.parse_switch_labels(mut labels, mut bodies, mut dflt)?
+                if p.cur.kind is TokKind.RBrace {
+                    let _ = p.advance()?
+                    cur_stmt = p.build_switch(labels, move bodies, dflt, set, line)
+                } else if p.cur.kind is TokKind.Eof {
+                    fail ParseError { line, msg: "syntax error: unterminated 'switch'" }
+                } else {
+                    frames.push(StmtFrame.Switch { line, labels: move labels, bodies: move bodies, dflt, set })
+                    want_stmt = true
+                }
+            },
             .IfThen { line, cond } => {
                 p.skip_seps()?
                 if p.cur.kind is TokKind.KwElse {
@@ -721,6 +992,7 @@ priv fn Parser.parse_stmt_root(mut p: Parser, require_brace: bool) -> StmtId fai
             .ForInBody { line, var_name, arr_name } => {
                 p.loop_depth -= 1u64
                 cur_stmt = p.ast.push_stmt(StmtNode.ForIn { var_name, arr_name, body: cur_stmt }, line)
+                p.loops.push(cur_stmt)
             },
         }
     }
@@ -991,6 +1263,12 @@ priv fn Parser.parse_expr_engine(mut p: Parser, seed: Option<ExprId>, init_bp: u
                 },
                 .Slash | .SlashEq => {
                     cur_expr = p.parse_slash_regex()?
+                    want_prefix = false
+                },
+                .TypedRegex => {
+                    let tok: Token = p.advance()?
+                    let text: ExprId = p.ast.push_expr(ExprNode.StrLit { bytes: tok.raw }, line, PREC_ATOM)
+                    cur_expr = p.ast.push_expr(ExprNode.Builtin { func: BuiltinFn.TypedRegex, args: [text] }, line, PREC_ATOM)
                     want_prefix = false
                 },
                 .FuncCallIdent => {
@@ -1279,3 +1557,5 @@ priv fn Parser.parse_expr_engine(mut p: Parser, seed: Option<ExprId>, init_bp: u
         }
     }
 }
+
+priv fn names_sorted_in(src: [u8]) -> bool { std.bytes.find(src, 0, src.len, "sorted_in") < src.len }

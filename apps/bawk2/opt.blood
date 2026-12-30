@@ -188,11 +188,18 @@ priv fn builtin_arity_bounds(f: BuiltinFn) -> (u64, u64) {
         .Rand => (0, 0),
         .Srand | .Length | .Fflush => (0, 1),
         .Strtonum | .Compl => (1, 1),
-        .Strftime => (1, 3),
+        .Strftime => (0, 3),
         .Gensub => (4, 4),
         .BitAnd | .BitOr | .BitXor => (2, 65_535),
-        .MatchText => (0, 0),
-        .Index | .Match | .Lshift | .Rshift | .MatchCaps => (2, 2),
+        .Systime => (0, 0),
+        .Mktime => (1, 2),
+        .Asort | .Asorti | .Isarray | .Mkbool => (1, 1),
+        .Typeof => (1, 2),
+        .TypedRegex => (1, 1),
+        .Held => (1, 3),
+        .CallNamed => (8, 8),
+        .SplitSeps => (3, 3),
+        .Index | .Match | .Lshift | .Rshift | .MatchCaps | .Patsplit | .ArrLoad | .ArrFill => (2, 2),
         .Split | .Substr => (2, 3),
         .Sprintf => (1, 65_535),
         .Sub | .Gsub => (2, 3),
@@ -294,6 +301,12 @@ priv fn mk_ir(kind: IrKind, flags: u8, dst: u32, a: u32, b: u32, line: u32) -> I
     IrInst { kind, flags, dst, a, b, extra: 0u32, line }
 }
 
+/// In the flags of a `CallFn` that `@name(...)` may turn out to make.
+priv const CALL_MAYBE: u8 = 1;
+
+/// The function a call names, without the parser's `?` for calls that may never happen.
+priv fn callee_name(name: str) -> str { if name.starts_with("?") { name[1..name.len()].clone() } else { name.clone() } }
+
 @derive(Copy, std.Eq)
 priv struct IrCallArg {
     pub arg_kind: u8,
@@ -339,6 +352,8 @@ priv struct IrFunc {
     pub local_names: Vec<str>,
     pub local_map: std.Map<str, u32>,
     pub local_kinds: Vec<SymKind>,
+    /// Whether a local's kind comes from how it is used, not just from what callers pass.
+    pub local_firm: Vec<bool>,
     pub n_i: u32,
     pub n_f: u32,
     pub n_v: u32,
@@ -363,6 +378,7 @@ priv fn ir_func_new(name: str, line: u32) -> IrFunc {
         local_names: [],
         local_map: std.Map.new<str, u32>(),
         local_kinds: [],
+        local_firm: [],
         n_i: 0u32,
         n_f: 0u32,
         n_v: 0u32,
@@ -415,6 +431,7 @@ priv fn ensure_local(mut f: IrFunc, name: str) -> u32 {
             f.local_names.push(name.clone())
             let _ = f.local_map.put(name.clone(), id)
             f.local_kinds.push(SymKind.Unknown)
+            f.local_firm.push(false)
             id
         },
     }
@@ -434,6 +451,8 @@ priv struct OptCtx {
     pub global_names: Vec<str>,
     pub global_map: std.Map<str, u32>,
     pub global_kinds: Vec<SymKind>,
+    /// Globals that are arrays only because `@name(...)` may pass them to a function that wants one.
+    pub maybe_arrays: Vec<u32>,
     pub global_ty: Vec<AwkType>,
     pub cli_vars: Vec<str>,
     pub global_arr_slot: Vec<u32>,
@@ -488,6 +507,7 @@ priv fn OptCtx.new(opts: CompileOpts) -> OptCtx {
         global_names: [],
         global_map: std.Map.new<str, u32>(),
         global_kinds: [],
+        maybe_arrays: [],
         global_ty: [],
         cli_vars: move cli_vars,
         global_arr_slot: [],
@@ -666,6 +686,7 @@ pub fn compile_and_optimize(
     opts: CompileOpts,
 ) -> CompiledProg fails { CompileError } {
     let ctx: OptCtx = OptCtx.new(opts)
+    let uses_rt: bool = !ast.posix_mode && ast.exprs.view_of().any { e => e is ExprNode.Var { name } && name == "RT" }
 
     // Pass 1: Iterative AST -> IR lowering (plus any single-rule FN_MAIN_EXACT candidate).
     pass1_lower(ast, mut ctx, mut re_cache)?
@@ -758,6 +779,10 @@ pub fn compile_and_optimize(
     let main_fi: u64 = FN_MAIN.to_u64()
     let end_fi: u64 = FN_END.to_u64()
     prog.needs_nr_fnr = ctx.funcs[main_fi].reads_nr_fnr || ctx.funcs[end_fi].reads_nr_fnr
+    prog.uses_rt = uses_rt
+    for g in 0..prog.global_names.len() {
+        if !opts.posix_mode && prog.global_names[g] == "PROCINFO" { prog.procinfo_arr = .Some(prog.global_arr_slot[g]) }
+    }
     prog.end_reads_rec = ctx.funcs[end_fi].reads_rec
     prog.main_effects = ctx.funcs[main_fi].effects
     prog.main_writes_specials = ctx.funcs[main_fi].writes_specials

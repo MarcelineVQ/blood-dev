@@ -3,7 +3,7 @@ namespace bawk2;
 
 pub const VERSION_TRIPLE: str = "0.2.0";
 pub const VERSION: str = "bawk ${VERSION_TRIPLE}";
-priv const CLI_HELP: str = "usage: bawk [-F fs] [-v var=value] [-f progfile | -e prog | 'prog'] [--posix] [-safe] [--version] [file ...]\n";
+priv const CLI_HELP: str = "usage: bawk [-F fs] [-v var=value] [-i library] [-f progfile | -e prog | 'prog'] [-b] [--posix] [-safe] [--version] [file ...]\n";
 
 priv enum CliPreOp {
     SetFs { val: std.bytes.Bytes },
@@ -30,6 +30,7 @@ priv enum CliParsed {
         operands: Vec<std.bytes.Bytes>,
         posix_mode: bool,
         safe_mode: bool,
+        as_bytes: bool,
     },
 }
 
@@ -82,10 +83,130 @@ priv fn cli_count_newlines(bytes: [u8]) -> u32 {
     cnt
 }
 
-priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliParsed fails { CliFault } {
-    if raw_args.len() == 0 {
+/// gawk's long options and their letters.
+priv const LONG_OPTS: [(str, u8); 22] = [
+    ("assign", 'v'), ("characters-as-bytes", 'b'), ("exec", 'E'), ("field-separator", 'F'), ("file", 'f'), ("help", 'h'),
+    ("include", 'i'), ("lint", 'L'), ("lint-old", 't'), ("no-optimize", 's'), ("optimize", 'O'), ("posix", 'P'),
+    ("re-interval", 'r'), ("sandbox", 'S'), ("source", 'e'), ("version", 'V'),
+    // Known, so that a shortened name isn't taken for another option, but refused.
+    ("bignum", 'M'), ("csv", 'k'), ("dump-variables", 'd'), ("non-decimal-data", 'n'), ("traditional", 'c'), ("use-lc-numeric", 'N'),
+]
+
+/// Rewrites options to one letter each, their value joined on: `-rF:` becomes `-r`, `-F:` and
+/// `--field-sep :` becomes `-F:`. Stops at the first operand.
+priv fn cli_plain_opts(raw: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> fails { CliFault } {
+    let out: Vec<std.bytes.Bytes> = []
+    let only_args: bool = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let arg: [u8] = raw[i].view_of()
+        i += 1
+        if arg.len <= 1 || arg[0] != '-' { i -= 1; break }
+        if std.bytes.eq(arg, "--") { out.push(cli_bytes_copy(arg)); break }
+        // The one-dash words are this awk's own.
+        if std.bytes.eq(arg, "-safe") || std.bytes.eq(arg, "--safe") { out.push(cli_bytes_copy("-S")); continue }
+        if std.bytes.eq(arg, "-version") { out.push(cli_bytes_copy("-V")); continue }
+        let long: [u8] = ""
+        if arg[1] == '-' { long = arg[2..arg.len] }
+        else if arg[1] == 'W' {
+            if arg.len > 2 { long = arg[2..arg.len] }
+            else if i < raw.len() { long = raw[i].view_of(); i += 1 }
+        }
+        if long.len > 0 {
+            let eq: u64 = std.bytes.find_byte(long, 0, long.len, '=')
+            let name: [u8] = long[0..eq]
+            let letter: u8 = 0
+            let hits: u64 = 0
+            for (full, ch) in LONG_OPTS {
+                if !std.bytes.starts_with(full, name) { continue }
+                hits += 1
+                letter = ch
+                if full.len() == name.len { hits = 1; break }
+            }
+            if hits != 1 { fail CliFault { msg: "unknown option ${std.path.OsPath.from_bytes(arg).display_safe()}" } }
+            let one: std.bytes.Bytes = std.bytes.Bytes.new()
+            one.push_byte('-')
+            one.push_byte(letter)
+            if eq < long.len { one.push_bytes(long[eq + 1..long.len]) }
+            else if cli_takes_value(letter) {
+                if i >= raw.len() { fail cli_missing(letter) }
+                one.push_bytes(raw[i].view_of())
+                i += 1
+            }
+            // An empty value still has to look joined on.
+            if one.len() == 2 && cli_takes_value(letter) { out.push(move one); out.push(std.bytes.Bytes.new()); continue }
+            out.push(move one)
+            if letter == 'E' { only_args = true; break }
+            continue
+        }
+        let at: u64 = 1
+        while at < arg.len {
+            let ch: u8 = arg[at]
+            let one: std.bytes.Bytes = cli_bytes_copy("-")
+            // `-L` takes only a joined value, the letters below one either way.
+            if cli_takes_value(ch) || ch == 'L' {
+                one.push_bytes(arg[at..arg.len])
+                let joined: bool = at + 1 < arg.len
+                out.push(move one)
+                if !joined && ch != 'L' {
+                    if i >= raw.len() { fail cli_missing(ch) }
+                    out.push(cli_bytes_copy(raw[i].view_of()))
+                    i += 1
+                }
+                break
+            }
+            one.push_byte(ch)
+            out.push(move one)
+            at += 1
+        }
+        if arg[1] == 'E' { only_args = true; break }
+    }
+    // After `-E FILE` everything is operands, dashes or not.
+    if only_args { out.push(cli_bytes_copy("--")) }
+    while i < raw.len() { out.push(cli_bytes_copy(raw[i].view_of())); i += 1 }
+    out
+}
+
+priv fn cli_missing(ch: u8) -> CliFault {
+    CliFault { msg: match ch {
+        'F' => "no field separator",
+        'v' => "no variable argument to -v",
+        'e' => "no program text after -e",
+        _ => "no program filename",
+    } }
+}
+
+/// Reads a program file. As in gawk, a plain name is also looked for in the `AWKPATH` folders,
+/// and each place is tried again with `.awk` added.
+priv fn cli_read_prog(path: std.path.OsPath, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let name: [u8] = path.view_of()
+    let dirs: str = std.sys.Env.var("AWKPATH") ?? ".:/usr/share/awk"
+    for ext in ["", ".awk"] {
+        for dir in ":$dirs".split(":") {
+            let p: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !dir.is_empty() {
+                if std.bytes.find_byte(name, 0, name.len, '/') < name.len { continue }
+                p.push_str("$dir/")
+            }
+            p.push_bytes(name)
+            p.push_str(ext)
+            let ok: bool = try { std.sys.Fs.read_into_os(std.path.OsPath.from_bytes(p.view_of()), mut out)?; true } catch { std.sys.IoError { .. } => false }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn cli_takes_value(ch: u8) -> bool { ch == 'F' || ch == 'v' || ch == 'f' || ch == 'e' || ch == 'E' || ch == 'i' }
+
+priv fn cli_parse_args(raw_in: Vec<std.bytes.Bytes>, env_posix: bool) -> CliParsed fails { CliFault } {
+    if raw_in.len() == 0 {
         fail CliFault { msg: "missing program" }
     }
+    let raw_args: Vec<std.bytes.Bytes> = cli_plain_opts(raw_in)?
+    // gawk's `-i` alone gives no program.
+    let has_prog: bool = false
+    let as_bytes: bool = false
     let pre_raw: Vec<CliPreOp> = []
     let prog_parts: Vec<CliProgPart> = []
     let pos_args: Vec<std.bytes.Bytes> = []
@@ -107,23 +228,17 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
             i += 1
             continue
         }
-        if std.bytes.eq(arg, "-h") || std.bytes.eq(arg, "--help") {
-            return CliParsed.Help
-        }
-        if std.bytes.eq(arg, "-V") || std.bytes.eq(arg, "--version") || std.bytes.eq(arg, "-version") {
-            return CliParsed.Version
-        }
-        if std.bytes.eq(arg, "--posix") {
-            posix_mode = true
-            i += 1
-            continue
-        }
-        if std.bytes.eq(arg, "-safe") || std.bytes.eq(arg, "--safe") || std.bytes.eq(arg, "--sandbox") {
-            safe_mode = true
-            i += 1
-            continue
-        }
+        if std.bytes.eq(arg, "-h") { return CliParsed.Help }
+        if std.bytes.eq(arg, "-V") { return CliParsed.Version }
         let flag_ch: u8 = arg[1]
+        // Lint warnings, and gawk's own optimizer and regex switches, have nothing to change here.
+        if flag_ch == 'P' || flag_ch == 'S' || flag_ch == 'b' || flag_ch == 'r' || flag_ch == 's' || flag_ch == 'O' || flag_ch == 't' || flag_ch == 'L' {
+            if flag_ch == 'P' { posix_mode = true }
+            if flag_ch == 'S' { safe_mode = true }
+            if flag_ch == 'b' { as_bytes = true }
+            i += 1
+            continue
+        }
         if flag_ch == 'F' {
             let val: std.bytes.Bytes = if arg.len > 2 {
                 cli_bytes_copy(arg[2..arg.len])
@@ -157,7 +272,8 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
             i += 1
             continue
         }
-        if flag_ch == 'f' {
+        if flag_ch == 'f' || flag_ch == 'E' || flag_ch == 'i' {
+            if flag_ch != 'i' { has_prog = true }
             let pbytes: std.bytes.Bytes = if arg.len > 2 {
                 cli_bytes_copy(arg[2..arg.len])
             } else {
@@ -165,11 +281,14 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
                 if i >= raw_args.len() { fail CliFault { msg: "no program filename" } }
                 cli_bytes_copy(raw_args[i].view_of())
             }
-            prog_parts.push(CliProgPart.File { path: std.path.OsPath.from_bytes(pbytes.view_of()) })
+            // A library is read once, however often it is named.
+            let seen: bool = flag_ch == 'i' && prog_parts.view_of().any { q => q is CliProgPart.File { path } && path.eq_bytes(pbytes.view_of()) }
+            if !seen { prog_parts.push(CliProgPart.File { path: std.path.OsPath.from_bytes(pbytes.view_of()) }) }
             i += 1
             continue
         }
         if flag_ch == 'e' {
+            has_prog = true
             let ebytes: std.bytes.Bytes = if arg.len > 2 {
                 cli_bytes_copy(arg[2..arg.len])
             } else {
@@ -197,7 +316,7 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
         }
     }
 
-    if prog_parts.len() == 0 {
+    if !has_prog {
         if pos_args.len() == 0 {
             fail CliFault { msg: "missing program" }
         }
@@ -212,6 +331,7 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
             operands: move rem,
             posix_mode,
             safe_mode,
+            as_bytes,
         }
     }
     CliParsed.Run {
@@ -220,6 +340,7 @@ priv fn cli_parse_args(raw_args: Vec<std.bytes.Bytes>, env_posix: bool) -> CliPa
         operands: move pos_args,
         posix_mode,
         safe_mode,
+        as_bytes,
     }
 }
 
@@ -303,7 +424,7 @@ priv fn exec_raw_args_mode(
     match move parsed {
         .Help => cli_write_stdout(CLI_HELP),
         .Version => cli_write_stdout("$VERSION\n"),
-        .Run { pre_ops, prog_parts, operands, posix_mode, safe_mode } => {
+        .Run { pre_ops, prog_parts, operands, posix_mode, safe_mode, as_bytes } => {
             let effective_safe: bool = safe_mode || force_safe
             let src_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
             let spans: Vec<CliProgSpan> = []
@@ -332,13 +453,9 @@ priv fn exec_raw_args_mode(
                             std.sys.Stdio.eprintln("bawk: safe mode: -f $shown is disabled")
                             return 2u8
                         } else {
-                            try {
-                                std.sys.Fs.read_into_os(path, mut src_bytes)?
-                            } catch {
-                                std.sys.IoError { .. } => {
-                                    std.sys.Stdio.eprintln("bawk: can't open file $shown")
-                                    return 2u8
-                                },
+                            if !cli_read_prog(path, mut src_bytes) {
+                                std.sys.Stdio.eprintln("bawk: can't open file $shown")
+                                return 2u8
                             }
                         }
                         shown
@@ -353,7 +470,7 @@ priv fn exec_raw_args_mode(
                 }
             }
 
-            let enc: Encoding = detect_encoding(posix_mode)
+            let enc: Encoding = if as_bytes { Encoding.Single } else { detect_encoding(posix_mode) }
             let ast: ProgramAst = try {
                 parse_program_safe(move src_bytes, posix_mode, enc, effective_safe)?
             } catch {

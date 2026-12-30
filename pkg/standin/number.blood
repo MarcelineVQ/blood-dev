@@ -117,6 +117,9 @@ pub fn env_block_size(spec: [u8], fallback: Human) -> Human {
 @derive(std.Eq, std.Show, Copy)
 pub struct Marks { priv point: u64 = 46, priv between: u64 = 0, priv groups: u32 = 0 }
 
+/// The C locale's: a point, and no groups.
+pub fn Marks.plain() -> Marks { Marks {} }
+
 /// The marks of this process's `LC_NUMERIC`.
 pub fn marks() -> Marks needs { std.sys.Env, std.sys.Fs } {
     let found: Vec<Place> = places()
@@ -138,6 +141,26 @@ priv fn packed(s: [u8]) -> u64 {
 priv fn push_mark(mut out: std.bytes.Bytes, m: u64) {
     let left: u64 = m
     while left != 0 { out.push_byte((left & 255).to_u8()); left = left >> 8 }
+}
+
+/// Appends the language's decimal point.
+pub fn push_point(mut out: std.bytes.Bytes, marks: Marks) { push_mark(mut out, marks.point) }
+
+/// Appends the digits `d` with the language's marks between groups.
+pub fn push_grouped(mut out: std.bytes.Bytes, d: [u8], marks: Marks) {
+    if marks.groups == 0 || marks.between == 0 { out.push_bytes(d); return }
+    // Lengths of the groups from the right, the last one again and again.
+    let ends: Vec<u64> = []
+    let at: u64 = d.len
+    let groups: u32 = marks.groups
+    loop {
+        let g: u64 = (groups & 255).to_u64()
+        if g >= 127 || g >= at { break }
+        at -= g
+        ends.push(at)
+        if groups > 255 { groups = groups >> 8 }
+    }
+    for i in 0..d.len { if ends.contains(i) { push_mark(mut out, marks.between) }; out.push_byte(d[i]) }
 }
 
 /// Appends `n` bytes in the units of `h`, rounded up.
@@ -166,21 +189,7 @@ pub fn push_human(mut out: std.bytes.Bytes, n: u64, h: Human, marks: Marks) {
         amt += 1
         if h.auto && amt == base && exp < 10 { exp += 1; amt = 1; tenth = .Some(0) }
     }
-    if h.group && marks.groups != 0 && marks.between != 0 {
-        let d: str = "$amt"
-        // Lengths of the groups from the right, the last one again and again.
-        let ends: Vec<u64> = []
-        let at: u64 = d.len()
-        let groups: u32 = marks.groups
-        loop {
-            let g: u64 = (groups & 255).to_u64()
-            if g >= 127 || g >= at { break }
-            at -= g
-            ends.push(at)
-            if groups > 255 { groups = groups >> 8 }
-        }
-        for i in 0..d.len() { if ends.contains(i) { push_mark(mut out, marks.between) }; out.push_byte(d.byte(i)) }
-    } else { out.push_u64(amt) }
+    if h.group { push_grouped(mut out, "$amt", marks) } else { out.push_u64(amt) }
     if tenth is .Some(t) { push_mark(mut out, marks.point); out.push_u64(t) }
     if !h.si { return }
     if !h.auto {

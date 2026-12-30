@@ -218,7 +218,7 @@ priv fn ast_expr_is_pure(ast: ProgramAst, ctx: OptCtx, root: ExprId, purity: Cal
                 for i in 0..args.len() { st.push(args[i].raw) }
             },
             .Call { name, args } => {
-                match ctx.fn_map.lookup_str(name) {
+                match ctx.fn_map.lookup_str(callee_name(name)) {
                     .Some(u) => {
                         if purity is .FromEffects {
                             let cfi = FN_USER_BASE.to_u64() + u.to_u64()
@@ -263,6 +263,7 @@ priv fn ast_stmt_mutates_rec(ast: ProgramAst, ctx: OptCtx, root: StmtId, purity:
                 for i in 0..args.len() { est.push(args[i].raw) }
                 if target is .Some(t) { est.push(t.raw) }
             },
+            .Once { body } => sst.push(body.raw),
             .If { cond, then_s, else_s } => {
                 est.push(cond.raw); sst.push(then_s.raw)
                 if else_s is .Some(e) { sst.push(e.raw) }
@@ -310,7 +311,7 @@ priv fn ast_stmt_mutates_rec(ast: ProgramAst, ctx: OptCtx, root: StmtId, purity:
                 for i in 0..args.len() { est.push(args[i].raw) }
             },
             .Call { name, args } => {
-                match ctx.fn_map.lookup_str(name) {
+                match ctx.fn_map.lookup_str(callee_name(name)) {
                     .Some(u) => {
                         if purity is .FromEffects {
                             let cfi = FN_USER_BASE.to_u64() + u.to_u64()

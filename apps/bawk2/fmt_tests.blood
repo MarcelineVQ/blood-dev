@@ -158,17 +158,17 @@ test "fmt decimal integers cover %1d %08d signs precision i64 bounds and 1e19" {
     )?
     assert std.bytes.eq(o_2p63.view_of(), "9223372036854775808|-9223372036854775808|0|3|-3|0")
 
-    // Non-finite floats format as `0` in `%d` (matching `bawk` v1 regression suite).
+    // Non-finite floats show themselves in `%d`, as in gawk.
     let o_nf: std.bytes.Bytes = ft_render(
         "%d|%d|%d",
         [
             FmtArg.Float { val: 1.0 / 0.0 },
             FmtArg.Float { val: -1.0 / 0.0 },
-            FmtArg.Float { val: 0.0 / 0.0 },
+            FmtArg.Float { val: std.f64.NAN },
         ],
         Encoding.Utf8,
     )?
-    assert std.bytes.eq(o_nf.view_of(), "0|0|0")
+    assert std.bytes.eq(o_nf.view_of(), "+inf|-inf|+nan")
 
     // Huge `%d` (`>= 2^64` / `< -2^63`) delegates digits to `format_float_spec_into(FixLo, 0)`.
     let o_huge: std.bytes.Bytes = ft_render("%d", [FmtArg.Float { val: 1e20 }], Encoding.Utf8)?
@@ -493,9 +493,10 @@ test "fmt validation errors rollback output and respect width cap" {
     assert ft_compile_fails("%q")
     assert ft_compile_fails("%lllld")
     assert ft_compile_fails("%hjd")
-    assert ft_compile_err_msg(['%', '1', '$', 'd']) == "'$' not permitted in awk formats"
-    assert ft_compile_err_msg(['%', '*', '$', 'd']) == "'$' not permitted in awk formats"
-    assert ft_compile_err_msg(['%', '.', '*', '$', 'd']) == "'$' not permitted in awk formats"
+    assert ft_compile_err_msg("%1$$d%d") == "printf must use 'count$$' on all formats or none"
+    assert ft_compile_err_msg("%*0$$d") == "printf argument index must be greater than 0"
+    assert ft_compile_err_msg(['%', '*', '$', 'd']) == "weird printf conversion"
+    assert ft_compile_err_msg(['%', '.', '*', '$', 'd']) == "weird printf conversion"
     assert ft_compile_err_msg("%1000001s") == "printf width or precision exceeds 1000000"
     assert ft_compile_err_msg("%.1000001s") == "printf width or precision exceeds 1000000"
     assert ft_compile_err_msg("%999999999999999999999999s") == "printf width or precision exceeds 1000000"
@@ -509,7 +510,7 @@ test "fmt validation errors rollback output and respect width cap" {
     assert ft_render_fails("%*s", [FmtArg.Float { val: -1.0 / 0.0 }, FmtArg.Uninit])
     assert ft_render_fails("%.*s", [FmtArg.Float { val: 1e19 }, FmtArg.Uninit])
     assert ft_render_fails("%*s", [FmtArg.Float { val: 1e19 }, FmtArg.Uninit])
-    assert ft_compile_err_msg(['%', '.', '1', '$', 'd']) == "'$' not permitted in awk formats"
+    assert ft_compile_err_msg(['%', '.', '1', '$', 'd']) == "weird printf conversion"
     // Negative huge precision is omitted cleanly per POSIX.
     let o_neg_inf_p: std.bytes.Bytes = ft_render("%.*d", [FmtArg.Float { val: -1e19 }, FmtArg.Int { val: 0 }], Encoding.Utf8)?
     assert std.bytes.eq(o_neg_inf_p.view_of(), "0")

@@ -138,7 +138,7 @@ priv fn opt_prog_mutates_argv(ctx: OptCtx) -> bool {
                     if (ins.flags & 3u8) == ARR_KIND_ARGV { return true }
                 },
                 .CallBuiltin => {
-                    if ins.flags == BuiltinFn.Split.bytecode_tag() && (ins.b & 3u32).to_u8() == ARR_KIND_ARGV {
+                    if tag_takes_array(ins.flags) && (ins.b & 3u32).to_u8() == ARR_KIND_ARGV {
                         return true
                     }
                 },

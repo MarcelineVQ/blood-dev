@@ -78,7 +78,7 @@ priv fn vm_exec_getline(
             }
         },
         .IntoVar => {
-            if !(std.os.target() is .Windows) && vm.rs.len() == 1 && !(vm.reader.src is ReaderSource.Closed) {
+            if !(std.os.target() is .Windows) && vm.rs.len() == 1 && !(vm.reader.src is ReaderSource.Closed) && !vm.prog.uses_rt {
                 if take_delimited_for(mut vm.reader, vm.rs.byte(0), false) is .Some((lo, hi)) {
                     vm_advance_nr_fnr(mut vm)
                     if tgt_kind == VM_TGT_GLOBAL_V {
@@ -161,12 +161,13 @@ priv fn vm_exec_getline(
                     rs_regex_mode(vm.posix_mode),
                 )?
                 if status == 1 {
+                    vm_note_rt(mut vm, .Some(idx), vm.rec.borrow_hi)?
                     vm.rec.detach_rec0(vm.streams.in_streams[idx].reader.buf.view_of())
                     vm_finish_rec_replace(mut vm, old_fs)
                 }
                 status
             } else {
-                if !(std.os.target() is .Windows) && vm.rs.len() == 1 && !(vm.streams.in_streams[idx].reader.src is ReaderSource.Closed) {
+                if !(std.os.target() is .Windows) && vm.rs.len() == 1 && !(vm.streams.in_streams[idx].reader.src is ReaderSource.Closed) && !vm.prog.uses_rt {
                     if take_delimited_for(mut vm.streams.in_streams[idx].reader, vm.rs.byte(0), false) is .Some((lo, hi)) {
                         if tgt_kind == VM_TGT_GLOBAL_V {
                             vm_store_strnum_bytes_into_slot(mut vm.str_pool, mut vm.g_v[tgt_slot.to_u64()], vm.streams.in_streams[idx].reader.buf.view_range(lo, hi))?
@@ -186,6 +187,7 @@ priv fn vm_exec_getline(
                     rs_regex_mode(vm.posix_mode),
                 )?
                 if status == 1 {
+                    vm_note_rt(mut vm, .Some(idx), vm.tmp_rec.borrow_hi)?
                     if tgt_kind == VM_TGT_GLOBAL_V {
                         let sl: [u8] = vm_rec0_slice(vm.tmp_rec, vm.streams.in_streams[idx].reader.buf.view_of())
                         vm_store_strnum_bytes_into_slot(mut vm.str_pool, mut vm.g_v[tgt_slot.to_u64()], sl)?
@@ -214,7 +216,7 @@ priv fn vm_split_fill_arr(
 ) fails { RuntimeError } {
     let count: u64 = fields.len
     if count == 0 {
-        if arr.entry_count > 0 || arr.used_slots > 0 { arr.clear(mut pool) }
+        arr.clear(mut pool)
         arr.split_keys = true
         return
     }
@@ -451,8 +453,8 @@ priv fn vm_exec_builtin(
             let x: f64 = vm_vreg_to_num(mut vm, base + 1)?
             Val.num(y.atan2(x))
         },
-        .Cos => Val.num(vm_vreg_to_num(mut vm, base)?.cos()),
-        .Sin => Val.num(vm_vreg_to_num(mut vm, base)?.sin()),
+        .Cos => { let x: f64 = vm_vreg_to_num(mut vm, base)?; Val.num(num_no_answer(x.cos(), x)) },
+        .Sin => { let x: f64 = vm_vreg_to_num(mut vm, base)?; Val.num(num_no_answer(x.sin(), x)) },
         .Exp => {
             let x: f64 = vm_vreg_to_num(mut vm, base)?
             let r: f64 = x.exp()
@@ -463,10 +465,10 @@ priv fn vm_exec_builtin(
         },
         .Log => {
             let x: f64 = vm_vreg_to_num(mut vm, base)?
-            if x <= 0.0 {
+            if x < 0.0 {
                 std.sys.Stdio.eprintln("bawk: warning: log argument out of domain")
             }
-            Val.num(x.ln())
+            Val.num(num_no_answer(x.ln(), x))
         },
         .Sqrt => Val.num(vm_vreg_to_num(mut vm, base)?.sqrt()),
         .Int => Val.num(vm_vreg_to_num(mut vm, base)?.trunc()),
@@ -674,8 +676,47 @@ priv fn vm_exec_builtin(
         .Strftime => vm_strftime(mut vm, base, argc)?,
         .Gensub => vm_gensub(mut vm, base)?,
         .BitAnd | .BitOr | .BitXor | .Lshift | .Rshift | .Compl => Val.num(vm_bits(mut vm, bf, base, argc)?),
-        .MatchCaps => vm_match_caps(mut vm, base)?,
-        .MatchText => materialize_bytes(mut vm.str_pool, vm.caps_text.view_of(), true)?,
+        .Typeof => {
+            let was: Val = vm.v_regs[base]
+            if argc != 3 { vm_pin_vreg(mut vm, base)? }
+            let v: Val = vm.v_regs[base]
+            let kind: u64 = if argc == 3 { v.as_i64().to_u64() } else { kind_of(v) }
+            let missing: bool = was.is_rec_span() && was.id.to_u64() > vm.rec.fields.len()
+            if (argc == 2 && (kind == 0 || (was.is_str() && was.id == STR_EMPTY.raw))) || (argc != 3 && missing) { kind = 1 }
+            if argc == 4 { return Val.int(kind.to_i64()) }
+            materialize_bytes(mut vm.str_pool, KIND_NAMES[kind], false)?
+        },
+        .TypedRegex => {
+            vm_pin_vreg(mut vm, base)?
+            let r: Val = copy_slot(mut vm.str_pool, vm.v_regs[base])
+            r.flags = VAL_FLAG_REGEX
+            r
+        },
+        .Held => vm_held(mut vm, base, argc)?,
+        .CallNamed => {
+            if argc == 0 { fail RuntimeError { msg: "a function called by name can't take these arguments: array and scalar mixed up" } }
+            let name: str = std.text.from_utf8_lossy(vm_arg_bytes(mut vm, base).view_of())
+            let n: u32 = vm_vreg_to_num(mut vm, base + 1)?.to_u32()
+            let .Some(f) = classify_builtin_name(name) else { fail RuntimeError { msg: "function '$name' called by name is not defined, or takes fewer arguments" } }
+            if f is .Sub | .Gsub | .Split | .Patsplit | .Asort | .Asorti | .Held | .CallNamed { fail RuntimeError { msg: "calling $name by name isn't supported by bawk" } }
+            let (lo, hi): (u64, u64) = builtin_arity_bounds(f)
+            if n.to_u64() < lo || n.to_u64() > hi { fail RuntimeError { msg: "$name called by name with $n arguments" } }
+            vm_exec_builtin(mut vm, f, a + 2, n, v_base, slot_base)?
+        },
+        .Isarray => Val.int(if argc == 3 && vm.v_regs[base].as_i64() == KIND_ARRAY.to_i64() { 1 } else { 0 }),
+        .Mkbool => {
+            vm_pin_vreg(mut vm, base)?
+            let r: Val = Val.int(if val_to_bool(vm.v_regs[base], vm.str_pool, vm.prog.str_spans.view_of()) { 1 } else { 0 })
+            r.flags = VAL_FLAG_BOOL
+            r
+        },
+        .Systime => Val.num(std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000).to_f64()),
+        .Mktime => Val.num(vm_mktime(mut vm, base, argc)?),
+        .MatchCaps => Val.num(vm_match_caps(mut vm, base)?),
+        .SplitSeps => Val.num(vm_split_seps(mut vm, base)?),
+        .Patsplit => Val.num(vm_patsplit(mut vm, base)?),
+        .Asort | .Asorti => Val.num(vm_asort(mut vm, base, bf is .Asorti)?),
+        .ArrLoad | .ArrFill => vm_arr_op(mut vm, bf is .ArrLoad, a.to_u64(), v_base, slot_base)?,
         .Sub | .Gsub => fail RuntimeError { msg: "unexpected sub/gsub in CallBuiltin" },
     }
 }
@@ -727,5 +768,28 @@ priv fn vm_uncertain_len(mut vm: Vm, ak: u8, slot: u32, slot_base: u64) -> u64 n
                 }
             },
         },
+    }
+}
+
+/// What `typeof` calls each kind of value.
+priv const KIND_NAMES: [str; 8] = ["untyped", "unassigned", "number", "string", "strnum", "array", "number|bool", "regexp"];
+priv const KIND_ARRAY: u64 = 5;
+
+priv fn kind_of(v: Val) -> u64 {
+    if v.is_uninit() { 0 } else if v.is_numeric_only() { if v.flags == VAL_FLAG_BOOL { 6 } else { 2 } } else if v.is_strnum() { 4 } else if v.flags == VAL_FLAG_REGEX { 7 } else { 3 }
+}
+
+/// The kind of a variable that may be an array; see `vm_uncertain_len`.
+// ponytail: a variable that was read but never set is `untyped` here and `unassigned` in gawk; telling them apart costs a write on every read.
+priv fn vm_uncertain_kind(vm: Vm, ak: u8, slot: u32, slot_base: u64) -> u64 {
+    if ak == VM_ARR_ARGV || ak == VM_ARR_ENVIRON { return KIND_ARRAY }
+    if ak == VM_ARR_GLOBAL { return if slot.to_u64() < vm.g_v.len() { kind_of(vm.g_v[slot.to_u64()]) } else { 0 } }
+    let abs: u64 = slot_base + slot.to_u64()
+    match vm.local_slots[abs] {
+        .Uninit => 0,
+        .AliasArr { root: .Global { id } } if vm.globals_arr[id.to_u64()].untouched() => 0,
+        .OwnedArr { .. } | .AliasArr { .. } | .UnresolvedArg { root: .BuiltinArgv } | .UnresolvedArg { root: .BuiltinEnviron } => KIND_ARRAY,
+        .UnresolvedArg { root: .Local { abs: up } } if vm.local_slots[up.to_u64()] is .OwnedArr { .. } | .AliasArr { .. } => KIND_ARRAY,
+        _ => kind_of(vm.local_vals[abs]),
     }
 }

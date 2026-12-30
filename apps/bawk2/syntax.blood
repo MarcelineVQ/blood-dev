@@ -66,6 +66,7 @@ pub enum TokKind {
     Ident,
     /// `Ident` immediately followed by `(` with zero intervening whitespace.
     FuncCallIdent,
+    TypedRegex,
     KwBegin,
     KwEnd,
     KwIf,
@@ -125,6 +126,8 @@ pub enum StmtNode {
     If { cond: ExprId, then_s: StmtId, else_s: Option<StmtId> },
     While { cond: ExprId, body: StmtId },
     DoWhile { body: StmtId, cond: ExprId },
+    /// Runs `body` once; `break` leaves it, `continue` belongs to the loop outside.
+    Once { body: StmtId },
     For { init: Option<StmtId>, cond: Option<ExprId>, post: Option<StmtId>, body: StmtId },
     ForIn { var_name: str, arr_name: str, body: StmtId },
     DeleteElem { arr_name: str, keys: Vec<ExprId> },
@@ -242,6 +245,17 @@ pub fn is_valid_awk_varname(raw: [u8]) -> bool {
     true
 }
 
+/// Whether what follows an array name is `["sorted_in"]`.
+priv fn indexes_sorted_in(rest: [u8]) -> bool {
+    let i: u64 = 0
+    for part in ["[", "\"sorted_in\"", "]"] {
+        while i < rest.len && (rest[i] == ' ' || rest[i] == '\t') { i += 1 }
+        if !std.bytes.starts_with(rest[i..rest.len], part) { return false }
+        i += part.len()
+    }
+    true
+}
+
 priv fn classify_keyword(ident: [u8], posix_mode: bool) -> Option<TokKind> {
     let n: u64 = ident.len
     if n < 2 || n > 8 { return .None }
@@ -342,6 +356,7 @@ pub fn Lexer.next_token(mut lx: Lexer) -> Token fails { ParseError } {
     if b == '$' { lx.pos += 1; return simple_tok(TokKind.Dollar, start, start + 1, line) }
     if b == '?' { lx.pos += 1; return simple_tok(TokKind.Quest, start, start + 1, line) }
     if b == ':' { lx.pos += 1; return simple_tok(TokKind.Colon, start, start + 1, line) }
+    if b == '@' && !lx.posix_mode { return lx.lex_at(start, line)? }
     if b == '~' { lx.pos += 1; return simple_tok(TokKind.Tilde, start, start + 1, line) }
 
     let next: u8 = if start + 1 < n { lx.src.byte(start + 1) } else { 0u8 }
@@ -472,6 +487,9 @@ pub fn Lexer.next_token(mut lx: Lexer) -> Token fails { ParseError } {
             let shown: str = std.text.from_utf8_lossy(slice)
             fail ParseError { line, msg: "$shown isn't supported by bawk; use gawk or write it another way" }
         }
+        if !lx.posix_mode && std.bytes.eq(slice, "PROCINFO") && !indexes_sorted_in(lx.src.view_range(i, n)) {
+            fail ParseError { line, msg: "of PROCINFO, bawk supports only PROCINFO[\"sorted_in\"]" }
+        }
         if classify_keyword(slice, lx.posix_mode) is .Some(kw) { return simple_tok(kw, start, i, line) }
         let ident_str: str = std.text.from_utf8_lossy(slice)
         let is_call: bool = i < n && lx.src.byte(i) == '('
@@ -487,6 +505,24 @@ pub fn Lexer.next_token(mut lx: Lexer) -> Token fails { ParseError } {
     }
 
     fail ParseError { line, msg: "syntax error: unexpected character" }
+}
+
+/// gawk's `@name(...)` and `@/regex/`.
+priv fn Lexer.lex_at(mut lx: Lexer, start: u64, line: u32) -> Token fails { ParseError } {
+    let i: u64 = start + 1
+    let n: u64 = lx.src.len()
+    if i < n && lx.src.byte(i) == '/' {
+        let _ = lx.scan_regex_from(i, line)?
+        // As written: it can be printed, and gawk then shows `\/` too.
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_bytes(lx.src.view_range(i + 1, lx.pos - 1))
+        return Token { kind: TokKind.TypedRegex, start, end: lx.pos, line, num: 0.0, text: "", raw: move raw }
+    }
+    while i < n && is_ident_cont(lx.src.byte(i)) { i += 1 }
+    let name: str = std.text.from_utf8_lossy(lx.src.view_range(start, i))
+    if i >= n || lx.src.byte(i) != '(' || name.len() < 2 || !is_ident_start(name.byte(1)) { fail ParseError { line, msg: "'$name' isn't supported by bawk here" } }
+    lx.pos = i
+    Token { kind: TokKind.FuncCallIdent, start, end: i, line, num: 0.0, text: name, raw: std.bytes.Bytes.new() }
 }
 
 /// Scans a `/regex/` body starting immediately after the opening `/` at `slash_start`.

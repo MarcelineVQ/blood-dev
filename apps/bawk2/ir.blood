@@ -213,6 +213,8 @@ pub struct ForInIter {
     pub cursor: u64,
     pub limit: u64,
     pub clear_epoch: u64,
+    /// 1 + the place of this loop's keys in `Vm.sorted`, or 0 to walk the array itself.
+    pub sorted: u64 = 0,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -266,6 +268,10 @@ pub struct CompiledProg {
     pub may_skip: Prefilter,
     pub guard_equivalent: bool,
     pub needs_nr_fnr: bool,
+    /// Whether the program names `RT`, which the fast record loops don't keep.
+    pub uses_rt: bool = false,
+    /// Where `PROCINFO` is stored, if the program names it: its `sorted_in` orders `for (k in a)`.
+    pub procinfo_arr: Option<u32> = .None,
     pub end_reads_rec: bool,
     pub main_effects: EffectMask,
     pub main_writes_specials: u16,

@@ -70,7 +70,7 @@ priv fn inline_call_site(
     let caller_is_user: bool = caller_fi >= FN_USER_BASE.to_u64()
     if !caller_is_user {
         for p in 0..n_locals {
-            if ctx.funcs[cfi].local_kinds[p] is SymKind.Array || ctx.funcs[cfi].local_kinds[p] is SymKind.Unknown {
+            if ctx.funcs[cfi].local_kinds[p] is SymKind.Array || ctx.funcs[cfi].local_kinds[p] is SymKind.Unknown || ctx.funcs[cfi].local_kinds[p] is SymKind.Mixed {
                 if p < n_params && p < argc {
                     let ak: u8 = ctx.call_metas[mid].args[p].arg_kind
                     if ak == ARG_KIND_VREG || (ak == ARG_KIND_GLOBAL && !(ctx.global_kinds[ctx.call_metas[mid].args[p].slot.to_u64()] is SymKind.Array)) {
@@ -110,6 +110,7 @@ priv fn inline_call_site(
                 if arg.arg_kind != ARG_KIND_VREG && arg.arg_kind != ARG_KIND_GLOBAL && arg.arg_kind != ARG_KIND_LOCAL {
                     return false
                 }
+                if arg.arg_kind == ARG_KIND_LOCAL && ctx.funcs[caller_fi].local_kinds[arg.slot.to_u64()] is .Mixed { return false }
                 loc_is_vreg[p] = true
                 continue
             }
@@ -278,7 +279,9 @@ priv fn inline_call_site(
             },
             .ArrLen => {
                 let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.a, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
-                out.push(mk_ir(IrKind.ArrLen, (ins.flags & 0xfcu8) | ak, i_map[ins.dst.to_u64()], sl, 0u32, ins.line))
+                // A global's kind is known by now.
+                let known: u8 = if ak != ARR_KIND_LOCAL && (ak != ARR_KIND_GLOBAL || ctx.global_kinds[sl.to_u64()] is .Array) { 4 } else { 0 }
+                out.push(mk_ir(IrKind.ArrLen, (ins.flags & 0xfcu8 & (0xffu8 ^ known)) | ak, i_map[ins.dst.to_u64()], sl, 0u32, ins.line))
             },
             .ForInBeg => {
                 let (ak, sl) = remap_arr_ref(ins.flags & 3u8, ins.a, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
@@ -313,7 +316,7 @@ priv fn inline_call_site(
                 let nregs: Vec<u32> = []
                 for k in 0..old_regs.len() { nregs.push(v_map[old_regs[k].to_u64()]) }
                 let nal: u32 = push_arg_list(mut ctx, move nregs, ins.line)?
-                let (ak, sl) = if ins.flags == BuiltinFn.Split.bytecode_tag() {
+                let (ak, sl) = if tag_takes_array(ins.flags) {
                     remap_arr_ref((ins.b & 3u32).to_u8(), ins.extra, param_is_alias, param_alias_ak, param_alias_slot, loc_map)
                 } else {
                     (0u8, 0u32)

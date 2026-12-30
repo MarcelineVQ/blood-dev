@@ -137,7 +137,16 @@ pub struct Vm {
     pub prog: CompiledProg,
     pub re_cache: RegexCache,
     pub caps_res: Vec<CapsRegex> = [],
-    pub caps_text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub hold: [Vec<HoldEnt>; 2] = [[], []],
+    pub sorted: Vec<Vec<std.bytes.Bytes>> = [],
+    /// `hold[0]` is in the order the next `for in` takes.
+    pub hold_ready: bool = false,
+    /// The last `strftime` format, ready to print.
+    pub dates: Option<standin.Dates> = .None,
+    /// Knows when summer time applies; for `mktime`.
+    pub zone: Option<standin.Dates> = .None,
+    /// The language's marks for `%'d`, read when first needed.
+    pub marks: Option<standin.Marks> = .None,
     pub fmt_cache: FmtCache,
     pub str_pool: StrPool,
     pub array_pool: ArrayPool,
@@ -190,6 +199,8 @@ pub struct Vm {
     priv rec_span_mask: u64 = 0u64,
     priv sip_tag: u64 = 0u64,
     priv filename: Val = Val.str_val(STR_EMPTY),
+    priv rt: Val = Val.str_val(STR_EMPTY),
+    priv argind: Val = Val.int(0),
     priv argv_cursor: u64 = 1,
     priv any_file_opened: bool = false,
     priv stdin_fallback_done: bool = false,
@@ -349,14 +360,15 @@ priv fn vm_run_inner(mut vm: Vm, code: [Instr]) -> u8 needs {
     let has_end: bool = vm.prog.end_rule is .Some(_)
     if !vm.exit_requested && !vm.streams.stdout.epipe_hit && (has_main || has_end) {
         vm.phase = ExecPhase.Main
-        let is_win: bool = std.os.target() is .Windows
+        // `RT` needs every record to come through `vm_read_main_record`, as Windows does.
+        let is_win: bool = std.os.target() is .Windows || vm.prog.uses_rt
         let end_reads_rec: bool = vm.prog.end_reads_rec
         let use_main_loop: bool = match vm.prog.main_rule {
             .Some(mr) => mr.is_range || !vm_rule_is_empty(code, mr.entry_pc, mr.end_pc),
             .None => false,
         }
         if use_main_loop && vm.prog.main_rule is .Some(mrule) {
-            let pf_eligible: bool = !mrule.is_range
+            let pf_eligible: bool = !mrule.is_range && !vm.prog.uses_rt
                 && !end_reads_rec
                 && !(vm.prog.may_skip is Prefilter.Any)
             let needs_nr: bool = vm.prog.needs_nr_fnr

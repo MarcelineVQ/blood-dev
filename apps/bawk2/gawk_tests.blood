@@ -18,8 +18,184 @@ test "vm: gawk extensions match gawk" {
         assert o == want
         assert e == ""
     }
-    for src in ["BEGIN { IGNORECASE = 1 }", "{ print RT }", "BEGINFILE { print }", "BEGIN { printf \"%'d\", 1 }", "BEGIN { print strftime(\"%c\", 0) }", "BEGIN { print and(-1, 1) }"] {
+    for src in ["BEGIN { IGNORECASE = 1 }", "{ print SYMTAB[1] }", "{ print FUNCTAB[1] }", "BEGINFILE { print }", "BEGIN { print and(-1, 1) }"] {
         let (c, _, e) = vt_cli([src.clone()], "a\n")
+        assert c == 2
+        assert e != ""
+    }
+}
+
+priv const TEXT_BITS: [str; 16] = ["a", "b", "ab", " ", "  ", "\t", "1", "22", "-3", ",", ":", "\u{e9}", "x", "0x", "|", "\n"]
+priv const PATTERNS: [str; 12] = ["/[0-9]+/", "/a*/", "/b|ab/", "\" \"", "/ /", "\",\"", "\"|\"", "\"\"", "/(a)(b)?/", "/$$/", "/\u{e9}/", "/[^ ]+/"]
+
+priv fn some_text(mut t: std.Tape) -> str {
+    let s: str = ""
+    for _ in 0..t.pick(12) { s.push(TEXT_BITS[t.pick(16)]) }
+    s
+}
+
+/// The text as an awk string constant.
+priv fn quoted(s: str) -> str { "\"${s.replace("\n", "\\n").replace("\t", "\\t")}\"" }
+
+test "split and patsplit lose no text, and split fills the same array with or without separators" {
+    verify.property(seed: 1, trials: 1500, shrink_replays: 200, name: "awk separators") { mut t =>
+        let s: str = quoted(some_text(mut t))
+        let re: str = PATTERNS[t.pick(12)]
+        t.show("text", s)
+        t.show("pattern", re)
+        let whole: str = "o=(0 in s)?s[0]:\"\";for(i=1;i<=n;i++)o=o a[i] ((i in s)?s[i]:\"\");if(o!=t)print \"lost\",o;"
+        let pat: str = if re == "\"\"" { "/a/" } else { re }
+        let (c, out, err) = vt_cli(["BEGIN{t=$s;n=split(t,a,$re,s);m=split(t,b,$re);if(n!=m||length(a)!=n)print \"count\",n,m;for(i=1;i<=n;i++)if(a[i]!=b[i])print \"field\",i;${whole}n=patsplit(t,a,$pat,s);if(length(s)!=(t==\"\"?0:n+1))print \"seps\";$whole}"], "")
+        t.show("printed", "$out$err")
+        c == 0 && out == "" && err == ""
+    }
+}
+
+test "asort and asorti give every value back, in order" {
+    verify.property(seed: 2, trials: 1500, shrink_replays: 200, name: "awk sorting") { mut t =>
+        let set: str = ""
+        for _ in 0..t.pick(9) {
+            let v: str = if t.pick(2) == 0 { quoted(some_text(mut t)) } else { "${t.pick(30)}-9" }
+            set.push("x[${quoted(some_text(mut t))}]=$v;")
+        }
+        let how: str = ["ind_str", "ind_num", "val_str", "val_num", "val_type"][t.pick(5)]
+        t.show("array", set)
+        t.show("order", how)
+        let (c, out, err) = vt_cli(["BEGIN{${set}length(x);n=asort(x,u,\"@${how}_asc\");d=asort(x,v,\"@${how}_desc\");k=asorti(x,w,\"@${how}_asc\");if(n!=d||n!=k||n!=length(x)||n!=length(u)||n!=length(w))print \"count\";for(i in x)c[x[i]]++;for(i=1;i<=n;i++){c[u[i]]--;if(u[i]!=v[n+1-i]\"\")print \"reverse\",i;if(x[w[i]]\"\"!=u[i]\"\")print \"index\",i;if(\"$how\"==\"val_str\"&&i>1&&u[i-1]\"\">u[i]\"\")print \"order\",i};for(i in c)if(c[i])print \"lost\",i}"], "")
+        t.show("printed", "$out$err")
+        c == 0 && out == "" && err == ""
+    }
+}
+
+test "records and RT give the input back, whatever ends a record" {
+    verify.property(seed: 3, trials: 1500, shrink_replays: 200, name: "awk RT") { mut t =>
+        let s: str = some_text(mut t)
+        let rs: str = ["\\n", ",", "a+", "ab", "[0-9]", "\\n|:"][t.pick(6)]
+        let how: str = ["{printf \"%s%s\",$$0,RT}", "BEGIN{while((getline v)>0)printf \"%s%s\",v,RT}", "BEGIN{while((getline v<\"-\")>0)printf \"%s%s\",v,RT}", "BEGIN{while((getline<\"-\")>0)printf \"%s%s\",$$0,RT}", "function f(){printf \"%s%s\",$$0,RT}/./||!/./{f()}"][t.pick(5)]
+        t.show("text", s)
+        t.show("RS", rs)
+        t.show("program", how)
+        let (c, out, err) = vt_cli(["-v", "RS=$rs", how.clone()], s)
+        t.show("printed", "$out$err")
+        c == 0 && out == s && err == ""
+    }
+}
+
+/// Every expected output here is gawk 5.4.1's own.
+test "vm: gawk's array builtins, RT and ARGIND match gawk" {
+    for (src, want) in [
+        ("BEGIN{r=match(\"x\u{e9}ab\",/(a)(z)?(b)/,m);n=length(m);print r,n,(2 in m),((2,\"start\") in m),m[0],m[0,\"start\"],m[0,\"length\"],m[3],m[3,\"start\"],m[3,\"length\"];print match(\"q\",/z/,m),length(m),RSTART,RLENGTH}", "3 9 0 0 ab 3 2 b 4 1\n0 0 0 -1\n"),
+        ("BEGIN{n=split(\"  a  b \",q,\" \",s);print n,\"[\" s[0] \"][\" s[1] \"][\" s[2] \"]\";print split(\"   \",q,\" \",s),length(s);print split(\"a.b\",q,\".\",s),s[1];print split(\" x y \",q,/ /,s),length(s);print split(\"\",q,/x/,s),length(q),length(s)}", "2 [  ][  ][ ]\n0 1\n2 .\n4 3\n0 0 0\n"),
+        ("BEGIN{print patsplit(\"  a1 b22\",q),q[1],q[2];print patsplit(\"abb\",q,/b*/,s),q[2],s[1],length(s);print patsplit(\"abc\",q,/z/,s),length(s),s[0];print patsplit(\"a.b\",q,\".\"),q[3];print patsplit(\"\",q,/x/,s),length(s)}", "2 a1 b22\n2 bb a 3\n0 1 abc\n3 b\n0 0\n"),
+        ("BEGIN{x[1]=\"b\";x[2]=10;x[3]=9;x[4]=\"10\";x[5];x[6]=\"a\";x[7]=\"B\";n=asort(x,y);for(i=1;i<=n;i++)printf \"%s,\",y[i];n=asort(x);print n,x[1]\"|\"x[2],x[7];print asort(zz),length(zz)}", ",9,10,10,B,a,b,7 |9 b\n0 0\n"),
+        ("BEGIN{x[\"zz\"];x[\"01\"];x[\"1\"];x[\"a\"];x[\"+1\"];x[10];n=asorti(x,y,\"@ind_num_asc\");for(i=1;i<=n;i++)printf \"%s \",y[i];print asorti(x,x),x[1]}", "a zz +1 01 1 10 6 +1\n"),
+        ("function f(a,b){return asort(a,b)}BEGIN{x[1]=3;x[2]=1;print f(x,y),y[1],x[1]}", "2 1 3\n"),
+        ("BEGIN{print mktime(\"2020 7 1 0 0 0\",1),mktime(\"2020 13 1 0 0 0\",1),mktime(\"2020 1 1\"),mktime(\"x\"),mktime(\"2020 -1 40 25 70 -5\",1),mktime(\"0 1 1 0 0 0\",1),mktime(\"2020 1 1 0 0 1x\",1),mktime(\"99999 1 1 0 0 0\",1),mktime(\"99999999999 1 1 0 0 0\",1)}", "1593561600 1609459200 -1 -1 1576030195 -62167219200 1577836801 3093496444800 -1\n"),
+        ("BEGIN{print ARGIND;ARGIND=7;print ARGIND+1;RT=\"q\";print RT}{print ARGIND,\"[\" RT \"]\"}END{print \"[\" RT \"]\"}", "0\n8\nq\n7 [\n]\n7 []\n[]\n"),
+        ("BEGIN{RS=\"\"}{printf \"%s[%s]\",$$0,RT}", "a\nb[]"),
+    ] {
+        let (c, o, e) = vt_cli([src.clone()], "a\nb")
+        t_same(src, "$c$o$e", "0$want")
+    }
+}
+
+priv fn t_same(what: str, got: str, want: str) {
+    if got != want { dbg("$what\n got $got\nwant $want") }
+    assert got == want
+}
+
+test "cli: gawk's option spellings" {
+    for (args, want) in [
+        ("-rF:~{print $$1}", "a b\n"), ("-rvx=1~{print x}", "1\n"), ("--field-sep=b~{print $$1}", "a \n"),
+        ("--field-separator~b~{print $$1}", "a \n"), ("--assign=x=2~{print x}", "2\n"), ("--source~{print 5}", "5\n"),
+        ("--so={print 5}", "5\n"), ("-W~posix~{print 2}", "2\n"), ("-Lfatal~{print 1}", "1\n"), ("--lint~-t~-sO~{print 1}", "1\n"),
+        ("-bO~{print length(\"\u{e9}\")}", "2\n"), ("-F~~{print $$1}", "a\n"), ("-e~{print 1}~--~-", "1\n"), ("--~{print 3}", "3\n"),
+    ] {
+        let (c, o, e) = vt_cli(args.split("~").view_of(), "a b\n")
+        t_same(args, "$c$o$e", "0$want")
+    }
+    for args in ["-Z~{print 1}", "--s~{print 1}", "--bogus~{print 1}", "-M~{print 1}", "--traditional~{print 1}", "-i~nope~{print 1}", "-r", "--file"] {
+        let (c, o, e) = vt_cli(args.split("~").view_of(), "a b\n")
+        assert c == 2
+        assert o == ""
+        assert e != ""
+    }
+}
+
+/// Every expected output here is gawk 5.4.1's own.
+test "calls by name, own compare functions and typed regexes match gawk" {
+    for (src, want) in [
+        ("function p(s,r,a,q,n,i){n=patsplit(s,a,r,q);printf \"%d%s\",n,q[0];for(i=1;i<=n;i++)printf \"[%s]%s\",a[i],q[i];print \"\"} BEGIN{p(\"aaab\",\"^a\");p(\"abab\",\"^ab|b\");p(\"aXa\",\"^a\");p(\"aa\",\"^a?\");p(\"ba\",\"^a?\");p(\"baab\",\"^a?\");p(\"ab\",\"\\\\<b|a\");p(\"ab\",\"\\\\Bb|a\");p(\"aab\",\"\\\\`a\");p(\"a b\",\"\\\\<b|a\");p(\"éaéa\",\"^é|a\");p(\"xaaa\",\"^a\");p(\"b b\",\"\\\\<\");p(\"aba\",\"a|\\\\b\")}", "3[a][a][a]b\n2[ab][ab]\n1[a]Xa\n2[a][a]\n2[]b[a]\n4[]b[a][a]b[]\n2[a][b]\n1[a]b\n2[a][a]b\n2[a] [b]\n4[é][a][é][a]\n0xaaa\n2[]b []b\n2[a]b[a]\n"),
+        ("function k(a){return typeof(a)} function r(a){if(0)return r(a);return typeof(a)} BEGIN{$$0=\"x 10 9\";f=\"k\";g=\"r\";print k($$2),r($$2),@f($$2),@g($$2),k($$1);x=1?$$2:0;print typeof(x),typeof(1?$$2:0)}", "strnum strnum strnum strnum string\nstrnum strnum\n"),
+        ("function arr(a,n){a[n]=n;return length(a)} function kind(a){return typeof(a) isarray(a)} BEGIN{f=\"kind\";print @f(u);f=\"arr\";print @f(q,3);f=\"kind\";print @f(q),@f(u)}", "untyped0\n1\narray1 untyped0\n"),
+        ("function kind(a){return typeof(a) isarray(a)} BEGIN{print kind(y),typeof(y),isarray(y);y[1]=1;print kind(y),typeof(y);delete y[1];print kind(y),typeof(y);split(\"\",z);print kind(z);delete w;print typeof(w)}", "untyped0 untyped 0\narray1 array\narray1 array\narray1\narray\n"),
+        ("BEGIN{r=@/[\\/]x\\/y\\\\/;print r;print \"/x/y\\\\\"~r}", "[\\/]x\\/y\\\\\n1\n"),
+        ("function two(a,b){return b \"-\" a} function arr(a,n){a[n]=n;return length(a)} BEGIN{f=\"two\";print @f(u,u);f=\"toupper\";print \"[\" @f(u) \"]\";f=\"arr\";print @f(q,3) @f(q,4)}", "-\n[]\n12\n"),
+        ("BEGIN{y[1]=mkbool(1);y[2]=@/a|b/;print typeof(y[1]),typeof(y[2]);y[1]++;y[2]=y[2] \"\";print typeof(y[1]),typeof(y[2]),y[1],y[2];y[1]=mkbool(0);y[1]=5;print typeof(y[1])}", "number|bool regexp\nnumber string 2 a|b\nnumber\n"),
+        ("function kind(a,l){return typeof(a) isarray(a)} BEGIN{y[1];print kind(1),kind(y),kind(nope)}", "number0 array1 untyped0\n"),
+        ("function w(a,i){if(isarray(a)){for(i in a)printf \"[%s]\",i}else printf \"s%s\",a} function v(b){w(b)} BEGIN{y[1];w(1);w(y);v(2);v(y)}", "s1[1]s2[1]"),
+        ("function up(i,v,j,w){return v-w} BEGIN{PROCINFO[\"sorted_in\"]=\"up\";for(k in x)print k;x[2]=1;x[1]=2;for(k in x){printf k;delete x[k];for(m in x)printf \"(%s)\",m}print asort(q,z,\"up\")}", "2(1)10\n"),
+        ("function set(a){a[1]=2} function pass(a){set(a);return a[1]} function get(a){return a[1]} BEGIN{print pass(t),get(t),get(t)}", "2 2 2\n"),
+        ("function up(i,v,j,w){return v-w} function idx(i,v,j,w, n){n=length(i)-length(j);return n?n:(i<j?-1:i>j)} BEGIN{split(\"30 4 100 7 22\",x);n=asort(x,y,\"up\");for(i=1;i<=n;i++)printf \"%s \",y[i];n=asorti(x,z,\"idx\");for(i=1;i<=n;i++)printf \"%s \",z[i];PROCINFO[\"sorted_in\"]=\"up\";for(k in x)printf \"%s=%s \",k,x[k];PROCINFO[\"sorted_in\"]=\"@ind_num_desc\";for(k in x)printf k;f=\"up\";print @f(1,5,2,3)}", "4 7 22 30 100 1 2 3 4 5 2=4 4=7 5=22 1=30 3=100 543212\n"),
+        ("function a(x){return \"a\" x} function b(x,y){return x*y} function r(n,f){return n?n+@f(n-1,f):0} BEGIN{f=\"a\";print @f(3);f=\"b\";print @f(3,4);print r(4,\"r\");s=\"length\";print @s(\"hello\");s=\"toupper\";print @s(\"x\" @f(2,3));s=\"substr\";print @s(\"hello\",2,3),@s(\"hello\",4)}", "a3\n12\n10\n5\nX6\nell lo\n"),
+        ("function fill(a,n){for(;n;n--)a[n]=n} function sum(a,n, t,i){for(i=1;i<=n;i++)t+=a[i];return t} BEGIN{f=\"fill\";@f(q,4);f=\"sum\";print @f(q,4),length(q)}", "10 4\n"),
+        ("function c(i,v,j,w){return i<j?1:-1} function show(a, k){for(k in a)printf \"%s \",k} BEGIN{x[\"b\"];x[\"a\"];x[\"c\"];PROCINFO[\"sorted_in\"]=\"c\";show(x);for(k in x)for(j in x){if(j==\"b\")continue;printf k j \" \";if(k==\"b\")break}}", "c b a cc ca bc ac aa "),
+        ("BEGIN{r=@/a\\/b+|^c$$/;print typeof(r),r,(\"xa/bb\"~r),(\"c\"~r),(\"cc\"~r),match(\"zza/b\",r);print typeof(r \"\"),typeof(@/x/);s=\"xax\";n=gsub(@/x/,\"y\",s);print n,s;y[1]=r;print typeof(y[1]);switch(\"abc\"){case @/b/:print \"hit\"}}", "regexp a\\/b+|^c$$ 1 1 0 3\nstring regexp\n2 yay\nregexp\nhit\n"),
+        ("function bycount(i1,v1,i2,v2){return v2-v1} {for(i=1;i<=NF;i++)n[$$i]++} END{PROCINFO[\"sorted_in\"]=\"bycount\";for(w in n)print w,n[w]}", "a 1\n5 1\n"),
+        ("function f(i,v,j,w){return v-w} BEGIN{for(i=1;i<=12;i++)x[i]=i%3;n=asort(x,y,\"f\");for(i=1;i<=n;i++)printf y[i];PROCINFO[\"sorted_in\"]=\"f\";for(k in x)printf \" \" k}", "000011112222 3 6 9 12 1 4 7 10 2 5 8 11"),
+    ] {
+        let (c, o, e) = vt_cli([src.clone()], "5 a\n")
+        t_same(src, "$c$o$e", "0$want")
+    }
+    // Mistakes only count when the call happens.
+    for (src, code) in [("function f(a){a[1]}BEGIN{g=\"f\";print 1;@g(2)}", "2"), ("function f(a){a[1]}BEGIN{if(0){g=\"f\";@g(2)}}", "0"), ("BEGIN{g=\"nope\";@g()}", "2"), ("BEGIN{g=\"sin\";@g(1,2)}", "2"), ("function f(a,b,c){return 1}BEGIN{x[1];asort(x,y,\"f\")}", "2")] {
+        let (c, _, _) = vt_cli([src.clone()], "")
+        t_same(src, "$c", code)
+    }
+}
+
+/// Every expected output here is gawk 5.4.1's own.
+test "typeof, isarray, mkbool and ties in sorted loops match gawk" {
+    for (src, want) in [
+        ("{print typeof($$0),typeof($$1),typeof($$2),typeof($$9),typeof(NF),typeof(FS),typeof(q)}", "string strnum string unassigned number string untyped\n"),
+        ("function f(a){return typeof(a)} BEGIN{print f(x),f(1),f(\"a\");z[1];print f(z),typeof(z),isarray(z),isarray(q),isarray(3);q=1;print typeof(1+1),typeof(1 \"\"),typeof(-\"3\"),typeof(substr(\"5\",1)),typeof(ARGV[0]),typeof(ENVIRON),typeof(q),isarray(ARGV)}", "untyped number string\narray array 1 0 0\nnumber string number string string array number 1\n"),
+        ("function g(a){a[1]=2;return typeof(a)} BEGIN{print g(w),typeof(w)}", "array array\n"),
+        ("function h(a,l){print typeof(l);l[1];print typeof(l);return isarray(a)} BEGIN{print h(u),typeof(u)}", "untyped\narray\n0 untyped\n"),
+        ("BEGIN{t=mkbool(2);print t,typeof(t),t+1,typeof(t+1),typeof(!t);u=t;y[1]=t;print typeof(u),typeof(y[1]),typeof(y[2]),mkbool(\"0\"),mkbool(0),mkbool(\"\")}", "1 number|bool 2 number number\nnumber|bool number|bool untyped 1 0 0\n"),
+        ("BEGIN{n=split(\"1 b\",p);print typeof(p[1]),typeof(p[2]);for(i=0;i<3;i++){print typeof(s);s=s i};x=1;x=\"a\";print typeof(x),typeof(n)}", "strnum string\nuntyped\nstring\nstring\nstring number\n"),
+        ("BEGIN{for(i=8;i<12;i++)x[i]=1;PROCINFO[\"sorted_in\"]=\"@val_num_desc\";for(k in x)printf \"%s \",k;PROCINFO[\"sorted_in\"]=\"@val_str_asc\";for(k in x)printf \"%s \",k}", "8 9 10 11 8 9 10 11 "),
+    ] {
+        let (c, o, e) = vt_cli([src.clone()], "5 a\n")
+        t_same(src, "$c$o$e", "0$want")
+    }
+}
+
+/// Every expected output here is gawk 5.4.1's own.
+test "switch, sorted loops and dates match gawk" {
+    for (src, want) in [
+        ("BEGIN{for(i=0;i<5;i++)switch(i){case 1:print \"one\";break;case /3/:print \"three\";case \"x\":print \"fall\";default:print \"def\",i;continue;case 4:print \"four\"}}", "def 0\none\ndef 2\nthree\nfall\ndef 3\nfour\n"),
+        ("BEGIN { x=5; switch (x)\n{\ncase 5:\n  print \"a\"\n  { print \"b\" }\ndefault : print \"c\" }\nprint \"e\"}", "a\nb\nc\ne\n"),
+        ("BEGIN{switch(-1){case -1:print \"neg\"};switch(\"a\"){};switch(1){case 1:case 2:print \"both\"}}", "neg\nboth\n"),
+        ("function f(n){switch(n){case 0:return \"z\";case 2:printf \"<%s>\",f(1);case 1:printf \"[%s]\",f(0);break;default:return \"d\"};return n}BEGIN{print f(2),f(7)}", "[z]<1>[z]2 d\n"),
+        ("BEGIN{x[1];x[2];for(k in x)switch(k){case 1:for(;;){break};continue;default:n++};print n}", "1\n"),
+        ("BEGIN{x[3];x[1];x[2];x[10];PROCINFO[\"sorted_in\"]=\"@ind_num_desc\";for(k in x){delete x[1];printf \"%s \",k;for(j in x){if(j==3)break;printf \"(%s)\",j}};PROCINFO[\"sorted_in\"]=\"@ind_str_asc\";for(k in x)printf \"%s \",k}", "10 (10)3 (10)2 (10)1 (10)10 2 3 "),
+        ("BEGIN{print strftime(\"%U %W %u %w %V %G %g %C %r %l|%k|%P\",1700000000,1);print strftime(\"%U %W %u %w %V %G %g %C %r %l|%k|%P\",1609459200,1)}", "46 46 2 2 46 2023 23 20 10:13:20 PM 10|22|pm\n00 00 5 5 53 2020 20 20 12:00:00 AM 12| 0|am\n"),
+    ] {
+        let (c, o, e) = vt_cli([src.clone()], "")
+        t_same(src, "$c$o$e", "0$want")
+    }
+    for (fmt, want) in [
+        ("%2$$s-%1$$s\",\"a\",\"b\"", "b-a"), ("%1$$s%1$$s%%\",\"a\"", "aa%"), ("%1$$*2$$d|\",5,8", "       5|"), ("%1$$.*2$$f|\",5,2", "5.00|"),
+        ("%2$$5s|%1$$-5s|\",\"a\",\"b\"", "    b|a    |"), ("%2$$c\",1,66", "B"), ("%x|%u|%5d|%F|%x|%.0d|%#.7x\",2^64,-1e25,-log(0),log(0),-5,0.5,0.5", "1.84467e+19|-1e+25| +inf|-INF|fffffffffffffffb|0|0x0000000"), ("%s %s %s\",1e30,sqrt(-1),2^70", "1000000000000000019884624838656 -nan 1180591620717411303424"), ("%*1$$d\",5", "    5"), ("%*2$$d|%s|\",5,8", "       5|8|"), ("%*1$$.*f|%s|\",5,2,3,4", "2.00000|3|"), ("%2$$*1$$.*1$$d|\",5,8,1", "00008|"), ("%'1$$d|%1$$'012d|\",12345", "12345|000000012345|"),
+        ("%2$$s\",\"a\",\"b\",\"c\"", "b"), ("%'.0d|%'.5d|%'-8d|%'+d|%'x|%'s\",0,-12,3,4,255,\"q\"", "|-00012|3       |+4|ff|q"),
+    ] {
+        let (c, o, e) = vt_cli(["BEGIN{printf \"$fmt}"], "")
+        t_same(fmt, "$c$o$e", "0$want")
+    }
+    let (_, dates, _) = vt_cli(["BEGIN{print strftime(\"%c|%x|%X|%Z|%5d|%-d|%^a|%F|%N|%:z|%q|%\",0,1);print strftime(\"%F\",1e18) length(strftime())}"], "")
+    t_same("dates", dates, "Thu Jan  1 00:00:00 1970|01/01/70|00:00:00|GMT|00001|1|THU|1970-01-01|%N|%:z|%q|%\n25\n")
+    for src in ["BEGIN{switch(1){print 3}}", "BEGIN{switch(1){case 1+1:print}}", "BEGIN{switch(1){case 1:continue}}", "BEGIN{printf \"%3$$s\",1}", "BEGIN{printf \"%s%1$$s\",1}", "BEGIN{printf \"%1$$*2$$.*d\",5,8,1}", "BEGIN{print PROCINFO[\"pid\"]}", "BEGIN{x[1];PROCINFO[\"sorted_in\"]=\"zz\";for(k in x)print k}"] {
+        let (c, _, e) = vt_cli([src.clone()], "")
         assert c == 2
         assert e != ""
     }

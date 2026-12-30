@@ -106,13 +106,19 @@ priv struct Rule { priv winter: str, priv off: i64, priv summer: str }
 /// The layout `format` in the language of this process's `LC_TIME`. Reads the local time zone's file
 /// only when the layout prints zone names.
 pub fn Dates.new(format: [u8]) -> Dates needs { Chars, std.sys.Fs, std.sys.Env } {
+    let d: Dates = Dates.plain(format)
+    if charset() is .Utf8 { d.calendar = calendar_of(locale("LC_TIME")) }
+    d
+}
+
+/// [[Dates.new]] for [[push_plain_date]]: without the other calendars some languages use.
+pub fn Dates.plain(format: [u8]) -> Dates needs { std.sys.Fs, std.sys.Env } {
     let found: Vec<Place> = places()
     let map: std.ReadMap = found[LC_TIME].map()
     let words: Words = Words.new(found[LC_TIME].data(map.view_of()))
     close_map(move map)
-    let set: Charset = charset()
     let types: std.ReadMap = found[LC_CTYPE].map()
-    let l: Letters = Letters.new(found[LC_CTYPE].data(types.view_of()), Data.empty())
+    let l: Letters = Letters { set: .Ascii, wide: false, ctype: found[LC_CTYPE].data(types.view_of()), collate: Data.empty(), order: Order.new(Data.empty()) }
     let upper: Vec<u8> = [l.byte_case(b.to_u8(), 0) for b in 0..256]
     let lower: Vec<u8> = [l.byte_case(b.to_u8(), 1) for b in 0..256]
     close_map(move types)
@@ -128,7 +134,13 @@ pub fn Dates.new(format: [u8]) -> Dates needs { Chars, std.sys.Fs, std.sys.Env }
             },
         }
     }
-    Dates { format: bytes_of(format), words, calendar: if set is .Utf8 { calendar_of(locale("LC_TIME")) } else { .None }, upper, lower, zone, rule }
+    Dates { format: bytes_of(format), words, calendar: .None, upper, lower, zone, rule }
+}
+
+/// Whether the local clock, `off` seconds from Greenwich at `sec`, shows summer time then. The layout of
+/// `d` must print zone names.
+pub fn Dates.summer_at(d: Dates, sec: i64, off: i64) -> bool {
+    if d.zone is .Some(z) { z.offset_at(sec).is_dst } else { !d.rule.summer.is_empty() && off != d.rule.off }
 }
 
 /// As the C library reads it (`tzset.c`): what follows a good first name counts only when it is right.
@@ -200,9 +212,22 @@ pub fn push_date(mut out: std.bytes.Bytes, d: Dates, sec: i64, nsec: u32) needs 
     if sec > 253_402_300_799 || sec < -62_135_596_800 { out.push_i64(sec); return }
     let t: std.time.Timestamp = std.time.Timestamp { ns: std.num.clamp(sec, -9_223_372_035, 9_223_372_035) * 1_000_000_000 }
     let off: i64 = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
-    let m: Moment = moment(sec, nsec, off, if d.zone is .Some(z) { z.offset_at(sec).abbrev.clone() } else if off == d.rule.off { d.rule.winter.clone() } else { d.rule.summer.clone() })
+    let m: Moment = moment(sec, nsec, off, zone_at(d, sec, off))
     if d.calendar is .Some(c) { m.other = Calendar.date(c, m.year, m.month, m.day) }
     push_layout(mut out, d.format.view_of(), d, m, false, 0)
+}
+
+/// As the C library's own `strftime` prints it, without what GNU's tools add. `off` is the local offset
+/// at `sec`, or `.None` for Greenwich time; `epoch` is what `%s` shows. The year must not be negative.
+pub fn push_plain_date(mut out: std.bytes.Bytes, d: Dates, sec: i64, off: Option<i64>, epoch: i64) {
+    let zone: str = if off is .Some(o) { zone_at(d, sec, o) } else { "GMT" }
+    let m: Moment = moment(sec, 0, off ?? 0, zone)
+    m.sec = epoch
+    push_layout(mut out, d.format.view_of(), d, m, true, 0)
+}
+
+priv fn zone_at(d: Dates, sec: i64, off: i64) -> str {
+    if d.zone is .Some(z) { z.offset_at(sec).abbrev.clone() } else if off == d.rule.off { d.rule.winter.clone() } else { d.rule.summer.clone() }
 }
 
 priv fn moment(sec: i64, nsec: u32, off: i64, zone: str) -> Moment {
@@ -229,19 +254,22 @@ priv fn push_layout(mut out: std.bytes.Bytes, fmt: [u8], d: Dates, m: Moment, in
         let upper: bool = false
         let swap: bool = false
         let lower: bool = false
-        while i < fmt.len && has("-_0^#+", fmt[i]) { if fmt[i] == '^' { upper = true } else if fmt[i] == '#' { swap = true } else { pad = fmt[i] }; i += 1 }
+        while i < fmt.len && has(if inner { "-_0^#" } else { "-_0^#+" }, fmt[i]) { if fmt[i] == '^' { upper = true } else if fmt[i] == '#' { swap = true } else { pad = fmt[i] }; i += 1 }
         let width: Option<u64> = .None
         while i < fmt.len && fmt[i] >= '0' && fmt[i] <= '9' { width = .Some(std.num.min((width ?? 0) * 10 + (fmt[i] - '0').to_u64(), 100_000)); i += 1 }
+        // In the C library a width outdoes a `-`.
+        let asked: u8 = pad
+        if inner && pad == '-' && (width is .Some(_)) { pad = '_' }
         let way: u8 = 0
         if i < fmt.len && (fmt[i] == 'E' || fmt[i] == 'O') { way = fmt[i]; i += 1 }
         let colons: u64 = 0
-        while i + colons < fmt.len && fmt[i + colons] == ':' { colons += 1 }
+        while !inner && i + colons < fmt.len && fmt[i + colons] == ':' { colons += 1 }
         if colons > 0 && i + colons < fmt.len && fmt[i + colons] == 'z' { i += colons } else { colons = 0 }
         let s: std.bytes.Bytes = std.bytes.Bytes.new()
         let c: u8 = if i < fmt.len { fmt[i] } else { 0 }
         i += 1
-        let bad: bool = if way == 'E' { has("%aAbhBDdeFHIkljMmNSUVgGWw", c) } else if way == 'O' { has("%aADcxXF", c) } else { false }
-        if c == 0 || (c == '%' && i - 1 != from + 1) {
+        let bad: bool = if way == 'E' { has("aAbhBDdeFHIkljMmNSUVgGWw", c) || (!inner && c == '%') } else if way == 'O' { has("aADcxXF", c) || c == (if inner { 'Y' } else { '%' }) } else { false }
+        if c == 0 || (!inner && c == '%' && i - 1 != from + 1) {
             // The layout ends too early; a `%` here starts anew.
             i = std.num.min(i - 1, fmt.len)
             s.push_bytes(fmt[from..i])
@@ -251,16 +279,26 @@ priv fn push_layout(mut out: std.bytes.Bytes, fmt: [u8], d: Dates, m: Moment, in
             s.push_bytes(fmt[from..i])
         } else if !inner && way == 'E' && has("CYy", c) { push_layout(mut s, if c == 'C' { "%EC" } else if c == 'Y' { "%EY" } else { "%Ey" }, d, m, true, 0) }
         else if number_of(c, way, d, m, inner) is .Some(n) {
-            push_number(mut out, n, pad, width, years, if way == 'O' { 1u8 } else { 0u8 }, d, m, inner)
+            // In the C library a width only ever adds, except after `-`.
+            let w: Option<u64> = if inner && asked != '-' && width is .Some(x) { .Some(std.num.max(x, n.digits)) } else { width }
+            push_number(mut out, n, pad, w, years, if way == 'O' { 1u8 } else { 0u8 }, d, m, inner)
             continue
         } else if c == 'z' {
-            push_offset(mut out, m.off, colons, pad, width)
+            if inner {
+                // The C library fills up before the sign, and then the digits by themselves.
+                let far: u64 = (if m.off < 0 { -m.off } else { m.off }).to_u64()
+                for _ in 1..std.num.max(width ?? 1, 1) { out.push_byte(if asked == '0' { '0' } else { ' ' }) }
+                out.push_byte(if m.off < 0 { '-' } else { '+' })
+                push_padded(mut out, "${far / 3600 * 100 + far / 60 % 60}", false, false, pad, if asked == '-' { width ?? 1 } else { std.num.max(width ?? 4, 4) })
+            } else { push_offset(mut out, m.off, colons, pad, width) }
             continue
         } else if c == 's' {
             let t: str = "${if m.sec < 0 { -m.sec } else { m.sec }}"
-            push_padded(mut out, t, m.sec < 0, false, pad, width ?? 1)
+            // The C library puts zeros before the sign, too.
+            if inner && pad == '0' && m.sec < 0 { for _ in t.len() + 1..std.num.max(width ?? 0, t.len() + 1) { out.push_byte('0') }; width = .None }
+            push_padded(mut out, t, m.sec < 0, false, if inner && pad == 0 { '_' } else { pad }, width ?? 1)
             continue
-        } else if c == 'N' {
+        } else if c == 'N' && !inner {
             let wide: u64 = if (width ?? 0) == 0 { 9 } else { width ?? 9 }
             let t: str = "${1_000_000_000u64 + m.nsec.to_u64()}"
             let n: u64 = 9
@@ -285,7 +323,7 @@ priv fn push_layout(mut out: std.bytes.Bytes, fmt: [u8], d: Dates, m: Moment, in
                     else { s.push_bytes(d.words.items[m.month - 1 + (if c == 'B' { 26 } else { 14 })].view_of()) }
                 },
                 'F' => {
-                    if pad == 0 && (width is .None) { plain = "%+4Y-%m-%d" } else {
+                    if inner { plain = "%Y-%m-%d" } else if pad == 0 && (width is .None) { plain = "%+4Y-%m-%d" } else {
                         let w: u64 = width ?? 0
                         let year: u64 = if !inner && m.other is .Some(o) { o.year } else { m.year }
                         plain = if w <= 6 { if pad == '+' && year > 9999 { "%+Y-%m-%d" } else { "%-Y-%m-%d" } }
@@ -343,7 +381,7 @@ priv fn number_of(c: u8, way: u8, d: Dates, m: Moment, inner: bool) -> Option<Co
         'M' => .Some(Count { v: m.tod / 60 % 60, digits: 2 }), 'S' => .Some(Count { v: m.tod % 60, digits: 2 }),
         'j' => .Some(Count { v: m.yday + 1, digits: 3 }), 'u' => .Some(Count { v: (m.wday + 6) % 7 + 1, digits: 1 }), 'w' => .Some(Count { v: m.wday, digits: 1 }),
         'U' => .Some(Count { v: (m.yday + 7 - m.wday) / 7, digits: 2 }), 'W' => .Some(Count { v: (m.yday + 7 - (m.wday + 6) % 7) / 7, digits: 2 }),
-        'q' => .Some(Count { v: (m.month + 2) / 3, digits: 1 }),
+        'q' if !inner => .Some(Count { v: (m.month + 2) / 3, digits: 1 }),
         'V' | 'G' | 'g' => {
             // The ISO week belongs to the year of its Thursday.
             let thu: i64 = m.days - ((m.wday + 6) % 7).to_i64() + 3
@@ -362,7 +400,7 @@ priv fn push_number(mut out: std.bytes.Bytes, n: Count, flag: u8, width: Option<
     if pad == ' ' { pad = '_' }
     if own == 1 && inner && n.v < d.words.digits.len() {
         let t: std.bytes.Bytes = d.words.digits[n.v].clone()
-        for _ in t.len()..std.num.max(width ?? 0, t.len()) { if pad != '-' { out.push_byte(if pad == '_' { ' ' } else { '0' }) } }
+        for _ in t.len()..std.num.max(width ?? 0, t.len()) { out.push_byte(if flag == '0' { '0' } else { ' ' }) }
         out.push_bytes(t.view_of())
         return
     }

@@ -303,6 +303,7 @@ priv fn vm_arr_len(mut vm: Vm, tag: u8, id: u64) -> u64 needs { std.sys.Env } {
 }
 
 priv fn vm_iter_end_one(mut vm: Vm, it: ForInIter) {
+    if it.sorted > 0 { vm.sorted.truncate(it.sorted - 1) }
     let st_opt: Option<(u8, u64)> = try { .Some(vm_root_to_storage(vm, it.arr)?) } catch { RuntimeError { .. } => .None }
     if st_opt is .Some((tag, id)) {
         if tag == 0u8 { vm.globals_arr[id].iter_end(mut vm.str_pool) }

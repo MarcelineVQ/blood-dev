@@ -163,6 +163,9 @@ pub enum SpecialVar {
     Rlength,
     Filename,
     Argc,
+    // gawk's own.
+    Rt,
+    Argind,
 }
 
 @derive(Copy, std.Eq, std.Show, BytecodeTag)
@@ -189,7 +192,7 @@ pub enum BuiltinFn {
     System,
     Close,
     Fflush,
-    // gawk's own; see `vm/gawk.blood`. The last two have no name: `match(s, re, arr)` is built from them.
+    // gawk's own; see `vm/gawk.blood`. The last four have no name: the parser builds the calls that fill arrays from them.
     Strtonum,
     Strftime,
     Gensub,
@@ -199,8 +202,26 @@ pub enum BuiltinFn {
     Lshift,
     Rshift,
     Compl,
+    Systime,
+    Mktime,
+    Patsplit,
+    Asort,
+    Asorti,
+    Typeof,
+    Isarray,
+    Mkbool,
+    Held,
+    CallNamed,
+    TypedRegex,
     MatchCaps,
-    MatchText,
+    SplitSeps,
+    ArrLoad,
+    ArrFill,
+}
+
+/// Whether the builtin with bytecode `tag` takes an array: its operands and side effects are `split`'s.
+pub fn tag_takes_array(tag: u8) -> bool {
+    tag == BuiltinFn.Split.bytecode_tag() || tag == BuiltinFn.ArrLoad.bytecode_tag() || tag == BuiltinFn.ArrFill.bytecode_tag()
 }
 
 @derive(Copy, std.Eq, std.Show, BytecodeTag)
@@ -243,7 +264,7 @@ pub enum FmtDim {
 @derive(Copy, std.Eq, std.Show)
 pub struct FmtSpec {
     pub conv: FmtConv,
-    /// bit 0 = '-', bit 1 = '+', bit 2 = ' ', bit 3 = '#', bit 4 = '0'
+    /// bit 0 = '-', bit 1 = '+', bit 2 = ' ', bit 3 = '#', bit 4 = '0', bit 5 = '\''
     pub flags: u8,
     pub width: FmtDim,
     pub prec: FmtDim,
@@ -260,6 +281,10 @@ pub struct FmtPlan {
     pub parts: Vec<FmtPart>,
     pub arg_count: u32,
     pub arg_kinds: Vec<u8> = [],
+    /// Which argument each entry of `arg_kinds` takes, when the format numbers them (`%2$s`).
+    pub order: Vec<u32> = [],
+    /// Whether a `'` asks for the language's thousands separators.
+    pub grouped: bool = false,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -297,6 +322,8 @@ pub enum SymKind {
     Unknown,
     Scalar,
     Array,
+    /// A parameter that gets both; the VM checks each use.
+    Mixed,
     Special,
     BuiltinArgv,
     BuiltinEnviron,
@@ -414,7 +441,7 @@ pub struct CliFault {
     pub msg: str,
 }
 
-/// Checks whether `name` is one of the 14 POSIX AWK scalar special variables.
+/// Checks whether `name` is one of the 14 POSIX AWK scalar special variables, or gawk's `RT` and `ARGIND`.
 pub fn classify_special_var(name: str) -> std.Option<SpecialVar> {
     if name == "NF" { return .Some(SpecialVar.Nf) }
     if name == "NR" { return .Some(SpecialVar.Nr) }
@@ -430,13 +457,15 @@ pub fn classify_special_var(name: str) -> std.Option<SpecialVar> {
     if name == "RLENGTH" { return .Some(SpecialVar.Rlength) }
     if name == "FILENAME" { return .Some(SpecialVar.Filename) }
     if name == "ARGC" { return .Some(SpecialVar.Argc) }
+    if name == "RT" { return .Some(SpecialVar.Rt) }
+    if name == "ARGIND" { return .Some(SpecialVar.Argind) }
     .None
 }
 
 /// gawk names that change what a program means. `bawk` doesn't implement them, so using one is an
 /// error: as ordinary empty variables they would quietly give wrong results.
 pub fn is_unsupported_gawk_name(name: [u8]) -> bool {
-    for n in ["IGNORECASE", "FPAT", "FIELDWIDTHS", "PROCINFO", "RT", "ERRNO", "BEGINFILE", "ENDFILE"] {
+    for n in ["IGNORECASE", "FPAT", "FIELDWIDTHS", "ERRNO", "BEGINFILE", "ENDFILE", "SYMTAB", "FUNCTAB"] {
         if std.bytes.eq(name, n) { return true }
     }
     false
@@ -475,6 +504,16 @@ pub fn classify_builtin_name(name: str) -> std.Option<BuiltinFn> {
     if name == "lshift" { return .Some(BuiltinFn.Lshift) }
     if name == "rshift" { return .Some(BuiltinFn.Rshift) }
     if name == "compl" { return .Some(BuiltinFn.Compl) }
+    if name == "systime" { return .Some(BuiltinFn.Systime) }
+    if name == "mktime" { return .Some(BuiltinFn.Mktime) }
+    if name == "patsplit" { return .Some(BuiltinFn.Patsplit) }
+    if name == "asort" { return .Some(BuiltinFn.Asort) }
+    if name == "asorti" { return .Some(BuiltinFn.Asorti) }
+    if name == "typeof" { return .Some(BuiltinFn.Typeof) }
+    if name == "isarray" { return .Some(BuiltinFn.Isarray) }
+    if name == "__bawk_held" { return .Some(BuiltinFn.Held) }
+    if name == "__bawk_named" { return .Some(BuiltinFn.CallNamed) }
+    if name == "mkbool" { return .Some(BuiltinFn.Mkbool) }
     .None
 }
 

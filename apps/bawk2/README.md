@@ -11,9 +11,17 @@ blood build bawk2.main -o target/bawk
 
 ## gawk extensions
 
-Supported outside `--posix`: `strtonum`, `strftime` (numeric and English codes, not `%c`, `%x`, `%Z`), `gensub`, `and`/`or`/`xor`/`lshift`/`rshift`/`compl`, `match(s, re, arr)` (groups only, no `arr[n, "start"]`), hex and octal numbers, and `\s \S \w \W \y \B \< \>` in patterns. A field past `NF` is the empty string, as in gawk.
+Supported outside `--posix`:
 
-An error rather than a silent difference: `IGNORECASE`, `FPAT`, `FIELDWIDTHS`, `PROCINFO`, `RT`, `ERRNO`, `BEGINFILE`, `ENDFILE` and `printf "%'d"`. Arrays of arrays, `asort`, `asorti`, `systime` and `switch` are errors too.
+- Functions: `strtonum`, `strftime`, `systime`, `mktime`, `gensub`, `patsplit`, `asort`, `asorti`, `and`/`or`/`xor`/`lshift`/`rshift`/`compl`, `typeof`, `isarray`, `mkbool`, `match` with an array (also `arr[n, "start"]` and `arr[n, "length"]`), `split` with a fourth argument.
+- Language: `switch`, calls by name (`@f(x)`, at most 6 arguments), typed regexes (`@/re/`), parameters that take values and arrays, hex and octal numbers, `\s \S \w \W \y \B \< \>` in patterns, `%'d` and `%2$s` in `printf`.
+- Variables: `RT`, `ARGIND`, and `PROCINFO["sorted_in"]`, also with a compare function of your own.
+
+A field past `NF` is the empty string, as in gawk.
+
+An error rather than a silent difference: `IGNORECASE`, `FPAT`, `FIELDWIDTHS`, `ERRNO`, `BEGINFILE`, `ENDFILE`, `SYMTAB`, `FUNCTAB`, the rest of `PROCINFO`, two-way pipes (`|&`), arrays of arrays, `@include`, `@load` and `@namespace`.
+
+Known differences: `typeof` calls a variable that was read but never set `untyped`, gawk `unassigned`. An array that was only looked in stays `untyped`. Entries that tie when sorting can come in another order. `%'d` puts no separator right after the sign of a negative number, where gawk does. Of the older charsets only those with one byte per character are read as characters.
 
 ## Tests
 

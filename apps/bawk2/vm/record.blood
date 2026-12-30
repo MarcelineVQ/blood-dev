@@ -147,7 +147,7 @@ priv fn str_spec_ov_slot(sv: SpecialVar) -> Option<u64> {
         .Ofmt => .Some(4),
         .Convfmt => .Some(5),
         .Subsep => .Some(STR_SPEC_SUBSEP),
-        .Nf | .Nr | .Fnr | .Rstart | .Rlength | .Filename | .Argc => .None,
+        .Nf | .Nr | .Fnr | .Rstart | .Rlength | .Filename | .Argc | .Rt | .Argind => .None,
     }
 }
 
@@ -189,6 +189,8 @@ priv fn vm_get_special_val(mut vm: Vm, sv: SpecialVar) -> Val fails { RuntimeErr
             .None => Val.num(vm.rlength),
         },
         .Filename => copy_slot(mut vm.str_pool, vm.filename),
+        .Rt => copy_slot(mut vm.str_pool, vm.rt),
+        .Argind => copy_slot(mut vm.str_pool, vm.argind),
         .Argc => match vm.argc_ov {
             .Some(ov) => copy_slot(mut vm.str_pool, ov),
             .None => Val.num(vm.argc),
@@ -244,6 +246,11 @@ priv fn vm_set_special_val(mut vm: Vm, sv: SpecialVar, val: Val) fails { Runtime
         replace_slot(mut vm.str_pool, mut vm.filename, copied)
         return
     }
+    if sv is .Rt || sv is .Argind {
+        let copied: Val = copy_slot(mut vm.str_pool, val)
+        if sv is .Rt { replace_slot(mut vm.str_pool, mut vm.rt, copied) } else { replace_slot(mut vm.str_pool, mut vm.argind, copied) }
+        return
+    }
     if str_spec_ov_slot(sv) is .Some(slot) {
         if (sv is .Ofs) && vm.rec.rec0_dirty { vm_ensure_rec0_ready(mut vm) }
         let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
@@ -266,7 +273,7 @@ priv fn vm_set_special_val(mut vm: Vm, sv: SpecialVar, val: Val) fails { Runtime
             .Ofmt => replace_bytes_from(mut vm.ofmt, src),
             .Convfmt => replace_bytes_from(mut vm.convfmt, src),
             .Subsep => replace_bytes_from(mut vm.subsep, src),
-            .Filename | .Nf | .Nr | .Fnr | .Rstart | .Rlength | .Argc => (),
+            .Filename | .Nf | .Nr | .Fnr | .Rstart | .Rlength | .Argc | .Rt | .Argind => (),
         }
         vm_set_opt_val(mut vm.str_pool, mut vm.str_spec_ov[slot], ov_new)
         let _ = std.mem.replace(mut vm.scratch_a, move tmp)
@@ -333,7 +340,7 @@ priv fn vm_set_special_val(mut vm: Vm, sv: SpecialVar, val: Val) fails { Runtime
             vm.argc = num
             vm_set_opt_val(mut vm.str_pool, mut vm.argc_ov, ov_new)
         },
-        .Filename | .Fs | .Rs | .Ofs | .Ors | .Ofmt | .Convfmt | .Subsep => (),
+        .Filename | .Rt | .Argind | .Fs | .Rs | .Ofs | .Ors | .Ofmt | .Convfmt | .Subsep => (),
     }
 }
 
@@ -481,6 +488,7 @@ priv fn vm_open_next_input_file(mut vm: Vm) -> bool needs { std.sys.Fs, std.sys.
         vm.any_file_opened = true
         vm.fnr = 0
         vm_drop_opt_val(mut vm.str_pool, mut vm.fnr_ov)
+        if !vm.posix_mode { replace_slot(mut vm.str_pool, mut vm.argind, Val.int(idx.to_i64())) }
         let fn_val: Val = copy_slot(mut vm.str_pool, av)
         replace_slot(mut vm.str_pool, mut vm.filename, fn_val)
         if is_stdin_p {
@@ -516,6 +524,16 @@ priv fn vm_open_next_input_file(mut vm: Vm) -> bool needs { std.sys.Fs, std.sys.
     false
 }
 
+/// Keeps `RT`: what ended the record just read, the bytes from its end `hi` to where reading goes on.
+priv fn vm_note_rt(mut vm: Vm, stream: Option<u64>, hi: u64) fails { RuntimeError } {
+    if !vm.prog.uses_rt { return }
+    let v: Val = match stream {
+        .Some(i) => materialize_bytes(mut vm.str_pool, vm.streams.in_streams[i].reader.buf.view_range(hi, vm.streams.in_streams[i].reader.pos), false)?,
+        .None => materialize_bytes(mut vm.str_pool, vm.reader.buf.view_range(hi, vm.reader.pos), false)?,
+    }
+    replace_slot(mut vm.str_pool, mut vm.rt, v)
+}
+
 /// Reads the next main-input record into `vm.rec` (or `vm.tmp_rec` when `into_tmp == true`),
 /// advancing across `ARGV` files on EOF.
 priv fn vm_read_main_record(mut vm: Vm, into_tmp: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { RuntimeError } {
@@ -538,6 +556,7 @@ priv fn vm_read_main_record(mut vm: Vm, into_tmp: bool) -> bool needs { std.sys.
                 rs_mode,
             )?
             if got {
+                vm_note_rt(mut vm, .None, vm.tmp_rec.borrow_hi)?
                 vm.tmp_rec.detach_rec0(vm.reader.buf.view_of())
                 return true
             }
@@ -555,6 +574,7 @@ priv fn vm_read_main_record(mut vm: Vm, into_tmp: bool) -> bool needs { std.sys.
                 rs_mode,
             )?
             if got {
+                vm_note_rt(mut vm, .None, vm.rec.borrow_hi)?
                 vm_finish_rec_replace(mut vm, old_fs)
                 return true
             }

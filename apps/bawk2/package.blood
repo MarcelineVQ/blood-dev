@@ -4,6 +4,7 @@ Package {
     name: "bawk2"
     src: "."
     entry: "bawk2.main"
-    deps: [Dep { name: "regex", caps: [] }]
+    deps: [Dep { name: "regex", caps: [] }, Dep { name: "standin", caps: [.Env, .Clock, .Fs], allow_ffi: true }]
+    test_deps: [Dep { name: "verify" }]
     caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Random]
 }

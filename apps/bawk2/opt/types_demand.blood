@@ -63,8 +63,7 @@ priv fn pass5_types_and_demand(mut ctx: OptCtx) {
                         add_bits = match BuiltinFn.from_u8_tag(ins.flags) {
                             .Some(BuiltinFn.Sprintf) | .Some(BuiltinFn.Substr)
                             | .Some(BuiltinFn.Tolower) | .Some(BuiltinFn.Toupper)
-                            | .Some(BuiltinFn.Strftime) | .Some(BuiltinFn.Gensub)
-                            | .Some(BuiltinFn.MatchCaps) => AWK_TY_STR,
+                            | .Some(BuiltinFn.Strftime) | .Some(BuiltinFn.Gensub) => AWK_TY_STR,
                             .Some(BuiltinFn.Length) | .Some(BuiltinFn.Index)
                             | .Some(BuiltinFn.Match) | .Some(BuiltinFn.Split)
                             | .Some(BuiltinFn.Sub) | .Some(BuiltinFn.Gsub)
@@ -77,8 +76,13 @@ priv fn pass5_types_and_demand(mut ctx: OptCtx) {
                             | .Some(BuiltinFn.Srand)
                             | .Some(BuiltinFn.Strtonum) | .Some(BuiltinFn.Compl)
                             | .Some(BuiltinFn.BitAnd) | .Some(BuiltinFn.BitOr) | .Some(BuiltinFn.BitXor)
-                            | .Some(BuiltinFn.Lshift) | .Some(BuiltinFn.Rshift) => AWK_TY_FLOAT,
-                            .Some(BuiltinFn.MatchText) | .None => AWK_TY_ANY,
+                            | .Some(BuiltinFn.Lshift) | .Some(BuiltinFn.Rshift)
+                            | .Some(BuiltinFn.Systime) | .Some(BuiltinFn.Mktime)
+                            | .Some(BuiltinFn.Patsplit) | .Some(BuiltinFn.SplitSeps) | .Some(BuiltinFn.MatchCaps)
+                            | .Some(BuiltinFn.Asort) | .Some(BuiltinFn.Asorti) | .Some(BuiltinFn.Isarray) => AWK_TY_FLOAT,
+                            .Some(BuiltinFn.ArrLoad) | .Some(BuiltinFn.ArrFill)
+                            | .Some(BuiltinFn.Typeof) | .Some(BuiltinFn.Mkbool)
+                            | .Some(BuiltinFn.Held) | .Some(BuiltinFn.CallNamed) | .Some(BuiltinFn.TypedRegex) | .None => AWK_TY_ANY,
                         }
                     },
                     .ForInNext => { def_v = ins.a; add_bits = AWK_TY_STR },

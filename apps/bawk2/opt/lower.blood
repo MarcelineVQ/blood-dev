@@ -36,6 +36,18 @@ priv fn resolve_var(mut ctx: OptCtx, fi: u64, name: str, line: u32) -> VarLoc fa
     VarLoc.Global { id: gid }
 }
 
+/// Notes a use of a local. A parameter can be used both ways, as after `isarray(p)`; other locals can't.
+priv fn use_local_as(mut ctx: OptCtx, fi: u64, slot: u32, kind: SymKind) -> bool {
+    let k: u64 = slot.to_u64()
+    let was: SymKind = ctx.funcs[fi].local_kinds[k]
+    if was is .Unknown { ctx.funcs[fi].local_kinds[k] = kind } else if was != kind && !(was is .Mixed) {
+        if ctx.opts.posix_mode || slot >= ctx.funcs[fi].n_params { return false }
+        ctx.funcs[fi].local_kinds[k] = .Mixed
+    }
+    ctx.funcs[fi].local_firm[k] = true
+    true
+}
+
 priv fn resolve_array_var(mut ctx: OptCtx, fi: u64, name: str, line: u32) -> (u8, u32) fails { CompileError } {
     if name == "ARGV" { return (ARR_KIND_ARGV, 0u32) }
     if name == "ENVIRON" { return (ARR_KIND_ENVIRON, 0u32) }
@@ -44,10 +56,7 @@ priv fn resolve_array_var(mut ctx: OptCtx, fi: u64, name: str, line: u32) -> (u8
     }
     if fi >= FN_USER_BASE.to_u64() {
         if ctx.funcs[fi].local_map.lookup_str(name) is .Some(slot) {
-            if ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Scalar {
-                fail CompileError { line, msg: "parameter used as both scalar and array" }
-            }
-            ctx.funcs[fi].local_kinds[slot.to_u64()] = SymKind.Array
+            if !use_local_as(mut ctx, fi, slot, .Array) { fail CompileError { line, msg: "parameter used as both scalar and array" } }
             return (ARR_KIND_LOCAL, slot)
         }
     }
@@ -260,10 +269,7 @@ priv fn resolve_scalar_lval(
 ) -> LvalInfo fails { CompileError } {
     match resolve_var(mut ctx, fi, name, line)? {
         .Local { slot } => {
-            if ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Array {
-                fail CompileError { line, msg: arr_msg.clone() }
-            }
-            ctx.funcs[fi].local_kinds[slot.to_u64()] = SymKind.Scalar
+            if !use_local_as(mut ctx, fi, slot, .Scalar) { fail CompileError { line, msg: arr_msg.clone() } }
             LvalInfo { kind: TGT_LOCAL_V, slot, key_vreg: 0u32, arr_kind: 0u8 }
         },
         .Global { id } => {
@@ -288,6 +294,7 @@ priv fn emit_loop_jump(mut ctx: OptCtx, fi: u64, loops: [LoopCtx], forin_depth: 
         emit_forin_unwind(mut ctx, fi, forin_depth - lc.forin_depth, line)
     }
     let lbl: u32 = if is_break { lc.break_lbl } else { lc.cont_lbl }
+    if lbl == OPT_U32_SENTINEL { fail CompileError { line, msg: "continue statement outside of loop" } }
     ctx.funcs[fi].insts.push(mk_ir(IrKind.Jmp, 0u8, 0u32, lbl, 0u32, line))
 }
 
@@ -577,7 +584,8 @@ priv fn run_lower_stack(
                             }
                             continue
                         }
-                        if func is BuiltinFn.Length && argc == 1 {
+                        let kind: bool = func is .Typeof | .Isarray
+                        if (func is BuiltinFn.Length || kind) && argc == 1 {
                             let ua: ExprId = unwrap_group(ast, args[0])
                             match ast.exprs[ua.raw.to_u64()] {
                                 .Var { name } => {
@@ -588,7 +596,7 @@ priv fn run_lower_stack(
                                         .Argv => { is_arr_or_unk = true; ak = ARR_KIND_ARGV; aslot = 0u32 },
                                         .Environ => { is_arr_or_unk = true; ak = ARR_KIND_ENVIRON; aslot = 0u32 },
                                         .Local { slot } => {
-                                            if !(ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Scalar) {
+                                            if kind || !(ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Scalar) {
                                                 // Do NOT commit SymKind here (length(u) leaves u uncommitted!).
                                                 is_arr_or_unk = true
                                                 ak = ARR_KIND_LOCAL
@@ -596,7 +604,7 @@ priv fn run_lower_stack(
                                             }
                                         },
                                         .Global { id } => {
-                                            if !(ctx.global_kinds[id.to_u64()] is SymKind.Scalar) {
+                                            if kind || !(ctx.global_kinds[id.to_u64()] is SymKind.Scalar) {
                                                 is_arr_or_unk = true
                                                 ak = ARR_KIND_GLOBAL
                                                 aslot = id
@@ -607,8 +615,13 @@ priv fn run_lower_stack(
                                     if is_arr_or_unk {
                                         if need_val {
                                             let r: u32 = fresh_i(mut ctx.funcs[fi], false)
-                                            ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrLen, ak | 4u8, r, aslot, 0u32, line))
-                                            vals.push(ValRef { bank: BANK_I, reg: r })
+                                            ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrLen, ak | (if kind { 12u8 } else { 4u8 }), r, aslot, 0u32, line))
+                                            if kind {
+                                                // Three arguments: the kind is known already.
+                                                let v: u32 = coerce_to_v(mut ctx, fi, ValRef { bank: BANK_I, reg: r }, line)
+                                                let al: u32 = push_arg_list(mut ctx, [v, v, v], line)?
+                                                vals.push(emit_v(mut ctx, fi, if func is .Typeof { AWK_TY_ANY } else { AWK_TY_FLOAT }, .CallBuiltin, func.bytecode_tag(), al, 0u32, line))
+                                            } else { vals.push(ValRef { bank: BANK_I, reg: r }) }
                                         }
                                         continue
                                     }
@@ -616,7 +629,7 @@ priv fn run_lower_stack(
                                 _ => (),
                             }
                         }
-                        if func is BuiltinFn.Split {
+                        if tag_takes_array(func.bytecode_tag()) {
                             let ua: ExprId = unwrap_group(ast, args[1])
                             match ast.exprs[ua.raw.to_u64()] {
                                 .Var { name } => {
@@ -649,7 +662,7 @@ priv fn run_lower_stack(
                         let k: u64 = argc
                         while k > 0 {
                             k -= 1
-                            if ((func is BuiltinFn.Match || func is BuiltinFn.MatchCaps) && k == 1) || (func is BuiltinFn.Gensub && k == 0) {
+                            if ((func is BuiltinFn.Match || func is BuiltinFn.MatchCaps || func is BuiltinFn.Patsplit || func is BuiltinFn.SplitSeps) && k == 1) || (func is BuiltinFn.Gensub && k == 0) {
                                 let ur: ExprId = unwrap_group(ast, args[k])
                                 match ast.exprs[ur.raw.to_u64()] {
                                     .RegexLit { pat } => {
@@ -665,7 +678,7 @@ priv fn run_lower_stack(
                         }
                     },
                     .Call { name, args } => {
-                        if !ctx.fn_map.contains_str(name) {
+                        if !ctx.fn_map.contains_str(callee_name(name)) {
                             fail CompileError { line, msg: "calling undefined function $name" }
                         }
                         let val_base: u32 =
@@ -951,7 +964,7 @@ priv fn run_lower_stack(
             },
             .BuiltinDone { eid, func, argc, line, need_val, sep_is_regex } => {
                 let _ = eid
-                let (n_pushed, split_extra, split_ak) = if func is .Split {
+                let (n_pushed, split_extra, split_ak) = if tag_takes_array(func.bytecode_tag()) {
                     let lv: LvalInfo = pop_lval(mut lvals)
                     (if argc == 3u32 { 2u64 } else { 1u64 }, lv.slot, lv.arr_kind)
                 } else {
@@ -959,9 +972,9 @@ priv fn run_lower_stack(
                 }
                 let al: u32 = pop_arg_list(mut ctx, fi, mut vals, n_pushed, line)?
                 let ret_ty: AwkType = match func {
-                    .Sprintf | .Substr | .Tolower | .Toupper | .Strftime | .Gensub | .MatchCaps => AwkType { bits: AWK_TY_STR },
+                    .Sprintf | .Substr | .Tolower | .Toupper | .Strftime | .Gensub => AwkType { bits: AWK_TY_STR },
                     .Length | .Index | .Match | .Split | .System | .Close | .Fflush => AwkType { bits: AWK_TY_INT },
-                    .MatchText => AwkType { bits: AWK_TY_ANY },
+                    .ArrLoad | .ArrFill | .Typeof | .Mkbool | .Held | .CallNamed | .TypedRegex => AwkType { bits: AWK_TY_ANY },
                     _ => AwkType { bits: AWK_TY_FLOAT },
                 }
                 let dst: u32 = fresh_v(mut ctx.funcs[fi], ret_ty)
@@ -991,7 +1004,8 @@ priv fn run_lower_stack(
             .CallDone { eid, val_base, line, need_val } => {
                 match ast.exprs[eid.to_u64()] {
                     .Call { name, args } => {
-                        let fn_idx: u32 = match ctx.fn_map.lookup_str(name) {
+                        let maybe: bool = name.starts_with("?")
+                        let fn_idx: u32 = match ctx.fn_map.lookup_str(callee_name(name)) {
                             .Some(idx) => idx,
                             .None => fail CompileError { line, msg: "calling undefined function $name" },
                         }
@@ -1035,7 +1049,7 @@ priv fn run_lower_stack(
                         } else {
                             OPT_U32_SENTINEL
                         }
-                        ctx.funcs[fi].insts.push(mk_ir(IrKind.CallFn, 0u8, dst, fn_idx, mid, line))
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.CallFn, if maybe { CALL_MAYBE } else { 0u8 }, dst, fn_idx, mid, line))
                         if need_val { vals.push(ValRef { bank: BANK_V, reg: dst }) }
                     },
                     _ => (),
@@ -1144,6 +1158,7 @@ priv fn run_lower_stack(
             .ForInInit { sid, body, head_lbl, break_lbl, line } => {
                 match ast.stmts[sid.to_u64()] {
                     .ForIn { var_name, arr_name, .. } => {
+                        if var_name == arr_name { fail CompileError { line, msg: "for-in loop variable cannot be an array" } }
                         let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
                         let vloc: LvalInfo = resolve_scalar_lval(mut ctx, fi, var_name, line, "for-in loop variable cannot be an array", "for-in loop variable cannot be an array")?
                         ctx.funcs[fi].insts.push(mk_ir(IrKind.ForInBeg, ak, 0u32, aslot, 0u32, line))
@@ -1259,6 +1274,13 @@ priv fn run_lower_stack(
                         stack.push(Task.Expr { eid: cond.raw, need_val: true })
                         stack.push(Task.EmitLabel { lbl: head })
                     },
+                    .Once { body } => {
+                        let brk: u32 = fresh_label(mut ctx.funcs[fi])
+                        stack.push(Task.EmitLabel { lbl: brk })
+                        stack.push(Task.PopLoop)
+                        stack.push(Task.Stmt { sid: body.raw })
+                        stack.push(Task.PushLoop { break_lbl: brk, cont_lbl: if loops.len() > 0 { loops[loops.len() - 1].cont_lbl } else { OPT_U32_SENTINEL } })
+                    },
                     .DoWhile { body, cond } => {
                         let top: u32 = fresh_label(mut ctx.funcs[fi])
                         let cont: u32 = fresh_label(mut ctx.funcs[fi])
@@ -1335,7 +1357,7 @@ priv fn pass1_lower(ast: ProgramAst, mut ctx: OptCtx, mut re_cache: RegexCache) 
     for i in 0..ast.funcs.len() {
         let name: str = ast.funcs[i].name
         let line: u32 = ast.funcs[i].line
-        if ctx.fn_map.contains_str(name) {
+        if ctx.fn_map.contains_str(callee_name(name)) {
             fail CompileError { line, msg: "duplicate function definition" }
         }
         if classify_builtin_name(name) is .Some(_) || classify_special_var(name) is .Some(_) || name == "ARGV" || name == "ENVIRON" {

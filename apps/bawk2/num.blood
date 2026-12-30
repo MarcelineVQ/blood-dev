@@ -362,7 +362,9 @@ pub fn num_mod_nonzero(a: f64, b: f64) -> f64 {
 
 /// POSIX AWK exponentiation with exact binary exponentiation for small integer exponents
 /// (avoiding 1-ulp `exp(y * ln(x))` drift such as `25^2 != 625`) while preserving IEEE-754 edge cases.
-pub fn awk_pow(x: f64, y: f64) -> f64 {
+pub fn awk_pow(x: f64, y: f64) -> f64 { num_no_answer(awk_pow_raw(x, y), x + y) }
+
+priv fn awk_pow_raw(x: f64, y: f64) -> f64 {
     if y == 0.0 { return 1.0 }
     if y == 2.0 { return x * x }
     if y == 1.0 { return x }
@@ -949,6 +951,15 @@ priv fn num_emit_nonfinite(mut out: std.bytes.Bytes, x: f64, upper: bool, left: 
     num_emit_sign_padded(mut out, sign, label, left, false, width)
 }
 
+/// An infinity or no-number as gawk's `printf` shows it: always signed, and never filled with zeros.
+pub fn num_emit_signed_nonfinite(mut out: std.bytes.Bytes, x: f64, conv: FmtConv, left: bool, width: u64) {
+    num_emit_nonfinite(mut out, x, conv is .FixHi | .ExpHi | .GenHi | .HexFloatHi | .HexHi, left, true, false, width)
+}
+
+/// What a function makes of numbers it has no answer for: gawk shows the processor's own `-nan`.
+@inline
+pub fn num_no_answer(r: f64, x: f64) -> f64 { if r.is_nan() && !x.is_nan() { std.f64.from_bits(0xfff8_0000_0000_0000) } else { r } }
+
 priv fn num_emit_char(mut out: std.bytes.Bytes, x: f64, left: bool, width: u64, enc: Encoding) {
     let cv: i64 = num_f64_to_i64_wrap(x)
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
@@ -1186,7 +1197,7 @@ priv fn num_format_custom_fmt(mut out: std.bytes.Bytes, x: f64, fmt: [u8], enc: 
 
 /// Formats `x` according to AWK `CONVFMT`/`OFMT` (`"%.6g"` default) into `out`.
 /// Matches `gawk` on non-finite values (`+inf`/`-inf`/`+nan`/`-nan`) and `-0.0` (`"0"`).
-/// Exact integers ignore `fmt` (`[-2^63, 2^64)` via integer emission; larger via `%.30g`).
+/// Exact integers ignore `fmt` (`[-2^63, 2^64)` via integer emission; larger ones digit by digit, as gawk does).
 pub fn format_awk_num_into(mut out: std.bytes.Bytes, x: f64, fmt: [u8], enc: Encoding) {
     if x.is_nan() {
         out.push_str(if (x.to_bits() >> 63u64) != 0u64 { "-nan" } else { "+nan" })
@@ -1200,8 +1211,8 @@ pub fn format_awk_num_into(mut out: std.bytes.Bytes, x: f64, fmt: [u8], enc: Enc
     if x.trunc() == x {
         if x >= NUM_NEG_TWO_POW_63 && x < NUM_TWO_POW_63 { out.push_i64(x.to_i64()); return }
         if x >= 0.0 && x < NUM_TWO_POW_64 { out.push_u64(x.to_u64()); return }
-        if x < 0.0 { out.push_byte('-'); num_format_float_body(mut out, 0.0 - x, 'g', false, 30u64, false) }
-        else { num_format_float_body(mut out, x, 'g', false, 30u64, false) }
+        if x < 0.0 { out.push_byte('-') }
+        num_format_float_body(mut out, if x < 0.0 { 0.0 - x } else { x }, 'f', false, 0u64, false)
         return
     }
     if std.bytes.eq(fmt, "%.6g") {
