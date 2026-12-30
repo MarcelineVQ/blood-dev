@@ -1,6 +1,6 @@
 > **This is a personal fork of [Blood](https://github.com/anomalyco/blood), not the official repository.** For the language itself, [go there](https://github.com/anomalyco/blood).
 >
-> The `personal` branch is Blood as of 28 December 2026 (v0.0.26 plus 357 commits) with our changes. `dev` is an unmodified copy of upstream.
+> The `personal` branch is Blood v0.0.28 (30 December 2026) with our changes. `dev` is an unmodified copy of upstream.
 >
 > The aim of the changes is to make Blood's command-line tools drop-in replacements for the ones they're modelled on, so existing scripts run unchanged:
 >
