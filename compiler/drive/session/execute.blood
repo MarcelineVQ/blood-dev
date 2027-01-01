@@ -743,7 +743,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
         Result.Err { error } => return cli_usage_refusal(error, fmt)
     }
     if cmd is .Build { gpu_emit, gpu_arch, .. } && !(gpu_emit is .Off) && gpu_arch == "" {
-        let arches = match blood.emit.nvptx_resolve_gpu_arches("", blood.emit.NvptxArchOptions {}) {
+        let arches = match blood.emit.nvptx_resolve_gpu_arches("") {
             .Ok(value) => value,
             .Err(err) => return qv2_host_refused(HostRefusal { text: err.message }, fmt, 1u8),
         }

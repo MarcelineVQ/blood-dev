@@ -592,7 +592,7 @@ priv fn kernel_budget_part(key: str, opt: Option<u32>, mut n: u64, mut o: Out) {
 }
 
 priv fn put_fn_budget(budget: Option<blood.DefBudget>, kernel: Option<compiler.BirKernel>, mut o: Out) {
-    let has_gpu = kernel is Option.Some(k) && (k.max_regs is Option.Some(_) || k.max_spills is Option.Some(_) || k.max_stack is Option.Some(_) || k.max_traps is Option.Some(_))
+    let has_gpu = kernel is Option.Some(k) && (k.max_regs is Option.Some(_) || k.max_spill_bytes is Option.Some(_) || k.max_stack_bytes is Option.Some(_) || k.max_traps is Option.Some(_))
     if budget is Option.None && !has_gpu { return }
     put(mut o, "${punct_text(blood.Punct.At)}budget${punct_text(blood.Punct.LParen)}"); let n: u64 = 0
     if budget is Option.Some(value) {
@@ -601,8 +601,8 @@ priv fn put_fn_budget(budget: Option<blood.DefBudget>, kernel: Option<compiler.B
     }
     if kernel is Option.Some(k) {
         kernel_budget_part("max_regs", k.max_regs, mut n, mut o)
-        kernel_budget_part("max_spills", k.max_spills, mut n, mut o)
-        kernel_budget_part("max_stack", k.max_stack, mut n, mut o)
+        kernel_budget_part("max_spill_bytes", k.max_spill_bytes, mut n, mut o)
+        kernel_budget_part("max_stack_bytes", k.max_stack_bytes, mut n, mut o)
         kernel_budget_part("max_traps", k.max_traps, mut n, mut o)
     }
     put(mut o, punct_text(blood.Punct.RParen)); newline(mut o)
@@ -756,13 +756,18 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, 
     target_features_attr(mut o, f.target_features)?
     if f.device { put_flag_attr("device", mut o) }
     if fk is Option.Some(k) {
-        if !compiler.ptx_kernel_sym_ok(k.sym) || k.max_threads > 1024u32 || k.min_blocks > 32u32 || k.cluster > 16u32 || k.arch_mask > compiler.NVPTX_ARCH_ALL_MASK {
+        if !compiler.ptx_kernel_sym_ok(k.sym)
+            || !compiler.bir_kernel_bound_ok(k.max_threads, 1024u32)
+            || !compiler.bir_kernel_bound_ok(k.min_blocks, 32u32)
+            || !compiler.bir_kernel_bound_ok(k.cluster, 16u32)
+            || k.arch_mask > compiler.NVPTX_ARCH_ALL_MASK
+        {
             fail print_gap(blood.Construct.Malformed, blood.Site.Whole)
         }
         let args = if k.sym == name { "" } else { quoted_item(k.sym) }
-        if k.max_threads != 0u32 { attr_arg_push(mut args, "max_threads: ${k.max_threads}") }
-        if k.min_blocks != 0u32 { attr_arg_push(mut args, "min_blocks: ${k.min_blocks}") }
-        if k.cluster != 0u32 { attr_arg_push(mut args, "cluster: ${k.cluster}") }
+        if k.max_threads is Option.Some(v) { attr_arg_push(mut args, "max_threads: $v") }
+        if k.min_blocks is Option.Some(v) { attr_arg_push(mut args, "min_blocks: $v") }
+        if k.cluster is Option.Some(v) { attr_arg_push(mut args, "cluster: $v") }
         if k.arch_mask != 0u16 { attr_arg_push(mut args, "arch: ${quoted_item(compiler.nvptx_arch_mask_text(k.arch_mask))}") }
         if k.fast_math { attr_arg_push(mut args, "fast_math: true") }
         if args.len() == 0 { put_flag_attr("kernel", mut o) } else { put_word_attr("kernel", args, mut o) }

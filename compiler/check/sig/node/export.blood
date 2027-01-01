@@ -232,10 +232,8 @@ priv fn sn_ptx_intrinsic_types(op: str, params: Vec<blood.SigParam>, ret: blood.
         .Ok(value) => value,
         .Err(err) => fail sn_intrinsic_refusal(body, "invalid @ptx constraints: ${err.message}"),
     }
-    if spec.asm_text == compiler.PTX_SMEM_BASE_SENTINEL
-        && !(pc.outputs.len() == 1 && pc.outputs[0] is compiler.PtxReg.R && pc.inputs.len() == 0 && !pc.clobber_memory)
-    {
-        fail sn_intrinsic_refusal(body, "@ptx shared-memory base sentinel requires exactly one `=r` output and no inputs")
+    if !compiler.ptx_spec_constraints_ok(spec, pc) {
+        fail sn_intrinsic_refusal(body, "@ptx effect flags conflict with its constraints")
     }
     if params.len() != pc.inputs.len() {
         fail sn_intrinsic_refusal(body, "@ptx takes ${pc.inputs.len()} parameters, not ${params.len()}")
@@ -353,20 +351,13 @@ priv fn sn_ptx_finalize_intrinsic(intrinsic: Option<str>, params: Vec<blood.SigP
             inputs.push(sn_ptx_infer_input_reg(body, types, deps, params[i].ty)?)
         }
     }
-    if spec.asm_text == compiler.PTX_SMEM_BASE_SENTINEL
-        && !(outputs.len() == 1 && outputs[0] is compiler.PtxReg.R && inputs.len() == 0 && !spec.memory)
-    {
-        fail sn_intrinsic_refusal(body, "@ptx shared-memory base sentinel requires exactly one u32 output and no inputs or memory clobber")
+    spec.asm_text = match compiler.ptx_rewrite_named_operands(spec.asm_text, outputs.len(), param_names.view_of()) {
+        .Ok(text) => text,
+        .Err(err) => fail sn_intrinsic_refusal(body, err.message),
     }
-    if spec.asm_text != compiler.PTX_SMEM_BASE_SENTINEL {
-        spec.asm_text = match compiler.ptx_rewrite_named_operands(spec.asm_text, outputs.len(), param_names.view_of()) {
-            .Ok(text) => text,
-            .Err(err) => fail sn_intrinsic_refusal(body, err.message),
-        }
-        spec.asm_text = compiler.ptx_wrap_multiline(spec.asm_text)
-        if spec.asm_text.len() > 16384u64 {
-            fail sn_intrinsic_refusal(body, "@ptx assembly exceeds 16384 bytes after operand rewriting")
-        }
+    spec.asm_text = compiler.ptx_wrap_multiline(spec.asm_text)
+    if spec.asm_text.len() > 16384u64 {
+        fail sn_intrinsic_refusal(body, "@ptx assembly exceeds 16384 bytes after operand rewriting")
     }
     spec.constraints = sn_ptx_constraints(outputs, inputs, spec.memory)
     spec.infer = false
@@ -895,14 +886,14 @@ priv fn sn_fn_header_ix(d: blood.Def, deps: blood.Sigs, func: blood.DefFn, move 
     let forwards_fails = blood.fn_params_forward(types, params)
     let from = blood.check.sn_from(func.from_clause)
     sn_ceilings(d, func.params, mut from)?
-    let (gpu_role, kernel_sym): (u8, blood.KernelSymBox) = if compiler.bir_kernel_unbox(func.kernel) is .Some(k) {
-        (blood.GPU_ROLE_KERNEL, blood.KernelSymBox.from_opt(.Some(k.sym.clone())))
+    let gpu_role: blood.GpuRole = if func.kernel is .Some(_) {
+        blood.GpuRole.Kernel
     } else if func.device {
-        (blood.GPU_ROLE_DEVICE, blood.KernelSymBox.from_opt(.None))
+        blood.GpuRole.Device
     } else {
-        (blood.GPU_ROLE_HOST, blood.KernelSymBox.from_opt(.None))
+        blood.GpuRole.Host
     }
-    blood.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline, budget: blood.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults, gpu_role, kernel_sym }
+    blood.SigNode.Fn { params, ret, needs, fails, has_requires: func.pre.len() != 0, intrinsic, inline, budget: blood.check.sn_budget(func.budget), from, export_name: func.export_name.clone(), inline_uses, forwards_fails, defaults, gpu_role }
 }
 
 /// Whether a service is a foreign (`extern`) one: its ops are C symbols. The signature gives a

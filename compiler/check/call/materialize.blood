@@ -831,10 +831,10 @@ priv fn call_arg_checked_at(env: Env, mut s: State, r: Request, t: Target, mut i
 
 priv fn call_gpu_guard(env: Env, t: Target, at: blood.Site) fails { blood.Rejected } {
     let blood.SigNode.Fn { intrinsic, gpu_role, .. } = t.sig.node else { return }
-    if gpu_role == blood.GPU_ROLE_KERNEL {
+    if gpu_role is blood.GpuRole.Kernel {
         fail reject(at, .UnsupportedType, [.Word { text: "cannot call @kernel directly; compile it with --emit=ptx or --emit=cubin" }])
     }
-    let gpu_only = gpu_role == blood.GPU_ROLE_DEVICE || (intrinsic is .Some(op) && compiler.is_ptx_or_gpu_intrinsic(op))
+    let gpu_only = gpu_role is blood.GpuRole.Device || (intrinsic is .Some(op) && compiler.is_ptx_or_gpu_intrinsic(op))
     if gpu_only && (!in_gpu_device_fn(env) || !gpu_pkg_allowed(env)) {
         fail reject(at, .ServiceWiring, [.Word { text: "GPU `@device`/`@ptx` function can only be called inside a `@kernel` or `@device` function in a local package declaring `ffi: Ffi { gpu: true }`" }])
     }

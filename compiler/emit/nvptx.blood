@@ -14,14 +14,13 @@ pub struct PtxasKernelStats {
     pub cmem_bytes: u64 = 0u64,
 }
 
-pub struct NvptxBuildOpts {
+/// Options for compiling a closed NVPTX64 module to PTX or cubin.
+pub struct NvptxBuildOptions {
     pub kind: NvptxKind,
     pub gpu_arch: str,
     pub out: str,
     pub symbols: bool = false,
     pub opt_flag: str = "-O3",
-    pub cc_override: str = "",
-    pub keep_ptx: bool = false,
     pub source_file: str = "",
 }
 
@@ -33,12 +32,8 @@ pub struct NvptxReport {
     pub functions: u64,
     pub trap_count: u64,
     pub ptxas_log: str,
-    pub ptx_text: str = "",
     pub stats: Vec<PtxasKernelStats> = [],
     pub warnings: Vec<str> = [],
-    pub f64_count: u64 = 0u64,
-    pub func_call_count: u64 = 0u64,
-    pub cache_hit: bool = false,
 }
 
 pub fn nvptx_arch_ok(arch: str) -> bool {
@@ -55,7 +50,7 @@ priv fn nvptx_arch_err(message: str) -> Result<Vec<str>, NvptxArchError> {
     .Err(NvptxArchError { message: message.clone() })
 }
 
-pub fn nvptx_parse_arch_list(raw: str) -> Result<Vec<str>, NvptxArchError> {
+priv fn nvptx_parse_arch_list(raw: str) -> Result<Vec<str>, NvptxArchError> {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
     for part in raw.split(",") {
@@ -68,58 +63,97 @@ pub fn nvptx_parse_arch_list(raw: str) -> Result<Vec<str>, NvptxArchError> {
     .Ok(out)
 }
 
-priv fn nvptx_ptx_version_ok(version: str) -> bool {
-    if version.len() != 2u64 { return false }
+/// Parse a strict dotted `M.m` PTX ISA version in `8.0..=8.8` or `9.0..=9.3`.
+priv fn nvptx_parse_ptx_version(version: str) -> Option<(u64, u64)> {
+    if version.len() != 3u64 || version.byte(1u64) != '.' { return .None }
     let major = version.byte(0u64)
-    let minor = version.byte(1u64)
-    if minor < '0' || minor > '9' { return false }
-    (major == '8' && minor <= '8') || (major == '9' && minor <= '3')
+    let minor = version.byte(2u64)
+    if minor < '0' || minor > '9' { return .None }
+    let ok = (major == '8' && minor <= '8') || (major == '9' && minor <= '3')
+    if !ok { return .None }
+    .Some(((major - '0').to_u64(), (minor - '0').to_u64()))
 }
 
-priv fn nvptx_min_ptx_version(arch: str) -> str {
+priv fn nvptx_version_lt(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+priv fn nvptx_min_ptx_version(arch: str) -> (u64, u64) {
     match arch {
-        "sm_89" | "sm_90a" => "80",
-        "sm_100a" => "86",
-        "sm_120a" => "87",
-        "sm_103a" => "88",
-        _ => "92",
+        "sm_89" | "sm_90a" => (8u64, 0u64),
+        "sm_100a" => (8u64, 6u64),
+        "sm_120a" => (8u64, 7u64),
+        "sm_103a" => (8u64, 8u64),
+        _ => (9u64, 2u64),
     }
 }
 
-priv fn nvptx_ptx_version(arch: str) -> (str, bool) needs { std.os.Libc } fails { EmitFault } {
-    let raw = blood.drive_core.env_text("BLOOD_PTX")
+priv fn nvptx_ptx_version_from(raw: str, arch: str) -> ((u64, u64), bool) fails { EmitFault } {
     let explicit = raw != ""
-    let version = if explicit { raw } else { "92" }
-    if !nvptx_ptx_version_ok(version) {
-        fail EmitFault.BodyGap { item: "nvptx", reason: "BLOOD_PTX must be a supported two-digit PTX version (80..88 or 90..93)" }
+    let text = if explicit { raw } else { "9.2" }
+    let version = nvptx_parse_ptx_version(text) ?? fail EmitFault.BodyGap {
+        item: "nvptx",
+        reason: "BLOOD_PTX_VERSION must be a supported dotted PTX version (8.0..8.8 or 9.0..9.3)",
     }
     let min_ver = nvptx_min_ptx_version(arch)
-    if version.cmp(min_ver) is Ordering.Less {
-        fail EmitFault.BodyGap { item: "nvptx", reason: "BLOOD_PTX=$version is below the minimum PTX version $min_ver required for $arch" }
+    if nvptx_version_lt(version, min_ver) {
+        fail EmitFault.BodyGap {
+            item: "nvptx",
+            reason: "BLOOD_PTX_VERSION=${version.0}.${version.1} is below the minimum PTX version ${min_ver.0}.${min_ver.1} required for $arch",
+        }
     }
     (version, explicit)
 }
 
-/// Parse the emitted `.version M.m` header from generated PTX into its compact `Mm` form.
-priv fn nvptx_emitted_ptx_version(ptx_text: str) -> Option<str> {
+priv fn nvptx_ptx_version(arch: str) -> ((u64, u64), bool) needs { std.os.Libc } fails { EmitFault } {
+    nvptx_ptx_version_from(blood.drive_core.env_text("BLOOD_PTX_VERSION"), arch)?
+}
+
+/// Parse the emitted `.version M.m` header from generated PTX, allowing spaces/tabs and a trailing
+/// `//` comment.
+priv fn nvptx_emitted_ptx_version(ptx_text: str) -> Option<(u64, u64)> {
+    let kw = ".version"
     for raw in ptx_text.split("\n") {
         let line = raw.trim()
-        if !line.starts_with(".version ") { continue }
-        let rest = line[".version ".len()..].trim()
+        if line.len() <= kw.len() || !line.starts_with(kw) { continue }
+        let sep = line.byte(kw.len())
+        if sep != ' ' && sep != '\t' { continue }
+        let after_kw = line[kw.len()..].trim()
+        let code = match (try std.text.split_once(after_kw, "//")).ok() {
+            .Some(pair) => pair.before.trim(),
+            .None => after_kw,
+        }
         let end = 0u64
-        while end < rest.len() && rest.byte(end) != ' ' && rest.byte(end) != '\t' { end += 1u64 }
-        let token = rest[..end].clone()
+        while end < code.len() && code.byte(end) != ' ' && code.byte(end) != '\t' { end += 1u64 }
+        if code[end..].trim() != "" { return .None }
+        let token = code[..end]
         let pair = (try std.text.split_once(token, ".")).ok() ?? return .None
+        if pair.before.len() == 0u64 || pair.after.len() == 0u64 { return .None }
         let major = nvptx_parse_u64(pair.before) ?? return .None
         let minor = nvptx_parse_u64(pair.after) ?? return .None
-        return .Some("$major$minor")
+        return .Some((major, minor))
     }
     .None
 }
 
-/// Prefix a leading-dash path with `./` so clang/ptxas never parse it as a CLI option.
-priv fn nvptx_cli_path(path: str) -> str {
-    if path.starts_with("-") { "./$path" } else { path.clone() }
+priv fn nvptx_verify_emitted_version(
+    emitted: (u64, u64),
+    explicit_req: Option<(u64, u64)>,
+    arch: str,
+) fails { EmitFault } {
+    let min_ver = nvptx_min_ptx_version(arch)
+    if nvptx_version_lt(emitted, min_ver) {
+        fail EmitFault.BodyGap {
+            item: "nvptx",
+            reason: "clang emitted PTX version ${emitted.0}.${emitted.1}, below the minimum ${min_ver.0}.${min_ver.1} required for $arch",
+        }
+    }
+    if explicit_req is .Some(requested) && emitted != requested {
+        fail EmitFault.BodyGap {
+            item: "nvptx",
+            reason: "BLOOD_PTX_VERSION=${requested.0}.${requested.1} was requested, but clang emitted PTX version ${emitted.0}.${emitted.1}",
+        }
+    }
 }
 
 priv fn nvptx_log(stdout: str, stderr: str) -> str {
@@ -128,7 +162,9 @@ priv fn nvptx_log(stdout: str, stderr: str) -> str {
     "$stdout$stderr"
 }
 
-priv fn nvptx_try_tool(candidates: Vec<str>, args: Vec<str>) -> Option<std.sys.Output> needs { std.os.Libc } {
+/// Spawn the first runnable candidate in `candidates`. A non-zero exit status is returned to the
+/// caller; fallback is only for a missing/unstartable candidate, never to hide a tool failure.
+priv fn nvptx_try_tool(candidates: [str], args: [str]) -> Option<std.sys.Output> needs { std.os.Libc } {
     for candidate in candidates {
         let cmd = std.sys.command(candidate)
         for arg in args { std.sys.arg(mut cmd, arg) }
@@ -144,23 +180,9 @@ priv fn nvptx_try_tool(candidates: Vec<str>, args: Vec<str>) -> Option<std.sys.O
     .None
 }
 
-/// Run the first candidate that can be spawned. A non-zero tool result is returned to the caller;
-/// fallback is only for a missing/unstartable candidate, never for hiding a compilation failure.
 priv fn nvptx_run_tool(candidates: Vec<str>, args: Vec<str>, at: str) -> std.sys.Output needs { std.os.Libc } fails { EmitFault } {
-    let last_path = ""
-    for candidate in candidates {
-        last_path = candidate.clone()
-        let cmd = std.sys.command(candidate)
-        for arg in args { std.sys.arg(mut cmd, arg) }
-        let ran: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
-            try {
-                .Some(std.sys.Process.run_status(cmd)?)
-            } catch {
-                std.sys.IoError { .. } => .None
-            }
-        }
-        if ran is .Some(out) { return out }
-    }
+    if nvptx_try_tool(candidates.view_of(), args.view_of()) is .Some(out) { return out }
+    let last_path = if candidates.len() == 0u64 { "" } else { candidates[candidates.len() - 1u64].clone() }
     fail EmitFault.CcSpawn { at: at.clone(), path: last_path }
 }
 
@@ -171,9 +193,9 @@ priv fn nvptx_check_tool(out: std.sys.Output, at: str) fails { EmitFault } {
     }
 }
 
-priv fn nvptx_write(path: str, text: str) needs { std.os.Libc } fails { EmitFault } {
+priv fn nvptx_write_bytes(path: str, bytes: [u8]) needs { std.os.Libc } fails { EmitFault } {
     try {
-        std.os.replace_file(path, std.bytes.of_str(text), .RenameOnly)?
+        std.os.replace_file(path, bytes, .RenameOnly)?
     } catch {
         std.os.Errno { code } => fail EmitFault.Io { op: .Write, code, path: path.clone() }
     }
@@ -191,16 +213,20 @@ priv fn nvptx_read_text(path: str) -> str needs { std.sys.Fs } fails { EmitFault
     }
 }
 
-priv fn nvptx_publish(from: str, to: str) needs { std.os.Libc } fails { EmitFault } {
+priv fn nvptx_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { EmitFault } {
     try {
-        std.os.rename(from, to)?
+        std.sys.Fs.read(path)?
     } catch {
-        std.os.Errno { code } => fail EmitFault.Io { op: .Rename, code, path: "$from -> $to" }
+        std.sys.IoError { kind, .. } => fail EmitFault.BodyGap {
+            item: path.clone(),
+            reason: "cannot read generated cubin: ${kind.message()}",
+        }
     }
 }
 
 priv fn nvptx_nvidia_smi(args: Vec<str>) -> Option<std.sys.Output> needs { std.os.Libc } {
-    let out = nvptx_try_tool(["nvidia-smi", "/usr/bin/nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"], args) ?? return .None
+    let cands: Vec<str> = ["nvidia-smi", "/usr/bin/nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"]
+    let out = nvptx_try_tool(cands.view_of(), args.view_of()) ?? return .None
     if blood.drive_core.exit_code(out.status) != 0u32 { return .None }
     .Some(out)
 }
@@ -219,7 +245,7 @@ priv fn nvptx_u32(value: u64) -> u32 {
     if value > std.u32.MAX.to_u64() { std.u32.MAX } else { value.to_u32() }
 }
 
-pub fn nvptx_detect_gpu_arches() -> Vec<str> needs { std.os.Libc } {
+priv fn nvptx_detect_gpu_arches() -> Vec<str> needs { std.os.Libc } {
     let out = nvptx_nvidia_smi(["--query-gpu=compute_cap", "--format=csv,noheader"]) ?? return []
     let arches: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -236,46 +262,56 @@ pub fn nvptx_detect_gpu_arches() -> Vec<str> needs { std.os.Libc } {
     arches
 }
 
-@derive(Copy)
-pub struct NvptxArchOptions {
-    pub is_cross: bool = false,
-    pub allow_empty: bool = false,
-}
-
-pub fn nvptx_resolve_gpu_arches(cli_arg: str, options: NvptxArchOptions) -> Result<Vec<str>, NvptxArchError> needs { std.os.Libc } {
+/// Resolve the target GPU architecture list from `cli_arg`, `BLOOD_GPU_ARCH`, or `nvidia-smi`.
+pub fn nvptx_resolve_gpu_arches(cli_arg: str) -> Result<Vec<str>, NvptxArchError> needs { std.os.Libc } {
     if cli_arg != "" { return nvptx_parse_arch_list(cli_arg) }
     let env = blood.drive_core.env_text("BLOOD_GPU_ARCH")
     if blood.drive_core.env_value_disabled(env) { return .Ok([]) }
     if env != "" { return nvptx_parse_arch_list(env) }
-    if options.is_cross {
-        if options.allow_empty { return .Ok([]) }
-        return nvptx_arch_err("cross-compiling a target with @kernel functions requires --gpu-arch=... or BLOOD_GPU_ARCH")
-    }
     let detected = nvptx_detect_gpu_arches()
-    if detected.len() == 0u64 && !options.allow_empty {
+    if detected.len() == 0u64 {
         return nvptx_arch_err("cannot auto-detect GPU architecture (no supported NVIDIA GPU found via nvidia-smi); pass --gpu-arch=sm_89|sm_90a|sm_100a|sm_103a|sm_120a or set BLOOD_GPU_ARCH")
     }
     .Ok(detected)
-}
-
-priv fn nvptx_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } {
-    (try {
-        provide { std.sys.SystemFs } {
-            std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
-        }
-    }).ok()
 }
 
 priv fn nvptx_tool_push(mut out: Vec<str>, mut seen: Set<str>, path: str) {
     if seen.insert(path.clone()) { out.push(path.clone()) }
 }
 
-pub fn nvptx_find_cuda_tool(name: str) -> Vec<str> needs { std.os.Libc } {
+/// Parse a `cuda-<major>[.<minor>[...]]` directory suffix into numeric components.
+priv fn nvptx_cuda_dir_parts(name: str) -> Vec<u64> {
+    if !name.starts_with("cuda-") { return [] }
+    let rest = name["cuda-".len()..].clone()
+    let parts: Vec<u64> = []
+    for seg in rest.split(".") {
+        let .Some(n) = nvptx_parse_u64(seg) else { return [] }
+        parts.push(n)
+    }
+    parts
+}
+
+/// Compare two `cuda-*` directory names in descending numeric version order (newest first).
+priv fn nvptx_cmp_cuda_dirs_desc(a: str, b: str) -> Ordering {
+    let pa = nvptx_cuda_dir_parts(a)
+    let pb = nvptx_cuda_dir_parts(b)
+    if pa.len() > 0u64 && pb.len() > 0u64 {
+        let n = std.num.max<u64>(pa.len(), pb.len())
+        for i in 0u64..n {
+            let va = if i < pa.len() { pa[i] } else { 0u64 }
+            let vb = if i < pb.len() { pb[i] } else { 0u64 }
+            if va != vb { return if vb < va { Ordering.Less } else { Ordering.Greater } }
+        }
+    } else if pa.len() != pb.len() {
+        return if pa.len() > 0u64 { Ordering.Less } else { Ordering.Greater }
+    }
+    b.cmp(a)
+}
+
+priv fn nvptx_find_cuda_tool(name: str) -> Vec<str> needs { std.os.Libc } {
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
-    for version in ["", "-13.4", "-13.3", "-13.2", "-13.1", "-13.0", "-12.9", "-12.8"] {
-        nvptx_tool_push(mut out, mut seen, "/usr/local/cuda$version/bin/$name")
-    }
+    nvptx_tool_push(mut out, mut seen, "/usr/local/cuda/bin/$name")
     let entries = (try { provide { std.sys.SystemFs } { std.sys.Fs.list("/usr/local")? } }).ok()
     if entries is .Some(rows) {
         let versions: Vec<str> = []
@@ -284,19 +320,40 @@ pub fn nvptx_find_cuda_tool(name: str) -> Vec<str> needs { std.os.Libc } {
                 versions.push(row.name.clone())
             }
         }
-        versions.sort_by(|a: str, b: str| -> Ordering { b.cmp(a) })
+        versions.sort_by(nvptx_cmp_cuda_dirs_desc)
         for version in versions { nvptx_tool_push(mut out, mut seen, "/usr/local/$version/bin/$name") }
+    }
+    for version in ["-13.4", "-13.3", "-13.2", "-13.1", "-13.0", "-12.9", "-12.8"] {
+        nvptx_tool_push(mut out, mut seen, "/usr/local/cuda$version/bin/$name")
     }
     nvptx_tool_push(mut out, mut seen, name)
     out
 }
 
-priv fn nvptx_cc_candidates(cc_override: str) -> Vec<str> needs { std.os.Libc } {
-    if cc_override.trim() != "" { return [cc_override.trim()] }
+/// Resolve an explicit tool override via `host_tool_find_in_path_with`; returns `.None` on miss
+/// without ever falling back to the current working directory for a bare name.
+priv fn nvptx_resolve_tool_with(name: str, path_env: str, pathext_env: str, style: blood.drive_core.PathStyle) -> Option<str> needs { std.os.Libc } {
+    blood.drive_core.host_tool_find_in_path_with(name, path_env, pathext_env, [], style)
+}
+
+priv fn nvptx_resolve_tool(name: str) -> Option<str> needs { std.os.Libc } {
+    let style = blood.drive_core.host_path_style()
+    let path_env = blood.drive_core.env_text("PATH")
+    let pathext_env = if style is .Windows { blood.drive_core.env_text("PATHEXT") } else { "" }
+    nvptx_resolve_tool_with(name, path_env, pathext_env, style)
+}
+
+priv fn nvptx_cc_candidates() -> Vec<str> needs { std.os.Libc } fails { EmitFault } {
     let nvptx_cc = blood.drive_core.env_text("BLOOD_NVPTX_CC")
-    if nvptx_cc != "" { return [nvptx_cc] }
+    if nvptx_cc != "" {
+        let resolved = nvptx_resolve_tool(nvptx_cc) ?? fail EmitFault.CcSpawn { at: "clang", path: nvptx_cc }
+        return [resolved]
+    }
     let host_cc = blood.drive_core.env_text("BLOOD_CC")
-    if host_cc != "" { return [host_cc] }
+    if host_cc != "" {
+        let resolved = nvptx_resolve_tool(host_cc) ?? fail EmitFault.CcSpawn { at: "clang", path: host_cc }
+        return [resolved]
+    }
     [
         "/usr/lib/llvm-23/bin/clang", "clang-23",
         "/usr/lib/llvm-22/bin/clang", "clang-22",
@@ -306,35 +363,13 @@ priv fn nvptx_cc_candidates(cc_override: str) -> Vec<str> needs { std.os.Libc } 
     ]
 }
 
-priv fn nvptx_ptxas_candidates() -> Vec<str> needs { std.os.Libc } {
+priv fn nvptx_ptxas_candidates() -> Vec<str> needs { std.os.Libc } fails { EmitFault } {
     let explicit = blood.drive_core.env_text("BLOOD_PTXAS")
-    if explicit != "" { return [explicit] }
+    if explicit != "" {
+        let resolved = nvptx_resolve_tool(explicit) ?? fail EmitFault.CcSpawn { at: "ptxas", path: explicit }
+        return [resolved]
+    }
     nvptx_find_cuda_tool("ptxas")
-}
-
-priv fn nvptx_validate_ptxas_override() needs { std.os.Libc } fails { EmitFault } {
-    let explicit = blood.drive_core.env_text("BLOOD_PTXAS")
-    if explicit == "" { return }
-    let resolved = nvptx_path_tool([explicit.clone()])
-    if !(nvptx_stat_follow(resolved) is .Some(st) && st.kind is std.sys.FileKind.File) {
-        fail EmitFault.CcSpawn { at: "ptxas", path: explicit }
-    }
-}
-
-priv fn nvptx_path_tool(candidates: Vec<str>) -> str needs { std.os.Libc } {
-    let path = blood.drive_core.env_text("PATH")
-    for candidate in candidates {
-        if candidate.contains("/") {
-            if nvptx_stat_follow(candidate) is .Some(st) && st.kind is std.sys.FileKind.File { return candidate.clone() }
-            continue
-        }
-        for dir in path.split(":") {
-            if dir == "" { continue }
-            let resolved = "$dir/$candidate"
-            if nvptx_stat_follow(resolved) is .Some(st) && st.kind is std.sys.FileKind.File { return resolved }
-        }
-    }
-    if candidates.len() == 0u64 { "" } else { candidates[0].clone() }
 }
 
 priv fn nvptx_number_after(line: str, marker: str) -> Option<u64> {
@@ -355,11 +390,15 @@ priv fn nvptx_number_before(line: str, marker: str) -> Option<u64> {
     (try std.num.parse_u64(before[start..])).ok()
 }
 
-priv fn nvptx_stats_row(stats: Vec<PtxasKernelStats>, name: str) -> Option<u64> {
+priv fn nvptx_stats_row(stats: [PtxasKernelStats], name: str) -> Option<u64> {
     for i in 0..stats.len() { if stats[i].name == name { return .Some(i) } }
     .None
 }
 
+/// Parse `ptxas -v` output into per-entry kernel stats and a presence bitmask
+/// (1 = regs, 2 = stack, 4 = spill stores, 8 = spill loads). Non-entry helper
+/// `Function properties for <name>` blocks are kept separate so they neither create
+/// synthetic kernel rows nor overwrite the preceding entry's measurements.
 priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<u8>) {
     let stats: Vec<PtxasKernelStats> = []
     let present: Vec<u8> = []
@@ -370,25 +409,23 @@ priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<
         if line.contains(entry_marker) {
             let rest = line.split(entry_marker)[1]
             let name = rest.split("'")[0].clone()
-            stats.push(PtxasKernelStats { name })
-            present.push(0u8)
-            current = .Some(stats.len() - 1u64)
-            continue
-        }
-        let property_marker = "Function properties for "
-        if line.contains(property_marker) {
-            let name = line.split(property_marker)[1].trim().clone()
-            current = match nvptx_stats_row(stats, name) {
+            current = match nvptx_stats_row(stats.view_of(), name) {
                 .Some(idx) => .Some(idx),
                 .None => {
-                    stats.push(PtxasKernelStats { name: name.clone() })
+                    stats.push(PtxasKernelStats { name })
                     present.push(0u8)
                     .Some(stats.len() - 1u64)
                 },
             }
+            continue
         }
-        if current is .None { continue }
-        let index = current ?? 0u64
+        let property_marker = "Function properties for "
+        if line.contains(property_marker) {
+            let name = line.split(property_marker)[1].trim()
+            current = nvptx_stats_row(stats.view_of(), name)
+            continue
+        }
+        let .Some(index) = current else { continue }
         if line.contains("stack frame") && nvptx_number_before(line, " bytes stack frame") is .Some(value) {
             stats[index].stack_bytes = value
             present[index] |= 2u8
@@ -418,7 +455,7 @@ priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<
     (stats, present)
 }
 
-pub fn parse_ptxas_stats(log: str) -> Vec<PtxasKernelStats> {
+priv fn parse_ptxas_stats(log: str) -> Vec<PtxasKernelStats> {
     let (stats, _) = nvptx_parse_ptxas_measurements(log)
     stats
 }
@@ -436,9 +473,9 @@ priv fn nvptx_ptx_counts(ptx_text: str) -> (u64, u64) {
     (f64_count, func_call_count)
 }
 
-priv fn nvptx_check_budgets(emitted: compiler.NvptxModule, stats: Vec<PtxasKernelStats>, present: Vec<u8>) fails { EmitFault } {
-    for k in emitted.kernel_specs {
-        let has_budget = k.max_regs is .Some || k.max_spills is .Some || k.max_stack is .Some
+priv fn nvptx_check_budgets(kernel_specs: [compiler.BirKernel], stats: [PtxasKernelStats], present: [u8]) fails { EmitFault } {
+    for k in kernel_specs {
+        let has_budget = k.max_regs is .Some || k.max_spill_bytes is .Some || k.max_stack_bytes is .Some
         if !has_budget { continue }
         let row = nvptx_stats_row(stats, k.sym) ?? fail EmitFault.BodyGap {
             item: "nvptx",
@@ -450,34 +487,35 @@ priv fn nvptx_check_budgets(emitted: compiler.NvptxModule, stats: Vec<PtxasKerne
         if k.max_regs is .Some && (seen & 1u8) == 0u8 {
             fail EmitFault.BodyGap { item: "nvptx", reason: "ptxas did not report register usage for budgeted kernel '${k.sym}'" }
         }
-        if k.max_stack is .Some && (seen & 2u8) == 0u8 {
+        if k.max_stack_bytes is .Some && (seen & 2u8) == 0u8 {
             fail EmitFault.BodyGap { item: "nvptx", reason: "ptxas did not report stack usage for budgeted kernel '${k.sym}'" }
         }
-        if k.max_spills is .Some && (seen & 12u8) != 12u8 {
+        if k.max_spill_bytes is .Some && (seen & 12u8) != 12u8 {
             fail EmitFault.BodyGap { item: "nvptx", reason: "ptxas did not report spill usage for budgeted kernel '${k.sym}'" }
         }
         if k.max_regs is .Some(limit) && s.regs > limit {
             fail EmitFault.BodyGap { item: "nvptx", reason: "kernel '${k.sym}' exceeds @budget(max_regs): ${s.regs} > $limit" }
         }
-        if k.max_spills is .Some(limit) && spills > limit.to_u64() {
-            fail EmitFault.BodyGap { item: "nvptx", reason: "kernel '${k.sym}' exceeds @budget(max_spills): $spills > $limit" }
+        if k.max_spill_bytes is .Some(limit) && spills > limit.to_u64() {
+            fail EmitFault.BodyGap { item: "nvptx", reason: "kernel '${k.sym}' exceeds @budget(max_spill_bytes): $spills > $limit" }
         }
-        if k.max_stack is .Some(limit) && s.stack_bytes > limit.to_u64() {
-            fail EmitFault.BodyGap { item: "nvptx", reason: "kernel '${k.sym}' exceeds @budget(max_stack): ${s.stack_bytes} > $limit" }
+        if k.max_stack_bytes is .Some(limit) && s.stack_bytes > limit.to_u64() {
+            fail EmitFault.BodyGap { item: "nvptx", reason: "kernel '${k.sym}' exceeds @budget(max_stack_bytes): ${s.stack_bytes} > $limit" }
         }
     }
 }
 
 priv fn nvptx_finish_report(
     emitted: compiler.NvptxModule,
-    opts: NvptxBuildOpts,
+    opts: NvptxBuildOptions,
     ptx_version: str,
     ptxas_log: str,
     ptx_text: str,
-    cache_hit: bool,
 ) -> NvptxReport fails { EmitFault } {
     let (stats, present) = nvptx_parse_ptxas_measurements(ptxas_log)
-    if opts.kind is .Cubin { nvptx_check_budgets(emitted, stats, present)? }
+    if opts.kind is .Cubin {
+        nvptx_check_budgets(emitted.kernel_specs.view_of(), stats.view_of(), present.view_of())?
+    }
     let (f64_count, func_call_count) = nvptx_ptx_counts(ptx_text)
     let warnings: Vec<str> = []
     for s in stats {
@@ -495,16 +533,12 @@ priv fn nvptx_finish_report(
         functions: emitted.functions,
         trap_count: emitted.trap_count,
         ptxas_log: ptxas_log.clone(),
-        ptx_text: if opts.keep_ptx { ptx_text.clone() } else { "" },
         stats,
         warnings,
-        f64_count,
-        func_call_count,
-        cache_hit,
     }
 }
 
-priv fn nvptx_emit_module(prog: blood.query.ClosedBundle, opts: NvptxBuildOpts) -> compiler.NvptxModule needs { std.os.Libc } fails { EmitFault } {
+priv fn nvptx_emit_module(prog: blood.query.ClosedBundle, opts: NvptxBuildOptions) -> compiler.NvptxModule needs { std.os.Libc } fails { EmitFault } {
     let units: Vec<blood.link.LinkUnit> = [u.unit.clone() for u in prog.units]
     units.sort_by(|x: blood.link.LinkUnit, y: blood.link.LinkUnit| -> Ordering {
         if blood.hash_before(x.id, y.id) {
@@ -577,187 +611,75 @@ priv fn nvptx_emit_module(prog: blood.query.ClosedBundle, opts: NvptxBuildOpts) 
     }
 }
 
-priv fn nvptx_ref_cc_candidates() -> Vec<str> needs { std.os.Libc } {
-    let host_cc = blood.drive_core.env_text("BLOOD_CC")
-    if host_cc != "" { return [host_cc] }
-    [
-        "/usr/lib/llvm-23/bin/clang", "clang-23",
-        "/usr/lib/llvm-22/bin/clang", "clang-22",
-        "/usr/lib/llvm-21/bin/clang", "clang-21",
-        "/usr/lib/llvm-20/bin/clang", "clang-20",
-        "clang",
-    ]
-}
-
-priv fn nvptx_find_stat(stats: [PtxasKernelStats], name: str) -> Option<PtxasKernelStats> {
-    for s in stats {
-        if s.name == name { return .Some(s.clone()) }
-    }
-    .None
-}
-
-/// For cubin output, when `BLOOD_NVPTX_DIFF=1` and `BLOOD_NVPTX_CC` (or `opts.cc_override`)
-/// selects an alternate backend, compile the same LLVM IR through the default clang reference and
-/// record per-kernel ptxas register/spill/stack/smem deltas as warnings. PTX-only output has no
-/// ptxas statistics to compare, so it skips this diff. Reference failures and kernel-set mismatches
-/// fail closed.
-priv fn nvptx_run_diff(
-    tmp_base: str,
-    tmp_ll: str,
-    ptx_version: str,
-    all_fast_math: bool,
-    opts: NvptxBuildOpts,
-    ptxas_candidates: Vec<str>,
-    mut report: NvptxReport,
-) needs { std.os.Libc } fails { EmitFault } {
-    if !(opts.kind is .Cubin) || blood.drive_core.env_text("BLOOD_NVPTX_DIFF") != "1" { return }
-    let alt = if opts.cc_override.trim() != "" { opts.cc_override.trim() } else { blood.drive_core.env_text("BLOOD_NVPTX_CC") }
-    if alt == "" { return }
-    let ref_ptx = "$tmp_base.ref.ptx"
-    let ref_cubin = "$tmp_base.ref.cubin"
-    defer {
-        std.os.unlink_quiet(ref_ptx)
-        std.os.unlink_quiet(ref_cubin)
-    }
-    let ref_out = nvptx_run_tool(nvptx_ref_cc_candidates(), [
-        opts.opt_flag.clone(),
-        if all_fast_math { "-ffp-contract=fast" } else { "-ffp-contract=off" },
-        "--target=nvptx64-nvidia-cuda",
-        "-march=${opts.gpu_arch}",
-        "--cuda-feature=+ptx$ptx_version",
-        "-S", "-o", nvptx_cli_path(ref_ptx), nvptx_cli_path(tmp_ll),
-    ], "clang (ref)")?
-    nvptx_check_tool(ref_out, "clang (ref)")?
-    let ptxas_args: Vec<str> = ["-v", "-arch=${opts.gpu_arch}"]
-    if opts.symbols { ptxas_args.push("--generate-line-info") }
-    ptxas_args.push(nvptx_cli_path(ref_ptx))
-    ptxas_args.push("-o")
-    ptxas_args.push(nvptx_cli_path(ref_cubin))
-    let ref_pa = nvptx_run_tool(ptxas_candidates, ptxas_args, "ptxas (ref)")?
-    let ref_log = nvptx_log(ref_pa.stdout, ref_pa.stderr)
-    nvptx_check_tool(ref_pa, "ptxas (ref)")?
-    let ref_stats = parse_ptxas_stats(ref_log)
-    if ref_stats.len() != report.stats.len() {
-        fail EmitFault.BodyGap {
-            item: "nvptx",
-            reason: "BLOOD_NVPTX_DIFF kernel count mismatch: alt=${report.stats.len()} ref=${ref_stats.len()}",
-        }
-    }
-    for rs in ref_stats {
-        let .Some(as_) = nvptx_find_stat(report.stats.view_of(), rs.name) else {
-            fail EmitFault.BodyGap {
-                item: "nvptx",
-                reason: "BLOOD_NVPTX_DIFF missing kernel '${rs.name}' in alternate backend output",
-            }
-        }
-        let a_sp = as_.spill_stores + as_.spill_loads
-        let r_sp = rs.spill_stores + rs.spill_loads
-        report.warnings.push("nvptx-diff ${rs.name} (${opts.gpu_arch}): regs=${as_.regs} (ref ${rs.regs}) spills=${a_sp}B (ref ${r_sp}B) stack=${as_.stack_bytes}B (ref ${rs.stack_bytes}B) smem=${as_.smem_bytes}B (ref ${rs.smem_bytes}B)")
-    }
-}
-
-priv fn nvptx_compile_emitted(emitted: compiler.NvptxModule, opts: NvptxBuildOpts) -> NvptxReport needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
+priv fn nvptx_compile_emitted(emitted: compiler.NvptxModule, opts: NvptxBuildOptions) -> NvptxReport needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
     let (ptx_version, ptx_explicit) = nvptx_ptx_version(opts.gpu_arch)?
-    let dump_ll = blood.drive_core.env_text("BLOOD_NVPTX_DUMP_LL")
-    let dump_ptx = blood.drive_core.env_text("BLOOD_NVPTX_DUMP_PTX")
-    let ptxas_log_path = blood.drive_core.env_text("BLOOD_NVPTX_PTXAS_LOG")
-    let cc_candidates = nvptx_cc_candidates(opts.cc_override)
-    let ptxas_candidates = nvptx_ptxas_candidates()
+    let cc_candidates = nvptx_cc_candidates()?
+    let ptxas_candidates = if opts.kind is .Cubin { nvptx_ptxas_candidates()? } else { [] }
 
-    let tmp_base = "${opts.out}.nvptx-${std.os.current_pid()}-${std.sync.next_unique_id()}"
-    let tmp_ll = "$tmp_base.ll"
-    let tmp_ptx = "$tmp_base.ptx"
-    let tmp_cubin = "$tmp_base.cubin"
-    defer {
-        std.os.unlink_quiet(tmp_ll)
-        std.os.unlink_quiet(tmp_ptx)
-        std.os.unlink_quiet(tmp_cubin)
+    let scratch = try {
+        blood.drive_core.scratch_work_dir("nvptx")?
+    } catch {
+        blood.drive_core.IoFailed { path, code } => fail EmitFault.Io { op: .Write, code, path }
     }
+    defer { std.os.remove_all(scratch) ?? () }
+    let tmp_ll = blood.drive_core.path_join_sep(scratch, "module.ll")
+    let tmp_ptx = blood.drive_core.path_join_sep(scratch, "module.ptx")
+    let tmp_cubin = blood.drive_core.path_join_sep(scratch, "module.cubin")
 
-    nvptx_write(tmp_ll, emitted.ir)?
-    if dump_ll != "" { nvptx_write(dump_ll, emitted.ir)? }
+    nvptx_write_bytes(tmp_ll, std.bytes.of_str(emitted.ir))?
     let clang_out = nvptx_run_tool(cc_candidates, [
         opts.opt_flag.clone(),
         if emitted.all_fast_math { "-ffp-contract=fast" } else { "-ffp-contract=off" },
         "--target=nvptx64-nvidia-cuda",
         "-march=${opts.gpu_arch}",
-        "--cuda-feature=+ptx$ptx_version",
+        "--cuda-feature=+ptx${ptx_version.0}${ptx_version.1}",
         "-S",
         "-o",
-        nvptx_cli_path(tmp_ptx),
-        nvptx_cli_path(tmp_ll),
+        blood.drive_core.safe_arg_path(tmp_ptx),
+        blood.drive_core.safe_arg_path(tmp_ll),
     ], "clang")?
     nvptx_check_tool(clang_out, "clang")?
     let ptx_text = nvptx_read_text(tmp_ptx)?
-    let emitted_ptx_version = nvptx_emitted_ptx_version(ptx_text) ?? fail EmitFault.BodyGap {
+    let emitted_ver = nvptx_emitted_ptx_version(ptx_text) ?? fail EmitFault.BodyGap {
         item: "nvptx",
         reason: "generated PTX is missing a .version directive",
     }
-    if ptx_explicit && emitted_ptx_version != ptx_version {
-        fail EmitFault.BodyGap {
-            item: "nvptx",
-            reason: "BLOOD_PTX=$ptx_version was requested, but clang emitted PTX version $emitted_ptx_version",
-        }
-    }
-    if dump_ptx != "" { nvptx_write(dump_ptx, ptx_text)? }
+    nvptx_verify_emitted_version(emitted_ver, if ptx_explicit { .Some(ptx_version) } else { .None }, opts.gpu_arch)?
 
     let ptxas_log = ""
     if opts.kind is .Cubin {
         let ptxas_args: Vec<str> = ["-v", "-arch=${opts.gpu_arch}"]
         if opts.symbols { ptxas_args.push("--generate-line-info") }
-        ptxas_args.push(nvptx_cli_path(tmp_ptx))
+        ptxas_args.push(blood.drive_core.safe_arg_path(tmp_ptx))
         ptxas_args.push("-o")
-        ptxas_args.push(nvptx_cli_path(tmp_cubin))
+        ptxas_args.push(blood.drive_core.safe_arg_path(tmp_cubin))
         let ptxas_out = nvptx_run_tool(ptxas_candidates, ptxas_args, "ptxas")?
         ptxas_log = nvptx_log(ptxas_out.stdout, ptxas_out.stderr)
-        if ptxas_log_path != "" { nvptx_write(ptxas_log_path, ptxas_log)? }
         nvptx_check_tool(ptxas_out, "ptxas")?
     }
 
-    let report = nvptx_finish_report(emitted, opts, emitted_ptx_version, ptxas_log, ptx_text, false)?
-    nvptx_run_diff(tmp_base, tmp_ll, ptx_version, emitted.all_fast_math, opts, ptxas_candidates, mut report)?
-    let final_tmp = if opts.kind is .Ptx { tmp_ptx.clone() } else { tmp_cubin.clone() }
-    nvptx_publish(final_tmp, opts.out)?
+    let emitted_ver_text = "${emitted_ver.0}.${emitted_ver.1}"
+    let report = nvptx_finish_report(emitted, opts, emitted_ver_text, ptxas_log, ptx_text)?
+    if opts.kind is .Ptx {
+        nvptx_write_bytes(opts.out, std.bytes.of_str(ptx_text))?
+    } else {
+        let cubin_bytes = nvptx_read_bytes(tmp_cubin)?
+        nvptx_write_bytes(opts.out, cubin_bytes.view_of())?
+    }
     report
 }
 
-pub fn emit_nvptx_build(prog: blood.query.ClosedBundle, opts: NvptxBuildOpts) -> NvptxReport needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
-    if opts.kind is .Cubin { nvptx_validate_ptxas_override()? }
+/// Emit and assemble an NVPTX64 PTX or cubin artifact from a closed bundle.
+pub fn emit_nvptx_build(prog: blood.query.ClosedBundle, opts: NvptxBuildOptions) -> NvptxReport needs { std.os.Libc, std.sys.Fs } fails { EmitFault } {
     if !nvptx_arch_ok(opts.gpu_arch) {
         fail EmitFault.BodyGap { item: "nvptx", reason: "unsupported GPU architecture '${opts.gpu_arch}'" }
     }
     if opts.out.trim() == "" {
         fail EmitFault.BodyGap { item: "nvptx", reason: "an output path is required" }
     }
-    let out_norm = nvptx_norm_path(opts.out)
-    for dump in [
-        blood.drive_core.env_text("BLOOD_NVPTX_DUMP_LL"),
-        blood.drive_core.env_text("BLOOD_NVPTX_DUMP_PTX"),
-        blood.drive_core.env_text("BLOOD_NVPTX_PTXAS_LOG"),
-    ] {
-        if dump != "" && nvptx_norm_path(dump) == out_norm {
-            fail EmitFault.BodyGap { item: "nvptx", reason: "a debug dump path cannot alias the final output" }
-        }
-    }
+    let _ = nvptx_ptx_version(opts.gpu_arch)?
+    let _ = nvptx_cc_candidates()?
+    if opts.kind is .Cubin { let _ = nvptx_ptxas_candidates()? }
     let emitted = nvptx_emit_module(prog, opts)?
     nvptx_compile_emitted(emitted, opts)?
-}
-
-priv fn nvptx_norm_path(raw: str) -> str {
-    let abs = raw.starts_with("/")
-    let parts: Vec<str> = []
-    for seg in raw.split("/") {
-        if seg == "" || seg == "." { continue }
-        if seg == ".." && parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
-            let _ = parts.pop() ?? ""
-        } else if seg != ".." || !abs {
-            parts.push(seg.clone())
-        }
-    }
-    let out: str = if abs { "/" } else { "" }
-    for i in 0..parts.len() {
-        if i > 0u64 { out.push("/") }
-        out.push(parts[i])
-    }
-    out
 }

@@ -948,9 +948,9 @@ test "@inline(never) and @target_feature extension malformed forms are rejected"
 /// little-endian limits. Only role and symbol enter the interface; tuning stays in the full stem.
 test "@kernel extended metadata round-trips with exact wire order and interface marker" {
     let full = compiler.BirKernel {
-        sym: "gpu_full", max_threads: 1024u32, min_blocks: 32u32, cluster: 16u32,
+        sym: "gpu_full", max_threads: Option.Some(1024u32), min_blocks: Option.Some(32u32), cluster: Option.Some(16u32),
         arch_mask: compiler.NVPTX_ARCH_ALL_MASK, fast_math: true,
-        max_regs: Option.Some(255u32), max_spills: Option.Some(0x04030201u32), max_stack: Option.Some(0x08070605u32), max_traps: Option.Some(0x0C0B0A09u32),
+        max_regs: Option.Some(255u32), max_spill_bytes: Option.Some(0x04030201u32), max_stack_bytes: Option.Some(0x08070605u32), max_traps: Option.Some(0x0C0B0A09u32),
     }
     let plain_bytes = encode(fn_unit_def())?
     let bytes = encode(fn_gpu_def(Option.Some(full.clone()), false))?
@@ -977,7 +977,14 @@ test "@kernel extended metadata round-trips with exact wire order and interface 
     assert read_le_at(bytes.view_of(), optional_at + 4, 4)? == 0x04030201u64
     assert read_le_at(bytes.view_of(), optional_at + 8, 4)? == 0x08070605u64
     assert read_le_at(bytes.view_of(), optional_at + 12, 4)? == 0x0C0B0A09u64
-    assert bytes.len() == optional_at + 16
+    assert bytes.len() == optional_at + 17
+    assert bytes[optional_at + 16] == KERNEL_TRAILER
+    assert fn_may_have_trailer(bytes.view_of())
+    assert !fn_may_have_trailer(plain_bytes.view_of())
+    let truncated = bytes.clone()
+    let _ = truncated.pop()?
+    assert fn_read_rejects(truncated)
+    assert fn_read_rejects(fn_with_byte(bytes.view_of(), optional_at + 16, 0u8))
 
     let (_, plain_iface) = fn_ext_read(plain_bytes.view_of(), FnSite.Item)?
     let (raw, iface) = fn_ext_read(bytes.view_of(), FnSite.Item)?
@@ -991,14 +998,14 @@ test "@kernel extended metadata round-trips with exact wire order and interface 
     for i in 0..full.sym.len() { assert iface[marker + 5 + i] == full.sym.byte(i) }
 
     let tuned = full.clone()
-    tuned.max_threads = 128u32
-    tuned.min_blocks = 1u32
-    tuned.cluster = 0u32
+    tuned.max_threads = Option.Some(128u32)
+    tuned.min_blocks = Option.Some(1u32)
+    tuned.cluster = Option.None
     tuned.arch_mask = 0u16
     tuned.fast_math = false
     tuned.max_regs = Option.Some(1u32)
-    tuned.max_spills = Option.None
-    tuned.max_stack = Option.None
+    tuned.max_spill_bytes = Option.None
+    tuned.max_stack_bytes = Option.None
     tuned.max_traps = Option.Some(0u32)
     let tuned_back = decode(encode(fn_gpu_def(Option.Some(tuned), false))?.view_of())?
     assert tuned_back.stem != back.stem && tuned_back.iface_stem == back.iface_stem
@@ -1013,8 +1020,8 @@ test "@kernel extension validates flags, arch mask, and register limits both way
         base.clone(),
         compiler.BirKernel { fast_math: true, ..base.clone() },
         compiler.BirKernel { max_regs: Option.Some(1u32), ..base.clone() },
-        compiler.BirKernel { max_spills: Option.Some(0u32), ..base.clone() },
-        compiler.BirKernel { max_stack: Option.Some(0xFFFFFFFFu32), ..base.clone() },
+        compiler.BirKernel { max_spill_bytes: Option.Some(0u32), ..base.clone() },
+        compiler.BirKernel { max_stack_bytes: Option.Some(0xFFFFFFFFu32), ..base.clone() },
         compiler.BirKernel { max_traps: Option.Some(0u32), ..base.clone() },
         compiler.BirKernel { arch_mask: compiler.NVPTX_ARCH_ALL_MASK, ..base.clone() },
     ]
@@ -1027,9 +1034,12 @@ test "@kernel extension validates flags, arch mask, and register limits both way
 
     let invalid: Vec<compiler.BirKernel> = [
         compiler.BirKernel { sym: "" },
-        compiler.BirKernel { max_threads: 1025u32, ..base.clone() },
-        compiler.BirKernel { min_blocks: 33u32, ..base.clone() },
-        compiler.BirKernel { cluster: 17u32, ..base.clone() },
+        compiler.BirKernel { max_threads: Option.Some(0u32), ..base.clone() },
+        compiler.BirKernel { max_threads: Option.Some(1025u32), ..base.clone() },
+        compiler.BirKernel { min_blocks: Option.Some(0u32), ..base.clone() },
+        compiler.BirKernel { min_blocks: Option.Some(33u32), ..base.clone() },
+        compiler.BirKernel { cluster: Option.Some(0u32), ..base.clone() },
+        compiler.BirKernel { cluster: Option.Some(17u32), ..base.clone() },
         compiler.BirKernel { arch_mask: 32u16, ..base.clone() },
         compiler.BirKernel { max_regs: Option.Some(0u32), ..base.clone() },
         compiler.BirKernel { max_regs: Option.Some(256u32), ..base.clone() },
@@ -1037,7 +1047,7 @@ test "@kernel extension validates flags, arch mask, and register limits both way
     for k in invalid { assert fn_put_rejects(fn_gpu_def(Option.Some(k.clone()), false)) }
 
     let wire_k = compiler.BirKernel {
-        sym: "k", max_regs: Option.Some(64u32), max_spills: Option.Some(7u32), max_stack: Option.Some(9u32), ..base.clone()
+        sym: "k", max_regs: Option.Some(64u32), max_spill_bytes: Option.Some(7u32), max_stack_bytes: Option.Some(9u32), ..base.clone()
     }
     let bytes = encode(fn_gpu_def(Option.Some(wire_k), false))?
     let tail = encode(fn_unit_def())?.len() - 1

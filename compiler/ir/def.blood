@@ -84,7 +84,8 @@ pub struct DefFn {
     target_features: u16 = 0u16
     /// `@device`: an NVPTX64 device-only function.
     pub device: bool = false
-    /// `@kernel("sym", max_threads:, min_blocks:, cluster:)`: boxed NVPTX64 entry metadata (8 B when absent).
+    /// `@kernel("sym", max_threads:, min_blocks:, cluster:)`: boxed NVPTX64 entry metadata
+    /// (8 B when absent).
     kernel: Option<std.Box<compiler.BirKernel>> = Option.None
 }
 

@@ -1429,7 +1429,7 @@ priv fn checkout_edit_build_draft(
         }
         let (_, buckets) = blood.store_v2.form_buckets(prior.form.view_of()) ?? return .None
         let tag = blood.codec.def_tag_of(first)
-        let is_kernel = if previous_pkg == "std" || !(tag is .Some(.Fn)) {
+        let is_kernel = if previous_pkg == "std" || !(tag is .Some(.Fn)) || !blood.codec.fn_may_have_trailer(scoped.slot_form.canon.view_of()) {
             false
         } else {
             let def = (try blood.ingest.hydrate_slot_def(scoped.slot_form, scoped.targets)).ok() ?? return .None
@@ -1486,7 +1486,7 @@ priv fn checkout_edit_build_draft(
         let first = scoped.slot_form.canon.get_cloned(0) ?? return .None
         let tag = blood.codec.def_tag_of(first)
         if !(tag is .Some(.Fn | .Test | .Const | .Struct)) { return .None }
-        let is_kernel = if d.name.pkg == "std" || !(tag is .Some(.Fn)) {
+        let is_kernel = if d.name.pkg == "std" || !(tag is .Some(.Fn)) || !blood.codec.fn_may_have_trailer(scoped.slot_form.canon.view_of()) {
             false
         } else {
             let def = (try blood.ingest.hydrate_slot_def(scoped.slot_form, scoped.targets)).ok() ?? return .None

@@ -344,7 +344,8 @@ priv fn qv2_library_exports_in(
 }
 
 
-/// All non-test `@kernel` functions in one package or declared namespace, keyed for a stable link order.
+/// All non-test `@kernel` functions in one package or declared namespace, keyed for a stable
+/// link order.
 priv fn kernel_scope_for(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, pkg: Option<str>, target: str, gpu_arch: str = "") -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
     let canon = match pkg { .Some(name) => name.clone(), .None => target.clone() }
     let scope = LibraryScope { package: pkg is .Some(_), found: pkg is .Some(_), canonical_name: canon }
@@ -426,7 +427,7 @@ priv fn kernel_exports_in(
 }
 
 /// Resolve a GPU build target as a package name/member directory, one exact kernel, or a namespace.
-fn kernel_exports(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, target: str, gpu_arch: str = "") -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
+priv fn kernel_exports(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, target: str, gpu_arch: str = "") -> LibraryScope needs { std.sys.Fs } fails { HostRefusal } {
     let verbatim_pkg = qv2_target_package(program, target)
     if kernel_exports_in(mut owner, decls, verbatim_pkg, target, target, gpu_arch)? is .Some(scope) {
         return scope
@@ -619,7 +620,7 @@ pub fn qv2_emit_ir(report: blood.emit.EmitIrReport, fmt: blood.diag.RenderFormat
 }
 
 @derive(std.Json)
-struct V2Nvptx {
+priv struct V2Nvptx {
     route: str,
     ok: bool,
     out: str,

@@ -64,7 +64,7 @@ priv fn target_is_le_neon(t: LlvmTarget) -> bool {
         | LlvmTarget.Aarch64Xros | LlvmTarget.Aarch64XrosSimulator
         | LlvmTarget.Aarch64Watchos | LlvmTarget.Aarch64WatchosSimulator => true
         LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Linux | LlvmTarget.X86_64Windows
-        | LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => false
+        | LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi | LlvmTarget.Nvptx64 => false
     }
 }
 
@@ -719,7 +719,7 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
         emit_ir3(mut out, fe, "  %lmm_q_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_p0_~n, <16 x i8> ~0)\n  %lmm_r_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_q_~n, <16 x i8> %lmm_q_~n)\n  %lmm_v_~n = bitcast <16 x i8> %lmm_r_~n to ~1\n  ~2 = extractelement ~1 %lmm_v_~n, i32 0\n", n, q_rhs, out_vt, dreg)
         return
     }
-    let barrier = !c.nvptx && target_profile(c.target).arch is .X86_64 && movemask_needs_x86_barrier(mut fe, c.f, dst, w)
+    let barrier = target_profile(c.target).arch is .X86_64 && movemask_needs_x86_barrier(mut fe, c.f, dst, w)
     let raw_dst = if barrier { ir_id("%lmm_raw_", n) } else { dreg.clone() }
     if (w == 64 && !(isa is SimdIsa.X86Avx512Bw)) || (w == 32 && (isa is SimdIsa.X86Ssse3 || isa is SimdIsa.Generic)) {
         let half = w / 2

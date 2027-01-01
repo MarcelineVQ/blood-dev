@@ -16,8 +16,8 @@ namespace blood.drive;
 /// digests the full 160-byte header.
 const CATALOG_DOMAIN: str = "blood.drive.catalog.v12"
 const CATALOG_RUNTIME_DOMAIN: str = "b2.drive.catalog-runtime.v1"
-const CATALOG_DECLS_DOMAIN: str = "blood.drive.catalog-decls.v3"
-const CATALOG_DECLS_CHUNK_DOMAIN: str = "blood.drive.catalog-decls-chunk.v2"
+const CATALOG_DECLS_DOMAIN: str = "blood.drive.catalog-decls.v4"
+const CATALOG_DECLS_CHUNK_DOMAIN: str = "blood.drive.catalog-decls-chunk.v3"
 
 /// Digest-only reference to a shared toolchain `std.catalog` (header digest) and its
 /// `std.catalog.index` sidecar (32-byte `CATALOG_INDEX_DOMAIN` trailer digest).
@@ -335,7 +335,7 @@ fn pack_catalog_with(
     }
 }
 
-priv const ACCEPTED_CATALOG_TAG: str = "blood.drive.accepted-catalog.v2"
+priv const ACCEPTED_CATALOG_TAG: str = "blood.drive.accepted-catalog.v3"
 
 /// Ceiling for enveloped `accepted-catalog` and `staged-catalog` pointer files (head stamp,
 /// catalog digest, and sorted pinned `PkgMeta` parameters; within `store_v2.MAX_FRAME` and

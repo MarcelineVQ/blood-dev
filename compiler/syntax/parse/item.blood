@@ -354,20 +354,6 @@ pub fn c_symbol_ok(s: str) -> bool {
 priv fn item_ptx_raw_literal(t: LexToken) -> str fails { Rejected } {
     if !(t.kind is Tok.Quoted) { fail parse_gap(t.span.lo, "expected a PTX string literal") }
     let raw_quote = raw_string_quote(t.text, 0)
-    if raw_quote != 0 && raw_quote + 2u64 < t.text.len()
-        && t.text.byte(raw_quote + 1u64) == '"' && t.text.byte(raw_quote + 2u64) == '"'
-    {
-        let hashes = raw_quote - 1u64
-        if t.text.len() < raw_quote + 6u64 + hashes { fail parse_gap(t.span.lo, "unterminated raw triple-quoted PTX string") }
-        let content_hi = t.text.len() - 3u64 - hashes
-        for i in 0u64..3u64 + hashes {
-            let want = if i < 3u64 { '"' } else { '#' }
-            if t.text.byte(content_hi + i) != want { fail parse_gap(t.span.lo, "unterminated raw triple-quoted PTX string") }
-        }
-        let decoded = t.text[raw_quote + 3u64..content_hi].clone().replace("\r\n", "\n")
-        if decoded.len() == 0 || decoded.len() > 16384 { fail parse_gap(t.span.lo, "PTX assembly must contain 1 to 16384 bytes") }
-        return decoded
-    }
     if raw_quote == 0 {
         let i: u64 = 0
         while i < t.text.len() {
@@ -395,6 +381,11 @@ priv fn item_ptx_raw_literal(t: LexToken) -> str fails { Rejected } {
         }
     }
     let normalized = decoded.replace("\r\n", "\n")
+    for i in 0u64..normalized.len() {
+        if normalized.byte(i) == 0u8 {
+            fail parse_gap(t.span.lo, "PTX assembly cannot contain NUL bytes")
+        }
+    }
     if normalized.len() == 0 || normalized.len() > 16384 {
         fail parse_gap(t.span.lo, "PTX assembly must contain 1 to 16384 bytes")
     }
@@ -475,6 +466,9 @@ priv fn item_ptx(mut c: ParseCursor, at_lo: u32, owner: ItemOwner, mut params: V
         fail parse_gap(params[32].span.lo, "a `@ptx` function takes at most 32 parameters")
     }
     let constraints = compiler.ptx_infer_meta_encode(imm_mask, param_names)
+    if constraints.len() > 2048u64 {
+        fail parse_gap(at_lo, "`@ptx` parameter metadata exceeds 2048 bytes")
+    }
     compiler.ptx_spec_encode(compiler.PtxSpec {
         asm_text, constraints, sideeffect, convergent, readonly, pure, memory, infer: true,
     })

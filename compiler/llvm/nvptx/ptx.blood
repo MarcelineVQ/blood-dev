@@ -408,8 +408,11 @@ pub fn emit_ptx_op(
         .Ok(value) => value,
         .Err(_) => fail BodyGap { reason: "invalid PTX constraints" },
     }
+    if !ptx_spec_constraints_ok(sp, pc) {
+        fail BodyGap { reason: "PTX effect flags conflict with constraints" }
+    }
 
-    if sp.asm_text == PTX_SMEM_BASE_SENTINEL || (is_builtin && sp.asm_text == "__blood_gpu_smem_base") {
+    if is_builtin && sp.asm_text == "__blood_gpu_smem_base" {
         let d = ptx_builtin_dst(dst)?
         ptx_builtin_arity(pc, args, 1u64, 0u64)?
         if !(pc.outputs[0] is PtxReg.R) {

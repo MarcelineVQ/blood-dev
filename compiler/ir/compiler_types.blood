@@ -12,15 +12,23 @@ pub struct SourceScopes { expr: Vec<u32> = [], parent: Vec<u32> = [] }
 @derive(Eq, Hash, bind.Pack)
 pub struct BirKernel {
     pub sym: str,
-    pub max_threads: u32 = 0u32,
-    pub min_blocks: u32 = 0u32,
-    pub cluster: u32 = 0u32,
+    pub max_threads: Option<u32> = Option<u32>.None,
+    pub min_blocks: Option<u32> = Option<u32>.None,
+    pub cluster: Option<u32> = Option<u32>.None,
     pub arch_mask: u16 = 0u16,
     pub fast_math: bool = false,
     pub max_regs: Option<u32> = Option<u32>.None,
-    pub max_spills: Option<u32> = Option<u32>.None,
-    pub max_stack: Option<u32> = Option<u32>.None,
+    pub max_spill_bytes: Option<u32> = Option<u32>.None,
+    pub max_stack_bytes: Option<u32> = Option<u32>.None,
     pub max_traps: Option<u32> = Option<u32>.None,
+}
+
+/// Whether an optional `@kernel` launch bound lies in `1..=hi` when present.
+pub fn bir_kernel_bound_ok(v: Option<u32>, hi: u32) -> bool {
+    match v {
+        .Some(n) => n >= 1u32 && n <= hi,
+        .None => true,
+    }
 }
 
 /// Cold 8-byte boxed `Option<BirKernel>` (zero heap allocation when absent) so

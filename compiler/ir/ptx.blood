@@ -2,7 +2,6 @@
 namespace compiler;
 
 pub const PTX_INTRINSIC_PREFIX: str = "ptx_"
-pub const PTX_SMEM_BASE_SENTINEL: str = "__blood_smem_base"
 pub const PTX_FLAG_SIDEEFFECT: u8 = 1u8
 pub const PTX_FLAG_CONVERGENT: u8 = 2u8
 pub const PTX_FLAG_READONLY: u8 = 4u8
@@ -159,6 +158,7 @@ pub fn ptx_spec_decode(name: str) -> Option<PtxSpec> {
     let pure = (flags & PTX_FLAG_PURE) != 0u8
     let memory = (flags & PTX_FLAG_MEMORY) != 0u8
     if (pure && memory) || (pure && readonly) || (readonly && memory) { return .None }
+    if (pure || readonly) && sideeffect { return .None }
     let infer = (flags & PTX_FLAG_INFER) != 0u8
     let asm_len = ptx_read_u32_le(raw, 1u64)
     if asm_len == 0u64 || asm_len > 16384u64 { return .None }
@@ -294,7 +294,6 @@ pub fn ptx_rewrite_named_operands(asm_text: str, num_outputs: u64, param_names: 
 }
 
 pub fn ptx_wrap_multiline(asm_text: str) -> str {
-    if asm_text == PTX_SMEM_BASE_SENTINEL { return asm_text.clone() }
     if asm_text.contains("\n") && !asm_text.trim().starts_with("{") {
         return "{\n$asm_text\n}"
     }
@@ -378,80 +377,81 @@ priv fn gpu_builtin_spec(name: str, constraints: str, flags: u8) -> PtxSpec {
     }
 }
 
-priv fn gpu_pure_spec(name: str, constraints: str) -> PtxSpec {
-    gpu_builtin_spec(name, constraints, PTX_FLAG_PURE)
+/// Whether a `PtxSpec`'s effect flags are mutually consistent.
+pub fn ptx_spec_flags_ok(sp: PtxSpec) -> bool {
+    if (sp.pure && sp.memory) || (sp.pure && sp.readonly) || (sp.readonly && sp.memory) {
+        return false
+    }
+    !((sp.pure || sp.readonly) && sp.sideeffect)
 }
 
-priv fn gpu_volatile_spec(name: str, constraints: str) -> PtxSpec {
-    gpu_builtin_spec(name, constraints, PTX_FLAG_SIDEEFFECT)
+/// Whether a `PtxSpec`'s effect flags agree with its parsed `PtxConstraints`.
+pub fn ptx_spec_constraints_ok(sp: PtxSpec, pc: PtxConstraints) -> bool {
+    if !ptx_spec_flags_ok(sp) { return false }
+    if (sp.pure || sp.readonly) && pc.clobber_memory { return false }
+    sp.infer || sp.memory == pc.clobber_memory
 }
 
-priv fn gpu_barrier_spec(name: str, constraints: str) -> PtxSpec {
-    gpu_builtin_spec(name, constraints, PTX_FLAG_SIDEEFFECT | PTX_FLAG_CONVERGENT | PTX_FLAG_MEMORY)
-}
+priv const GPU_BARRIER_FLAGS: u8 = PTX_FLAG_SIDEEFFECT | PTX_FLAG_CONVERGENT | PTX_FLAG_MEMORY
+priv const GPU_STORE_FLAGS: u8 = PTX_FLAG_SIDEEFFECT | PTX_FLAG_MEMORY
 
-priv fn gpu_shuffle_spec(name: str, constraints: str) -> PtxSpec {
-    gpu_builtin_spec(name, constraints, PTX_FLAG_CONVERGENT)
-}
-
-priv fn gpu_load_spec(name: str, constraints: str) -> PtxSpec {
-    gpu_builtin_spec(name, constraints, PTX_FLAG_READONLY)
-}
-
-priv fn gpu_store_spec(name: str, constraints: str) -> PtxSpec {
-    gpu_builtin_spec(name, constraints, PTX_FLAG_SIDEEFFECT | PTX_FLAG_MEMORY)
-}
-
-pub fn gpu_builtin_ptx_spec(name: str) -> Option<PtxSpec> {
+/// Zero-allocation lookup of `(constraints, flags)` for a `gpu_*` builtin intrinsic.
+priv fn gpu_builtin_meta(name: str) -> Option<(str, u8)> {
+    if !name.starts_with("gpu_") { return .None }
     match name {
         "gpu_tid_x" | "gpu_tid_y" | "gpu_tid_z"
             | "gpu_ntid_x" | "gpu_ntid_y" | "gpu_ntid_z"
             | "gpu_ctaid_x" | "gpu_ctaid_y" | "gpu_ctaid_z"
             | "gpu_nctaid_x" | "gpu_nctaid_y" | "gpu_nctaid_z"
             | "gpu_global_id_x" | "gpu_global_id_y" | "gpu_global_id_z"
-            | "gpu_lane_id" | "gpu_smem_base" => .Some(gpu_pure_spec(name, "=r")),
-        "gpu_warp_id" | "gpu_sm_id" => .Some(gpu_volatile_spec(name, "=r")),
-        "gpu_clock64" | "gpu_globaltimer" => .Some(gpu_volatile_spec(name, "=l")),
-        "gpu_sync_threads" => .Some(gpu_barrier_spec(name, "~{memory}")),
-        "gpu_sync_warp" => .Some(gpu_barrier_spec(name, "r,~{memory}")),
-        "gpu_fma_f32" => .Some(gpu_pure_spec(name, "=f,f,f,f")),
-        "gpu_ex2_f32" | "gpu_rsqrt_f32" | "gpu_rcp_f32" => .Some(gpu_pure_spec(name, "=f,f")),
-        "gpu_shfl_down_f32" | "gpu_shfl_xor_f32" => .Some(gpu_shuffle_spec(name, "=f,f,r")),
-        "gpu_shfl_down_u32" | "gpu_shfl_xor_u32" => .Some(gpu_shuffle_spec(name, "=r,r,r")),
-        "gpu_ld_g_u8" | "gpu_ld_g_i8" => .Some(gpu_load_spec(name, "=b,l")),
-        "gpu_ld_g_u16" | "gpu_ld_g_i16" | "gpu_ld_g_f16" => .Some(gpu_load_spec(name, "=h,l")),
-        "gpu_ld_g_u32" | "gpu_ld_g_i32" | "gpu_ld_g_nc_u32" => .Some(gpu_load_spec(name, "=r,l")),
-        "gpu_ld_g_f32" | "gpu_ld_g_nc_f32" => .Some(gpu_load_spec(name, "=f,l")),
-        "gpu_ld_g_u64" | "gpu_ld_g_i64" => .Some(gpu_load_spec(name, "=l,l")),
-        "gpu_ld_g_f64" => .Some(gpu_load_spec(name, "=d,l")),
-        "gpu_ld_g_v4_u32" => .Some(gpu_load_spec(name, "=r,=r,=r,=r,l")),
-        "gpu_ld_g_v4_f32" => .Some(gpu_load_spec(name, "=f,=f,=f,=f,l")),
-        "gpu_st_g_u8" | "gpu_st_g_i8" => .Some(gpu_store_spec(name, "l,b,~{memory}")),
-        "gpu_st_g_u16" | "gpu_st_g_i16" | "gpu_st_g_f16" => .Some(gpu_store_spec(name, "l,h,~{memory}")),
-        "gpu_st_g_u32" | "gpu_st_g_i32" => .Some(gpu_store_spec(name, "l,r,~{memory}")),
-        "gpu_st_g_f32" => .Some(gpu_store_spec(name, "l,f,~{memory}")),
-        "gpu_st_g_u64" | "gpu_st_g_i64" => .Some(gpu_store_spec(name, "l,l,~{memory}")),
-        "gpu_st_g_f64" => .Some(gpu_store_spec(name, "l,d,~{memory}")),
-        "gpu_st_g_v4_u32" => .Some(gpu_store_spec(name, "l,r,r,r,r,~{memory}")),
-        "gpu_st_g_v4_f32" => .Some(gpu_store_spec(name, "l,f,f,f,f,~{memory}")),
-        "gpu_ld_s_u8" | "gpu_ld_s_i8" => .Some(gpu_load_spec(name, "=b,r")),
-        "gpu_ld_s_u16" | "gpu_ld_s_i16" | "gpu_ld_s_f16" => .Some(gpu_load_spec(name, "=h,r")),
-        "gpu_ld_s_u32" | "gpu_ld_s_i32" => .Some(gpu_load_spec(name, "=r,r")),
-        "gpu_ld_s_f32" => .Some(gpu_load_spec(name, "=f,r")),
-        "gpu_ld_s_u64" | "gpu_ld_s_i64" => .Some(gpu_load_spec(name, "=l,r")),
-        "gpu_ld_s_f64" => .Some(gpu_load_spec(name, "=d,r")),
-        "gpu_st_s_u8" | "gpu_st_s_i8" => .Some(gpu_store_spec(name, "r,b,~{memory}")),
-        "gpu_st_s_u16" | "gpu_st_s_i16" | "gpu_st_s_f16" => .Some(gpu_store_spec(name, "r,h,~{memory}")),
-        "gpu_st_s_u32" | "gpu_st_s_i32" => .Some(gpu_store_spec(name, "r,r,~{memory}")),
-        "gpu_st_s_f32" => .Some(gpu_store_spec(name, "r,f,~{memory}")),
-        "gpu_st_s_u64" | "gpu_st_s_i64" => .Some(gpu_store_spec(name, "r,l,~{memory}")),
-        "gpu_st_s_f64" => .Some(gpu_store_spec(name, "r,d,~{memory}")),
+            | "gpu_lane_id" | "gpu_smem_base" => .Some(("=r", PTX_FLAG_PURE)),
+        "gpu_warp_id" | "gpu_sm_id" => .Some(("=r", PTX_FLAG_SIDEEFFECT)),
+        "gpu_clock64" | "gpu_globaltimer" => .Some(("=l", PTX_FLAG_SIDEEFFECT)),
+        "gpu_sync_threads" => .Some(("~{memory}", GPU_BARRIER_FLAGS)),
+        "gpu_sync_warp" => .Some(("r,~{memory}", GPU_BARRIER_FLAGS)),
+        "gpu_fma_f32" => .Some(("=f,f,f,f", PTX_FLAG_PURE)),
+        "gpu_ex2_f32" | "gpu_rsqrt_f32" | "gpu_rcp_f32" => .Some(("=f,f", PTX_FLAG_PURE)),
+        "gpu_shfl_down_f32" | "gpu_shfl_xor_f32" => .Some(("=f,f,r", PTX_FLAG_CONVERGENT)),
+        "gpu_shfl_down_u32" | "gpu_shfl_xor_u32" => .Some(("=r,r,r", PTX_FLAG_CONVERGENT)),
+        "gpu_ld_g_u8" | "gpu_ld_g_i8" => .Some(("=b,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_u16" | "gpu_ld_g_i16" | "gpu_ld_g_f16" => .Some(("=h,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_u32" | "gpu_ld_g_i32" | "gpu_ld_g_nc_u32" => .Some(("=r,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_f32" | "gpu_ld_g_nc_f32" => .Some(("=f,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_u64" | "gpu_ld_g_i64" => .Some(("=l,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_f64" => .Some(("=d,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_v4_u32" => .Some(("=r,=r,=r,=r,l", PTX_FLAG_READONLY)),
+        "gpu_ld_g_v4_f32" => .Some(("=f,=f,=f,=f,l", PTX_FLAG_READONLY)),
+        "gpu_st_g_u8" | "gpu_st_g_i8" => .Some(("l,b,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_u16" | "gpu_st_g_i16" | "gpu_st_g_f16" => .Some(("l,h,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_u32" | "gpu_st_g_i32" => .Some(("l,r,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_f32" => .Some(("l,f,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_u64" | "gpu_st_g_i64" => .Some(("l,l,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_f64" => .Some(("l,d,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_v4_u32" => .Some(("l,r,r,r,r,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_g_v4_f32" => .Some(("l,f,f,f,f,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_ld_s_u8" | "gpu_ld_s_i8" => .Some(("=b,r", PTX_FLAG_READONLY)),
+        "gpu_ld_s_u16" | "gpu_ld_s_i16" | "gpu_ld_s_f16" => .Some(("=h,r", PTX_FLAG_READONLY)),
+        "gpu_ld_s_u32" | "gpu_ld_s_i32" => .Some(("=r,r", PTX_FLAG_READONLY)),
+        "gpu_ld_s_f32" => .Some(("=f,r", PTX_FLAG_READONLY)),
+        "gpu_ld_s_u64" | "gpu_ld_s_i64" => .Some(("=l,r", PTX_FLAG_READONLY)),
+        "gpu_ld_s_f64" => .Some(("=d,r", PTX_FLAG_READONLY)),
+        "gpu_st_s_u8" | "gpu_st_s_i8" => .Some(("r,b,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_s_u16" | "gpu_st_s_i16" | "gpu_st_s_f16" => .Some(("r,h,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_s_u32" | "gpu_st_s_i32" => .Some(("r,r,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_s_f32" => .Some(("r,f,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_s_u64" | "gpu_st_s_i64" => .Some(("r,l,~{memory}", GPU_STORE_FLAGS)),
+        "gpu_st_s_f64" => .Some(("r,d,~{memory}", GPU_STORE_FLAGS)),
         _ => .None,
     }
 }
 
+pub fn gpu_builtin_ptx_spec(name: str) -> Option<PtxSpec> {
+    let (constraints, flags) = gpu_builtin_meta(name) ?? return .None
+    .Some(gpu_builtin_spec(name, constraints, flags))
+}
+
 pub fn is_gpu_builtin_intrinsic(name: str) -> bool {
-    gpu_builtin_ptx_spec(name) is .Some(_)
+    gpu_builtin_meta(name) is .Some(_)
 }
 
 pub fn is_ptx_or_gpu_intrinsic(name: str) -> bool {

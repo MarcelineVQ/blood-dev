@@ -84,9 +84,9 @@ priv fn item_kernel(c: Ctx, a: blood.SurfaceAttr, fn_name: str, policy: ExportPo
     if !compiler.ptx_kernel_sym_ok(sym) {
         fail word_reject(blood.Code.Syntax, a.span, "invalid @kernel symbol `$sym`: expected an ASCII PTX identifier of at most 255 bytes")
     }
-    let max_threads: u64 = 0
-    let min_blocks: u64 = 0
-    let cluster: u64 = 0
+    let max_threads: Option<u32> = Option.None
+    let min_blocks: Option<u32> = Option.None
+    let cluster: Option<u32> = Option.None
     let arch_mask: u16 = 0u16
     let fast_math = false
     let max_threads_span: Option<blood.TextSpan> = Option.None
@@ -107,22 +107,22 @@ priv fn item_kernel(c: Ctx, a: blood.SurfaceAttr, fn_name: str, policy: ExportPo
             "max_threads" => {
                 if max_threads_span is Option.Some(prev) { fail dup_reject_at(at, prev, "duplicate `max_threads` key in @kernel; state it once") }
                 let n = item_attr_u64_lit(c, arg.value, at, "`max_threads` in @kernel expects an unsigned decimal integer literal", "`max_threads` in @kernel exceeds the maximum u64 value")?
-                if n != 0 && n > 1024 { fail word_reject(blood.Code.UnsupportedType, at, "@kernel(max_threads:) expects 0 or 1..=1024") }
-                max_threads = n
+                if n == 0 || n > 1024 { fail word_reject(blood.Code.UnsupportedType, at, "@kernel(max_threads:) expects 1..=1024; omit it when unset") }
+                max_threads = Option.Some(n.to_u32())
                 max_threads_span = Option.Some(at)
             }
             "min_blocks" => {
                 if min_blocks_span is Option.Some(prev) { fail dup_reject_at(at, prev, "duplicate `min_blocks` key in @kernel; state it once") }
                 let n = item_attr_u64_lit(c, arg.value, at, "`min_blocks` in @kernel expects an unsigned decimal integer literal", "`min_blocks` in @kernel exceeds the maximum u64 value")?
-                if n != 0 && n > 32 { fail word_reject(blood.Code.UnsupportedType, at, "@kernel(min_blocks:) expects 0 or 1..=32") }
-                min_blocks = n
+                if n == 0 || n > 32 { fail word_reject(blood.Code.UnsupportedType, at, "@kernel(min_blocks:) expects 1..=32; omit it when unset") }
+                min_blocks = Option.Some(n.to_u32())
                 min_blocks_span = Option.Some(at)
             }
             "cluster" => {
                 if cluster_span is Option.Some(prev) { fail dup_reject_at(at, prev, "duplicate `cluster` key in @kernel; state it once") }
                 let n = item_attr_u64_lit(c, arg.value, at, "`cluster` in @kernel expects an unsigned decimal integer literal", "`cluster` in @kernel exceeds the maximum u64 value")?
-                if n != 0 && n > 16 { fail word_reject(blood.Code.UnsupportedType, at, "@kernel(cluster:) expects 0 or 1..=16") }
-                cluster = n
+                if n == 0 || n > 16 { fail word_reject(blood.Code.UnsupportedType, at, "@kernel(cluster:) expects 1..=16; omit it when unset") }
+                cluster = Option.Some(n.to_u32())
                 cluster_span = Option.Some(at)
             }
             "arch" => {
@@ -151,7 +151,7 @@ priv fn item_kernel(c: Ctx, a: blood.SurfaceAttr, fn_name: str, policy: ExportPo
             _ => fail word_reject(blood.Code.UnsupportedType, at, "unknown `$key` key in @kernel; expected `max_threads`, `min_blocks`, `cluster`, `arch`, or `fast_math`"),
         }
     }
-    compiler.BirKernel { sym, max_threads: max_threads.to_u32(), min_blocks: min_blocks.to_u32(), cluster: cluster.to_u32(), arch_mask, fast_math }
+    compiler.BirKernel { sym, max_threads, min_blocks, cluster, arch_mask, fast_math }
 }
 
 /// Where an `@export`/`@c_fn` attribute is written: top-level items carry the C export, while
@@ -382,8 +382,8 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     let budget: Option<blood.DefBudget> = Option.None
     let budget_span: Option<blood.TextSpan> = Option.None
     let max_regs: Option<u32> = Option.None
-    let max_spills: Option<u32> = Option.None
-    let max_stack: Option<u32> = Option.None
+    let max_spill_bytes: Option<u32> = Option.None
+    let max_stack_bytes: Option<u32> = Option.None
     let max_traps: Option<u32> = Option.None
     let todo: Option<str> = Option.None
     let todo_span: Option<blood.TextSpan> = Option.None
@@ -457,8 +457,8 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             let (host, regs, spills, stack, traps) = item_fn_budget(c, a)?
             budget = host
             max_regs = regs
-            max_spills = spills
-            max_stack = stack
+            max_spill_bytes = spills
+            max_stack_bytes = stack
             max_traps = traps
             budget_span = Option.Some(a.span)
         }
@@ -584,16 +584,16 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
         }
     }
     if device && inline_span is Option.None { inline_always = true }
-    if max_regs is Option.Some || max_spills is Option.Some || max_stack is Option.Some || max_traps is Option.Some {
+    if max_regs is Option.Some || max_spill_bytes is Option.Some || max_stack_bytes is Option.Some || max_traps is Option.Some {
         if kernel is Option.Some(k0) {
             let k = k0.clone()
             k.max_regs = max_regs
-            k.max_spills = max_spills
-            k.max_stack = max_stack
+            k.max_spill_bytes = max_spill_bytes
+            k.max_stack_bytes = max_stack_bytes
             k.max_traps = max_traps
             kernel = Option.Some(k)
         } else {
-            fail word_reject(blood.Code.UnsupportedType, budget_span ?? it.span, "`max_regs`/`max_spills`/`max_stack`/`max_traps` in @budget are only valid on @kernel functions")
+            fail word_reject(blood.Code.UnsupportedType, budget_span ?? it.span, "`max_regs`/`max_spill_bytes`/`max_stack_bytes`/`max_traps` in @budget are only valid on @kernel functions")
         }
     }
     if overflow_span is Option.None && (kernel is Option.Some || device) {
