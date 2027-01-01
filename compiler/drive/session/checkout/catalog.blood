@@ -121,7 +121,7 @@ priv fn catalog_header_parse(hdr: [u8], file_len: u64, limit: u64, expected: blo
     .Some(CatalogFrameHeader { runtime_len, decls_len, runtime_digest, decls_digest, base })
 }
 
-/// Decode the optional `CatalogBase` (`flags` at 88, digests at 96 and 128) from a v11 header.
+/// Decode the optional `CatalogBase` (`flags` at 88, digests at 96 and 128) from a v12 header.
 /// Returns `.None` on a short slice, unknown flag, or flag/digest mismatch.
 priv fn catalog_header_base(h: [u8]) -> Option<Option<CatalogBase>> {
     if h.len() < CATALOG_HEADER_LEN { return .None }
@@ -139,12 +139,12 @@ priv fn catalog_header_base(h: [u8]) -> Option<Option<CatalogBase>> {
     .None
 }
 
-/// Read the optional `CatalogBase` from an already-validated v11 frame header.
+/// Read the optional `CatalogBase` from an already-validated v12 frame header.
 priv fn catalog_frame_base(frame: [u8]) -> Option<CatalogBase> {
     catalog_header_base(frame)?
 }
 
-/// Slice the packed `runtime_bytes || decls_bytes` body from a validated v11 frame, excluding the
+/// Slice the packed `runtime_bytes || decls_bytes` body from a validated v12 frame, excluding the
 /// 160-byte header and the trailing chunk-digest table.
 priv fn catalog_frame_body(frame: [u8]) -> [u8] {
     if frame.len() < CATALOG_HEADER_LEN { return b"" }
@@ -294,7 +294,7 @@ priv fn pack_flat_std_catalog(
     CatalogImage { key, fresh: .Some(move out) }
 }
 
-/// Frame `table` as a v11 catalog image. When `library` borrows a sealed toolchain
+/// Frame `table` as a v12 catalog image. When `library` borrows a sealed toolchain
 /// `std.catalog` + `std.catalog.index`, only local declarations are written and the header records
 /// their digests (`CATALOG_FLAG_STD_BASE`). On `.Flat`, verified packed `std.catalog` row spans are
 /// spliced directly into a flat frame without decoding or re-encoding `std` rows. Local-only and
@@ -788,8 +788,9 @@ priv fn catalog_index_write_part(
     }
 }
 
-/// Stream an owned `FrozenCheckoutIndex` directly through `std.sys.AtomicFile` (same `0o644` mode,
-/// `write_all`, abort-on-error, and atomic rename without `fsync` as `std.sys.Fs.write_atomic`),
+/// Stream an owned `FrozenCheckoutIndex` directly through `std.sys.AtomicFile` (same `0o644`
+/// new-file mode, `write_all`, abort-on-error, and atomic rename without `fsync` as
+/// `std.sys.Fs.write_atomic`),
 /// avoiding a full-frame `Vec<u8>` copy. Returns `.None` when `frozen` is externally backed.
 priv fn catalog_index_save_owned(
     dir: str,
@@ -1618,7 +1619,7 @@ priv struct CatalogLazyBase {
     row_offsets: Vec<u32>
 }
 
-/// Read-only mapped v11 `checkout.pack` whose 160-byte header, `runtime_bytes`, trailing
+/// Read-only mapped v12 `checkout.pack` whose 160-byte header, `runtime_bytes`, trailing
 /// chunk-digest table, and leading `decl_count` varint are verified on open, while individual
 /// 8 KiB `decls_bytes` chunks are verified lazily on first row read through `ChunkAuth`.
 /// Matches `FrozenCheckoutIndex`'s trust model (`checkout.pack` is replaced only via atomic rename,
@@ -1687,7 +1688,7 @@ priv fn catalog_lazy_read_body(lazy: CatalogLazy) -> Option<std.bytes.Bytes> {
     .Some(move bytes)
 }
 
-/// Open and lazily authenticate a mapped v11 `checkout.pack` / `staged-checkout.pack` /
+/// Open and lazily authenticate a mapped v12 `checkout.pack` / `staged-checkout.pack` /
 /// `std.catalog` without reading or hashing unread `decls_bytes` chunks. Sets `try_eager = true`
 /// only when mapping is unavailable on this platform or backing (Windows, `ENOSYS`/`ENOTSUP`,
 /// `.Mem`, or a writable shared file), so missing or digest-mismatched files fail closed

@@ -724,6 +724,9 @@ priv fn check_pending_single(
             if (func.kernel is Option.Some(_) || func.device) && !gpu_pkg_allowed(ctx) {
                 fail reject(site(func.body), .ServiceWiring, [.Word { text: "`@kernel`/`@device` requires a local package declaring `ffi: Ffi { gpu: true }`" }])
             }
+            if (func.kernel is Option.Some(_) || func.device) && ctx.subject_kind is SubjectKind.TopFn && provide_entry_name(ctx.home) {
+                fail reject(site(func.body), .UnsupportedType, [.Word { text: "`@kernel`/`@device` cannot be applied to `fn main`" }])
+            }
             if func.kernel is Option.Some(_) {
                 if func.type_params.len() != 0 {
                     fail reject(site(func.body), .UnsupportedType, [.Word { text: "a @kernel function cannot have type parameters" }])

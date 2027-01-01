@@ -49,6 +49,12 @@ priv fn nvptx_forbidden_op(op: BirOp) -> bool {
         | BirOp.RtTrap { .. } | BirOp.RtStrParts { .. } | BirOp.RtStrFromParts { .. }
         | BirOp.RtSlicePtr { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtBufFromParts { .. }
         | BirOp.RtJobParts { .. } | BirOp.RtBindBorrow { .. } | BirOp.RtMemcmp { .. }
+        | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtStoreU8 { .. }
+        | BirOp.RtStoreU64 { .. } | BirOp.RtMemcpy { .. } | BirOp.RtMemmove { .. }
+        | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. }
+        | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
+        | BirOp.VolatileLoad { .. } | BirOp.VolatileStore { .. } | BirOp.VolatileZero { .. }
+        | BirOp.Crc32Ieee { .. }
         | BirOp.HostIo { .. } | BirOp.Park { .. } | BirOp.Fork { .. }
         | BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.TraceFail { .. }
         | BirOp.MonotonicNs { .. } | BirOp.WallNs { .. } | BirOp.PerfCounter { .. }
@@ -192,6 +198,9 @@ priv fn nvptx_struct_row(m: BirModule, def: u32) -> Option<u64> {
 /// Emit only the closed call graph rooted at @kernel functions. No host runtime declaration,
 /// wrapper, string, blame site or module flag is admitted into the resulting module.
 pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxEmitOptions) -> NvptxModule fails { BodyGap } {
+    if !nvptx_arch_ok(options.gpu_arch) {
+        fail BodyGap { reason: "unsupported NVPTX GPU architecture: ${options.gpu_arch}" }
+    }
     if frames.len() != m.functions.len() {
         fail BodyGap { reason: "NVPTX ownership frame count does not match the module" }
     }
@@ -203,6 +212,9 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
     for fi in 0..m.functions.len() {
         let f = m.functions[fi].function
         if f.kernel is Option.Some(k) {
+            if !ptx_kernel_sym_ok(k.sym) {
+                fail BodyGap { reason: "invalid NVPTX kernel symbol: ${k.sym}" }
+            }
             if k.fast_math { any_fast_math = true } else { all_fast_math = false }
             if !kernel_names.insert(k.sym.clone()) {
                 fail BodyGap { reason: "duplicate NVPTX kernel symbol: ${k.sym}" }

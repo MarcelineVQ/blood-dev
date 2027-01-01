@@ -207,7 +207,7 @@ pub fn build_gpu_images(
                     source_file: matching[0].path.clone(),
                 },
                 opts.cache_dir,
-                opts.cache_writable && !opts.read_only_store,
+                if opts.cache_writable && !opts.read_only_store { .ReadWrite } else { .ReadOnly },
             )) {
                 .Ok(value) => value,
                 .Err(why) => {

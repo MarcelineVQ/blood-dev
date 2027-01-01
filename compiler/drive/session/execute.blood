@@ -173,7 +173,7 @@ priv fn qv2_ordinary_pkg_matches(all: blood.PkgMeta, ord: blood.PkgMeta) -> bool
     if all == ord { return true }
     let ffi_bit = blood.Cap.Ffi.bit()
     if all.is_root || !all.allow_ffi || ord.allow_ffi || (all.caps & ffi_bit) == 0 { return false }
-    blood.PkgMeta { allow_ffi: false, caps: all.caps & ~ffi_bit, ..all.clone() } == ord
+    blood.PkgMeta { allow_ffi: false, allow_gpu: false, caps: all.caps & ~ffi_bit, ..all.clone() } == ord
 }
 
 /// Whether `ord` is an ordered subsequence of `all` (both sorted by `pkg_discover_purpose`):
@@ -755,8 +755,8 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             return qv2_host_refused(HostRefusal { text: "--emit=ptx|cubin requires exactly one GPU architecture; pass --gpu-arch=sm_89|sm_90a|sm_100a|sm_103a|sm_120a" }, fmt, 1u8)
         }
         let resolved_arch = arches[0].clone()
-        let .Build { entry, out, target, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, gpu_emit: ge, wasm_stack_size, .. } = move cmd else { return qv2_host_refused(HostRefusal { text: "expected build command" }, fmt, 1u8) }
-        cmd = Command.Build { entry, out, target, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, gpu_emit: ge, gpu_arch: resolved_arch, wasm_stack_size }
+        let .Build { entry, out, target, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, gpu_emit: ge, wasm_stack_size, frame_pointer, tune_cpu, target_features, .. } = move cmd else { return qv2_host_refused(HostRefusal { text: "expected build command" }, fmt, 1u8) }
+        cmd = Command.Build { entry, out, target, dev, symbols, trap, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt, gpu_emit: ge, gpu_arch: resolved_arch, wasm_stack_size, frame_pointer, tune_cpu, target_features }
     }
     let db = inv.db.clone()
     let branch = inv.branch.clone()
@@ -865,6 +865,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     }
     let head = settled_head.head
     let head_roots = move settled_head.roots
+    let head_targets = move settled_head.targets
     if disk.is_system() && !(head is .Default) {
         try {
             check_head_cache_dir(db, head, .Existing)?
@@ -1166,7 +1167,9 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     }
     let unstaged_members: Vec<str> = []
     if !(head is .Default) {
-        match move filter_program_for_head(move program, head_roots.view_of(), verb) {
+        match move filter_program_for_head(
+            move program, head, head_targets.view_of(), head_roots.view_of(), verb,
+        ) {
             .Ok((filtered, omitted)) => {
                 program = move filtered
                 unstaged_members = move omitted

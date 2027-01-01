@@ -702,7 +702,6 @@ priv fn write_simd_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intrins
 }
 
 /// Read-only inputs shared between `write_intrinsic`, `write_buf_str_intrinsic`, and `write_rt_intrinsic`.
-@derive(Copy)
 priv struct IntrinsicCtx {
     priv env: view WriteEnv
     priv g: view Cfg
@@ -745,8 +744,9 @@ priv fn write_ptx_immediate(ctx: IntrinsicCtx, arg: Arg, scalar: compiler.BirSca
 priv fn write_ptx_intrinsic(ctx: IntrinsicCtx, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
     if ctx.type_args.len() != 0 { fail .Shape }
     let .Some(sp) = compiler.ptx_or_gpu_spec_decode(ctx.ptx) else { fail .Shape }
-    if sp.infer { fail .Shape }
-    let .Ok(pc) = compiler.parse_ptx_constraints_allow_byte(sp.constraints, sp.asm_text.starts_with("__blood_gpu_")) else { fail .Shape }
+    if sp.infer || (compiler.is_ptx_intrinsic_name(ctx.ptx) && sp.asm_text.starts_with("__blood_gpu_")) { fail .Shape }
+    let bytes: compiler.PtxByteConstraint = if compiler.is_gpu_builtin_intrinsic(ctx.ptx) { .Allow } else { .Forbid }
+    let .Ok(pc) = compiler.parse_ptx_constraints(sp.constraints, bytes) else { fail .Shape }
     if pc.inputs.len() != ctx.args.len() || pc.inputs.len() > compiler.PTX_MAX_INPUTS || pc.outputs.len() > compiler.PTX_MAX_OUTPUTS { fail .Shape }
     let args = Vec.with_capacity<u32>(ctx.args.len())
     let imms = Vec.filled(ctx.args.len(), 0u64)

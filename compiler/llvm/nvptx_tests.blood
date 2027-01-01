@@ -490,3 +490,91 @@ test "NVPTX rejects modules without kernels and mismatched ownership frames" {
     }
     assert gap == "NVPTX ownership frame count does not match the module"
 }
+
+test "NVPTX rejects forged GPU builtin specs, NUL/contradictory flags, reserved symbols, and bad arch" {
+    let forged = ptx_spec_encode(PtxSpec {
+        asm_text: "__blood_gpu_ld_g_u8",
+        constraints: "=b,l",
+        sideeffect: false,
+        convergent: false,
+    })
+    let f = nvptx_body_kernel(0, "forged_k", [1, 2, 0], [
+        ir_probe_const(0, .Scalar { scalar: .U64, bits: 0 }),
+        ir_probe_inst(.Ptx { dst: .Some(1), args: [0], spec: forged, imm_mask: 0, imms: [] }),
+        ir_probe_const(2, .Unit),
+    ], 2)
+    let m = nvptx_module([.Unit, ty_scalar(.U64), ty_scalar(.U8)], [f])
+    assert nvptx_gap(m) == "PTX assembly names a reserved GPU builtin sentinel"
+
+    // NUL bytes in asm_text or constraints and contradictory memory flags fail decode.
+    assert ptx_spec_decode("ptx_00010000000000000000") is .None
+    assert ptx_spec_decode("ptx_0001000000780100000000") is .None
+    assert ptx_spec_decode(ptx_spec_encode(PtxSpec { asm_text: "x", constraints: "", sideeffect: false, pure: true, memory: true })) is .None
+    assert ptx_spec_decode(ptx_spec_encode(PtxSpec { asm_text: "x", constraints: "", sideeffect: false, pure: true, readonly: true })) is .None
+    assert ptx_spec_decode(ptx_spec_encode(PtxSpec { asm_text: "x", constraints: "", sideeffect: false, readonly: true, memory: true })) is .None
+
+    // Reserved __blood_ kernel symbol and unsupported gpu_arch fail closed.
+    assert !ptx_kernel_sym_ok("__blood_k")
+    assert ptx_kernel_sym_ok("ok_k")
+    assert nvptx_gap(nvptx_module([.Unit], [nvptx_kernel_fn(0, "__blood_k")])) == "invalid NVPTX kernel symbol: __blood_k"
+    let bad_arch = try {
+        let _ = nvptx_emit_with(nvptx_module([.Unit], [nvptx_kernel_fn(0, "ok_k")]), NvptxEmitOptions { gpu_arch: "sm_75" })?
+        ""
+    } catch {
+        BodyGap { reason } => reason
+    }
+    assert bad_arch == "unsupported NVPTX GPU architecture: sm_75"
+
+    // Zero-output PTX rejects a destination register.
+    let zspec = nvptx_spec("bar.sync 0;", "~{memory}")
+    let zf = nvptx_body_kernel(0, "zero_dst", [0, 0], [
+        ir_probe_inst(.Ptx { dst: .Some(0), args: [], spec: zspec, imm_mask: 0, imms: [] }),
+        ir_probe_const(1, .Unit),
+    ], 1)
+    assert nvptx_gap(nvptx_module([.Unit], [zf])) == "zero-output PTX must not have a destination"
+
+    // Host-only raw runtime, cell, volatile, and CRC32 ops are rejected.
+    assert nvptx_gap(nvptx_rejected_op_module(.RtMemcpy { dst: 0, doff: 0, src: 0, soff: 0, len: 0 })) != ""
+    assert nvptx_gap(nvptx_rejected_op_module(.CellLoad { dst: 0, addr: 0 })) != ""
+    assert nvptx_gap(nvptx_rejected_op_module(.VolatileLoad { dst: 0, addr: 0, width: .U32 })) != ""
+    assert nvptx_gap(nvptx_rejected_op_module(.Crc32Ieee { dst: 0, crc: 0, data: 0 })) != ""
+}
+
+test "NVPTX convergent inline asm emits sideeffect without memory(none) or memory(read)" {
+    let conv_pure = ptx_spec_encode(PtxSpec {
+        asm_text: "shfl.sync.bfly.b32 $0, $1, 1, 31, 0xffffffff;",
+        constraints: "=r,r",
+        sideeffect: false,
+        convergent: true,
+        pure: true,
+    })
+    let pure_only = ptx_spec_encode(PtxSpec {
+        asm_text: "mov.u32 $0, $1;",
+        constraints: "=r,r",
+        sideeffect: false,
+        convergent: false,
+        pure: true,
+    })
+    let read_only = ptx_spec_encode(PtxSpec {
+        asm_text: "ld.global.u32 $0, [$1];",
+        constraints: "=r,l",
+        sideeffect: false,
+        convergent: false,
+        readonly: true,
+    })
+    let f = nvptx_body_kernel(0, "attrs_k", [1, 2, 1, 1, 1, 0], [
+        ir_probe_const(0, .Scalar { scalar: .U32, bits: 7 }),
+        ir_probe_const(1, .Scalar { scalar: .U64, bits: 0 }),
+        ir_probe_inst(.Ptx { dst: .Some(2), args: [0], spec: conv_pure, imm_mask: 0, imms: [] }),
+        ir_probe_inst(.Ptx { dst: .Some(3), args: [0], spec: pure_only, imm_mask: 0, imms: [] }),
+        ir_probe_inst(.Ptx { dst: .Some(4), args: [1], spec: read_only, imm_mask: 0, imms: [] }),
+        ir_probe_const(5, .Unit),
+    ], 5)
+    let emitted = nvptx_emit(nvptx_module([.Unit, ty_scalar(.U32), ty_scalar(.U64)], [f]))?
+    assert emitted.ir.contains("asm sideeffect \"shfl.sync.bfly.b32 $0, $1, 1, 31, 0xffffffff;\", \"=r,r\"(i32 ")
+    assert !emitted.ir.contains("convergent memory(")
+    assert emitted.ir.contains("asm \"mov.u32 $0, $1;\", \"=r,r\"(i32 ")
+    assert emitted.ir.contains(") memory(none)")
+    assert emitted.ir.contains("asm \"ld.global.u32 $0, [$1];\", \"=r,l\"(i64 ")
+    assert emitted.ir.contains(") memory(read)")
+}

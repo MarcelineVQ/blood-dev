@@ -60,6 +60,7 @@ priv const DEV_SIGNAL_SAFE_GAP: str = "a signal_safe @c_fn lowers through LLVM"
 /// Instruction-level route gap, omitting `f.signal_safe` so `dev_checked_closure` still rejects
 /// unresolved host I/O and unsupported ops in `std` `signal_safe` units routed to LLVM.
 priv fn dev_op_route_gap(f: compiler.BirFunction) -> Option<str> {
+    if f.kernel is .Some(_) { return .Some("a @kernel function requires the NVPTX backend") }
     for block in f.blocks {
         for inst in block.insts {
             match dev_route(inst.op) {

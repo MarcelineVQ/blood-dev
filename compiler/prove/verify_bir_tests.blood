@@ -5018,6 +5018,42 @@ test "atomic cells, str destinations, buffer lengths and enum views refuse shape
     ]) is Option.Some { value: compiler.VerifyRule.LoadType }
 }
 
+test "verify_fn rejects forged PTX GPU builtins, smem clobber, and zero-output dst" {
+    let m = vt_operand_module()
+    let forged = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "__blood_gpu_ld_g_u8",
+        constraints: "=b,l",
+        sideeffect: false,
+        convergent: false,
+    })
+    assert vt_ops_rule(m, [], [VT_U8, VT_U64], [
+        vt_zero(1, .U64),
+        .Ptx { dst: .Some(0), args: [1], spec: forged, imm_mask: 0, imms: [] },
+    ]) is .Some(.LoadType)
+    assert vt_ops_rule(m, [], [VT_U8, VT_U64], [
+        vt_zero(1, .U64),
+        .Ptx { dst: .Some(0), args: [1], spec: "gpu_ld_g_u8", imm_mask: 0, imms: [] },
+    ]) is .None
+    let smem_clobber = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: compiler.PTX_SMEM_BASE_SENTINEL,
+        constraints: "=r,~{memory}",
+        sideeffect: false,
+        convergent: false,
+    })
+    assert vt_ops_rule(m, [], [VT_U32], [
+        .Ptx { dst: .Some(0), args: [], spec: smem_clobber, imm_mask: 0, imms: [] },
+    ]) is .Some(.LoadType)
+    let zero_out = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "bar.sync 0;",
+        constraints: "~{memory}",
+        sideeffect: true,
+        convergent: true,
+    })
+    assert vt_ops_rule(m, [], [VT_UNIT], [
+        .Ptx { dst: .Some(0), args: [], spec: zero_out, imm_mask: 0, imms: [] },
+    ]) is .Some(.LoadType)
+}
+
 test "sequence reads require the right source, destination and element even with valid indices" {
     let m = vt_operand_module()
     let z = vt_zero(0, compiler.BirScalar.U64)

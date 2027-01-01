@@ -2971,6 +2971,18 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
         Command.Build { emit_ir, .. } => assert emit_ir
         _ => assert false
     }
+    assert bh.contains("ARCH[,ARCH...]")
+    assert pa(["build", "app.main", "-o", "out", "--gpu-arch=sm_89,sm_90a"])?.cmd is Command.Build { gpu_arch: "sm_89,sm_90a", gpu_emit: .Off, .. }
+    assert (try pa(["build", "app.main", "-o", "out.ll", "--emit=ir", "--gpu-arch=sm_89"])) is .Err(CliError.BadOperand { .. })
+    assert (try pa(["build", "app.main", "-o", "out.ptx", "--emit=ptx", "--gpu-arch=sm_89,sm_90a"])) is .Err(CliError.BadOperand { .. })
+    for (flag, val) in [
+        ("--frame-pointer", "all"),
+        ("--tune-cpu", "znver4"),
+        ("--target-features", "+bmi2"),
+        ("--wasm-stack-size", "2097152"),
+    ] {
+        assert (try pa(["build", "app.main", "-o", "out.ptx", "--emit=ptx", "--gpu-arch=sm_89", flag.clone(), val.clone()])) is .Err(CliError.BadOperand { .. })
+    }
 }
 
 test "cli_parse: blood test --update parses and refuses incompatible flags" {
