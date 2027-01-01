@@ -81,7 +81,7 @@ priv fn nv_target(sig: blood.Sig) -> Target {
     Target {
         callee: blood.Callee.Slot { slot: 0u16 },
         path: blood.SlotPath { slots: [0] },
-        sig: sig.clone(),
+        sig: .Synth { sig: std.Box.new(sig.clone()) },
     }
 }
 
