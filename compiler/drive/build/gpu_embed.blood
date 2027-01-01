@@ -197,7 +197,7 @@ pub fn build_gpu_images(
             let library = qv2_target_program(prog, .CDylib)
             let (data, report) = match (try blood.emit.emit_nvptx_cached_cubin(
                 library,
-                blood.emit.NvptxBuildOpts {
+                blood.emit.NvptxBuildOptions {
                     kind: .Cubin,
                     gpu_arch: arch.clone(),
                     out: "",

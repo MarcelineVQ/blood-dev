@@ -7,6 +7,7 @@ priv fn nvptx_spec(asm_text: str, constraints: str) -> str {
         constraints: constraints.clone(),
         sideeffect: false,
         convergent: false,
+        memory: constraints.contains("~{memory}"),
     })
 }
 
@@ -205,9 +206,9 @@ test "nvptx modules use the CUDA target kernel attributes and forward unit i8 re
     let f = nvptx_unit_fn(0)
     f.kernel = .Some(BirKernel {
         sym: "vector_add",
-        max_threads: 128,
-        min_blocks: 3,
-        cluster: 2,
+        max_threads: .Some(128),
+        min_blocks: .Some(3),
+        cluster: .Some(2),
     })
     let m = nvptx_module([.Unit], [f])
     let emitted = nvptx_emit(m)?
@@ -221,7 +222,7 @@ test "nvptx modules use the CUDA target kernel attributes and forward unit i8 re
     assert emitted.ir.contains("%_u = call fastcc i8 ")
     assert emitted.ir.contains(") convergent\n  ret void\n}\n")
     assert emitted.ir.contains(
-        "attributes #10 = { nounwind convergent \"nvvm.maxntid\"=\"128,1,1\" \"nvvm.minctasm\"=\"3\" \"nvvm.cluster_dim\"=\"2,1,1\" }"
+        "attributes #10 = { nounwind convergent \"nvvm.maxntid\"=\"128\" \"nvvm.minctasm\"=\"3\" \"nvvm.cluster_dim\"=\"2,1,1\" }"
     )
     assert !emitted.ir.contains("\"nvvm.maxntid\"=[")
     assert !emitted.ir.contains("\"nvvm.minctasm\"=[")
@@ -230,7 +231,7 @@ test "nvptx modules use the CUDA target kernel attributes and forward unit i8 re
 }
 
 test "shared memory sentinel lowers to the aligned dynamic shared global without immediates" {
-    let spec = nvptx_spec(PTX_SMEM_BASE_SENTINEL, "=r")
+    let spec = "gpu_smem_base"
     let f = nvptx_body_kernel(0, "shared_base", [1, 0], [
         ir_probe_inst(.Ptx { dst: .Some(0), args: [], spec, imm_mask: 0, imms: [] }),
         ir_probe_const(1, .Unit),
@@ -263,6 +264,7 @@ test "PTX immediates use scalar widths and preserve sideeffect and convergent" {
         constraints: "n,n,~{memory}",
         sideeffect: true,
         convergent: true,
+        memory: true,
     })
     let f = nvptx_body_kernel(0, "immediate_barrier", [1, 2, 0], [
         ir_probe_const(0, .Scalar { scalar: .U8, bits: 0 }),
@@ -577,4 +579,130 @@ test "NVPTX convergent inline asm emits sideeffect without memory(none) or memor
     assert emitted.ir.contains(") memory(none)")
     assert emitted.ir.contains("asm \"ld.global.u32 $0, [$1];\", \"=r,l\"(i64 ")
     assert emitted.ir.contains(") memory(read)")
+}
+
+test "NVPTX carrying_add and borrowing_sub emit portable overflow intrinsics" {
+    let pair_ty: u32 = 3
+    let f = nvptx_body_kernel(0, "carry_k", [1, 1, 2, pair_ty, pair_ty, 0], [
+        ir_probe_inst(.Ptx { dst: .Some(0), args: [], spec: "gpu_clock64", imm_mask: 0, imms: [] }),
+        ir_probe_inst(.Ptx { dst: .Some(1), args: [], spec: "gpu_clock64", imm_mask: 0, imms: [] }),
+        ir_probe_const(2, .Bool { value: true }),
+        ir_probe_inst(.CarryArith { dst: 3, scalar: .U64, op: .Add, lhs: 0, rhs: 1, carry: 2 }),
+        ir_probe_inst(.CarryArith { dst: 4, scalar: .U64, op: .Sub, lhs: 0, rhs: 1, carry: 2 }),
+        ir_probe_const(5, .Unit),
+    ], 5)
+    let m = nvptx_module([.Unit, ty_scalar(.U64), .Bool, .Tuple { items: [1, 2] }], [f])
+    let emitted = nvptx_emit(m)?
+    assert !emitted.ir.contains("llvm.x86.")
+    assert emitted.ir.contains("@llvm.uadd.with.overflow.i64")
+    assert emitted.ir.contains("@llvm.usub.with.overflow.i64")
+}
+
+test "NVPTX BlackBox maps scalar types to PTX register classes and rejects u8" {
+    let cases: Vec<(BirScalar, str)> = [
+        (.U16, "=h,0,~{memory}"),
+        (.U32, "=r,0,~{memory}"),
+        (.U64, "=l,0,~{memory}"),
+        (.F32, "=f,0,~{memory}"),
+        (.F64, "=d,0,~{memory}"),
+    ]
+    for (sc, want) in cases {
+        let f = nvptx_body_kernel(0, "bb_k", [1, 1, 0], [
+            ir_probe_const(0, .Scalar { scalar: sc, bits: 0 }),
+            ir_probe_inst(.BlackBox { dst: 1, ty: 1, src: 0 }),
+            ir_probe_const(2, .Unit),
+        ], 2)
+        let emitted = nvptx_emit(nvptx_module([.Unit, ty_scalar(sc)], [f]))?
+        assert emitted.ir.contains(want)
+    }
+    let f8 = nvptx_body_kernel(0, "bb_u8", [1, 1, 0], [
+        ir_probe_const(0, .Scalar { scalar: .U8, bits: 1 }),
+        ir_probe_inst(.BlackBox { dst: 1, ty: 1, src: 0 }),
+        ir_probe_const(2, .Unit),
+    ], 2)
+    assert nvptx_gap(nvptx_module([.Unit, ty_scalar(.U8)], [f8])).contains("8-bit")
+}
+
+test "NVPTX structural checks allow keyword names in symbols, PTX text, and paths" {
+    let spec = nvptx_spec("// landingpad @__blood_fake", "")
+    let f = nvptx_body_kernel(0, "personality", [0], [
+        ir_probe_inst(.Ptx { dst: .None, args: [], spec, imm_mask: 0, imms: [] }),
+        ir_probe_const(0, .Unit),
+    ], 0)
+    let m = nvptx_module([.Unit], [f])
+    let emitted = nvptx_emit_with(m, NvptxEmitOptions { gpu_arch: "sm_90a", debug_lines: true, source_file: "thread_local/k.blood" })?
+    assert emitted.ir.contains("define ptx_kernel void @personality()")
+    assert !emitted.ir.contains("@__blood_dyn_smem")
+
+    // Token scanner extracts every unquoted @global even beside @__blood_dyn_smem.
+    let (refs, _) = nvptx_collect_global_refs("  call void @__blood_bad(ptr @__blood_dyn_smem) ; @ignored\n  \"@quoted \\\"@still_in\\\" \\\\\"@after @\"q.sym\"\n")
+    assert refs.contains("@__blood_bad") && refs.contains("@__blood_dyn_smem")
+    assert refs.contains("@after") && refs.contains("@\"q.sym\"")
+    assert !refs.contains("@ignored") && !refs.contains("@quoted") && !refs.contains("@still_in")
+}
+
+test "NVPTX rejects baked str LoadConstDef, Interrupt, invalid bounds, arch mismatch, and bad PTX flags" {
+    let init_fn = nvptx_unit_fn(1)
+    let sf = nvptx_body_kernel(0, "str_k", [1, 0], [
+        ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 1 }),
+        ir_probe_const(1, .Unit),
+    ], 1)
+    let sm = nvptx_module([.Unit, .Str], [sf])
+    sm.refs.push(tcallee(0x6001u64))
+    sm.baked.push(BirConstNode.Str { value: "hello" })
+    sm.consts.push(BirConstDef {
+        def: 1, ty: 1, init_fn, value: .Some(0), blob: .None,
+        baked: .Some(BirConstValue.Value { value: 0 }),
+    })
+    assert nvptx_gap(sm).contains("string")
+
+    // Interrupt terminator is rejected.
+    let inf = nvptx_kernel_fn(0, "intr_k")
+    inf.blocks[0].term = BirTerminator.Interrupt { origin: .None }
+    assert nvptx_gap(nvptx_module([.Unit], [inf])).contains("terminator")
+
+    // Zero and out-of-range launch bounds and mismatched arch_mask are rejected.
+    let bad_kernels: Vec<BirKernel> = [
+        BirKernel { sym: "k", max_threads: .Some(0) },
+        BirKernel { sym: "k", max_threads: .Some(1025) },
+        BirKernel { sym: "k", min_blocks: .Some(0) },
+        BirKernel { sym: "k", cluster: .Some(0) },
+        BirKernel { sym: "k", arch_mask: 64u16 },
+        BirKernel { sym: "k", arch_mask: NVPTX_ARCH_SM_89 },
+    ]
+    for bk in bad_kernels {
+        let kf = nvptx_unit_fn(0)
+        kf.kernel = .Some(bk.clone())
+        assert nvptx_gap(nvptx_module([.Unit], [kf])) != ""
+    }
+
+    // Kernel symbol colliding with its own emitted internal body symbol is rejected.
+    let probe = nvptx_emit(nvptx_module([.Unit], [nvptx_kernel_fn(0, "probe_k")]))?
+    let marker = "define internal fastcc i8 @"
+    let at = (try std.text.find(probe.ir, marker)).ok() ?? 0u64
+    let rest = probe.ir[at + marker.len()..]
+    let end = (try std.text.find(rest, "(")).ok() ?? 0u64
+    let body_name = rest[..end].clone()
+    let body_gap = nvptx_gap(nvptx_module([.Unit], [nvptx_kernel_fn(0, body_name)]))
+    if ptx_kernel_sym_ok(body_name) {
+        assert body_gap.contains("collides")
+    } else {
+        assert body_gap.contains("invalid NVPTX kernel symbol")
+    }
+
+    // fast_math applies denormal-fp-math-f32 to #0 (device helpers) as well as kernel attrs.
+    let fmf = nvptx_unit_fn(0)
+    fmf.kernel = .Some(BirKernel { sym: "fm_k", fast_math: true })
+    let fm_out = nvptx_emit(nvptx_module([.Unit], [fmf]))?
+    assert fm_out.ir.contains("attributes #0 = { nounwind convergent \"denormal-fp-math-f32\"=\"preserve-sign\" }")
+
+    // Conflicting PTX effect flags and ~{memory} clobber are rejected.
+    assert ptx_spec_decode(ptx_spec_encode(PtxSpec { asm_text: "x", constraints: "", sideeffect: true, pure: true })) is .None
+    assert ptx_spec_decode(ptx_spec_encode(PtxSpec { asm_text: "x", constraints: "", sideeffect: true, readonly: true })) is .None
+    let bad_pc = ptx_spec_encode(PtxSpec { asm_text: "mov.u32 $0, 0;", constraints: "=r,~{memory}", sideeffect: false, pure: true })
+    let bpf = nvptx_body_kernel(0, "bad_pc", [1, 0], [
+        ir_probe_inst(.Ptx { dst: .Some(0), args: [], spec: bad_pc, imm_mask: 0, imms: [] }),
+        ir_probe_const(1, .Unit),
+    ], 1)
+    assert nvptx_gap(nvptx_module([.Unit, ty_scalar(.U32)], [bpf])).contains("conflict")
 }

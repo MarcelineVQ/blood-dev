@@ -283,6 +283,9 @@ pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: 
             .Ok(parsed) => parsed
             .Err(why) => fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "invalid @ptx constraints: ${why.message}" }])
         }
+        if !compiler.ptx_spec_constraints_ok(spec, pc) {
+            fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "@ptx effect flags conflict with its constraints" }])
+        }
         if pc.inputs.len() != args.len() {
             fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "@ptx argument count does not match its input constraints" }])
         }

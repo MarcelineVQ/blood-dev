@@ -1,5 +1,6 @@
 /// Reachability scan rejecting non-deterministic intrinsics (`BufPushWithinCap`, `CpuHas`,
-/// `VolatileLoad`, `VolatileStore`, `Fork`, `Ptx`) before compile-time `const` evaluation and `@derive`
+/// `VolatileLoad`, `VolatileStore`, `Fork`, `Ptx`) before compile-time `const` evaluation and
+/// `@derive`
 /// execution on the BIR VM.
 namespace blood.comptime
 
@@ -257,7 +258,8 @@ priv fn derive_nondet_fault(m: compiler.BirModule) -> Option<str> {
     scan.drain(m)
 }
 
-/// Reject a `@derive` module when `BufPushWithinCap`, `CpuHas`, `VolatileLoad`, `VolatileStore`, or `Ptx`
+/// Reject a `@derive` module when `BufPushWithinCap`, `CpuHas`, `VolatileLoad`, `VolatileStore`,
+/// or `Ptx`
 /// is reachable from `m.entry` or
 /// the extra runtime roots in `emitter_helper_defs(m)` (scanned to preserve the previous VM
 /// rejection behavior). Returns cleanly when `m.entry` has no function row so the VM reports the
