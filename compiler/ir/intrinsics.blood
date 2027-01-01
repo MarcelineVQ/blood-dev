@@ -1101,11 +1101,13 @@ pub fn accepts_id(id: IntrinsicId, n: u64) -> bool {
 pub fn accepts(id: str, n: u64) -> bool {
     if compiler.is_ptx_or_gpu_intrinsic(id) {
         let .Some(spec) = compiler.ptx_or_gpu_spec_decode(id) else { return false }
+        if compiler.is_ptx_intrinsic_name(id) && spec.asm_text.starts_with("__blood_gpu_") { return false }
         if spec.infer {
             let .Some((_, names)) = compiler.ptx_infer_meta_decode(spec.constraints) else { return false }
             return names.len() == n
         }
-        return match compiler.parse_ptx_constraints_allow_byte(spec.constraints, spec.asm_text.starts_with("__blood_gpu_")) {
+        let bytes: compiler.PtxByteConstraint = if compiler.is_gpu_builtin_intrinsic(id) { .Allow } else { .Forbid }
+        return match compiler.parse_ptx_constraints(spec.constraints, bytes) {
             .Ok(pc) => n == pc.inputs.len(),
             .Err(_) => false,
         }

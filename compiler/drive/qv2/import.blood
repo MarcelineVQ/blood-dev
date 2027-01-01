@@ -1421,10 +1421,6 @@ priv fn qv2_private(move form: blood.ingest.SlotForm, d: ImportDecl) -> blood.in
     sealed.slot_form
 }
 
-/// Rewrite a private declaration's origin (`qv2_private`) and verify that its slot form and binding
-/// targets agree in length. M2 already restricts `SlotForm.dots` to same-file private candidates
-/// via `DotSnapshot.local_dots` (and mounted `std.pack` rows are sealed to this compiler image),
-/// leaving fully public alternatives to the method index.
 /// Decode the already-captured function form to catalog its kernel bit without any K2 fetch.
 priv fn import_kernel_flag(d: ImportDecl, cand: blood.ingest.Candidate, record_at: Map<blood.Hash, u32>) -> bool fails { ImportFault } {
     if d.name.pkg == "std" { return false }
@@ -1436,13 +1432,17 @@ priv fn import_kernel_flag(d: ImportDecl, cand: blood.ingest.Candidate, record_a
         ?? fail ImportFault.Rejected([qv2_fault(d.binding.path, "this declaration's slot form does not decode")])
     let first = sf.canon.get_cloned(0) ?? return false
     if !(blood.codec.def_tag_of(first) is .Some(.Fn)) { return false }
-    let def = try { blood.ingest.hydrate_slot_def(sf, d.binding.targets.clone())? } catch {
+    let def = try { blood.ingest.hydrate_slot_def(sf, d.binding.targets)? } catch {
         blood.drive_core.Corrupt { what, at } => fail ImportFault.Malformed("corrupt function form for ${d.binding.name}: $what at $at")
         blood.Unsupported => fail ImportFault.Malformed("unsupported function form for ${d.binding.name}")
     }
     def.kind is .Fn { func } && func.kernel is .Some(_)
 }
 
+/// Rewrite a private declaration's origin (`qv2_private`) and verify that its slot form and binding
+/// targets agree in length. M2 already restricts `SlotForm.dots` to same-file private candidates
+/// via `DotSnapshot.local_dots` (and mounted `std.pack` rows are sealed to this compiler image),
+/// leaving fully public alternatives to the method index.
 priv fn qv2_scoped(move form: blood.ingest.SlotForm, d: ImportDecl) -> blood.ingest.SealedDraft fails { ImportFault } {
     let sf = qv2_private(move form, d)?
     let b = d.binding

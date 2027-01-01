@@ -48,7 +48,7 @@ pub fn bir_kernel_unbox(k: Option<std.Box<BirKernel>>) -> Option<BirKernel> {
 }
 
 /// Clones the stored `BirKernel`, if present.
-pub fn BirKernelBox.to_opt(b: BirKernelBox) -> Option<BirKernel> {
+pub fn BirKernelBox.as_option(b: BirKernelBox) -> Option<BirKernel> {
     bir_kernel_unbox(b.inner)
 }
 

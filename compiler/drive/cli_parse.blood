@@ -829,6 +829,18 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                         if split.values.lookup("--state-type") is Option.Some(_) {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--state-type", want: "--state-type cannot combine with --emit=ptx|cubin", refusal: true }
                         }
+                        if frame_pointer is Option.Some(_) {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--frame-pointer", want: "--frame-pointer cannot combine with --emit=ptx|cubin", refusal: true }
+                        }
+                        if tune_cpu is Option.Some(_) {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--tune-cpu", want: "--tune-cpu cannot combine with --emit=ptx|cubin", refusal: true }
+                        }
+                        if target_features is Option.Some(_) {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--target-features", want: "--target-features cannot combine with --emit=ptx|cubin", refusal: true }
+                        }
+                        if split.values.lookup("--wasm-stack-size") is Option.Some(_) {
+                            fail CliError.BadOperand { verb: verb.clone(), arg: "--wasm-stack-size", want: "--wasm-stack-size cannot combine with --emit=ptx|cubin", refusal: true }
+                        }
                         if has_export_rt || has_dylib || has_cdylib || has_staticlib {
                             fail CliError.BadOperand { verb: verb.clone(), arg: "--emit", want: "--emit=ptx|cubin cannot combine with --export-rt, --dylib, --cdylib or --staticlib", refusal: true }
                         }
@@ -1752,7 +1764,8 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
                 pn
             },
             {
-                let sn = "--symbols[=lines|full] keeps symbols and emits DWARF on ELF/Mach-O: "
+                let sn = "--symbols[=lines|full] keeps symbols and emits DWARF on "
+                sn.push("ELF/Mach-O/wasm32: ")
                 sn.push("full (default for bare --symbols) includes args, locals and struct ")
                 sn.push("fields; lines emits line tables and inlined subroutines only.")
                 sn

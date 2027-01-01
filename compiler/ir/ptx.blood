@@ -154,6 +154,11 @@ pub fn ptx_spec_decode(name: str) -> Option<PtxSpec> {
     if raw.len() < 5u64 { return .None }
     let flags = raw[0]
     if (flags & PTX_FLAG_KNOWN_MASK) != flags { return .None }
+    let sideeffect = (flags & PTX_FLAG_SIDEEFFECT) != 0u8
+    let readonly = (flags & PTX_FLAG_READONLY) != 0u8
+    let pure = (flags & PTX_FLAG_PURE) != 0u8
+    let memory = (flags & PTX_FLAG_MEMORY) != 0u8
+    if (pure && memory) || (pure && readonly) || (readonly && memory) { return .None }
     let infer = (flags & PTX_FLAG_INFER) != 0u8
     let asm_len = ptx_read_u32_le(raw, 1u64)
     if asm_len == 0u64 || asm_len > 16384u64 { return .None }
@@ -164,16 +169,18 @@ pub fn ptx_spec_decode(name: str) -> Option<PtxSpec> {
     if cons_len > max_cons_len { return .None }
     let cons_start = asm_end + 4u64
     if cons_len != raw.len() - cons_start { return .None }
+    for i in 5u64..asm_end { if raw[i] == 0u8 { return .None } }
+    for i in cons_start..raw.len() { if raw[i] == 0u8 { return .None } }
     let asm_text = (try std.text.from_utf8_slice(raw[5u64..asm_end])).ok() ?? return .None
     let constraints = (try std.text.from_utf8_slice(raw[cons_start..])).ok() ?? return .None
     .Some(PtxSpec {
         asm_text,
         constraints,
-        sideeffect: (flags & PTX_FLAG_SIDEEFFECT) != 0u8,
+        sideeffect,
         convergent: (flags & PTX_FLAG_CONVERGENT) != 0u8,
-        readonly: (flags & PTX_FLAG_READONLY) != 0u8,
-        pure: (flags & PTX_FLAG_PURE) != 0u8,
-        memory: (flags & PTX_FLAG_MEMORY) != 0u8,
+        readonly,
+        pure,
+        memory,
         infer,
     })
 }
@@ -287,7 +294,7 @@ pub fn ptx_rewrite_named_operands(asm_text: str, num_outputs: u64, param_names: 
 }
 
 pub fn ptx_wrap_multiline(asm_text: str) -> str {
-    if asm_text.starts_with("__blood_") { return asm_text.clone() }
+    if asm_text == PTX_SMEM_BASE_SENTINEL { return asm_text.clone() }
     if asm_text.contains("\n") && !asm_text.trim().starts_with("{") {
         return "{\n$asm_text\n}"
     }
@@ -309,24 +316,24 @@ pub fn ptx_reg_char(r: PtxReg) -> str {
 @derive(Eq, Copy)
 priv enum PtxOperandDir { Output, Input }
 
-priv fn ptx_constraint_reg(b: u8, dir: PtxOperandDir, allow_byte: bool) -> Option<PtxReg> {
+/// Whether the GPU-builtin-only `b` (8-bit) PTX constraint is permitted.
+@derive(Eq, Copy)
+pub enum PtxByteConstraint { Forbid, Allow }
+
+priv fn ptx_constraint_reg(b: u8, dir: PtxOperandDir, allow_byte: PtxByteConstraint) -> Option<PtxReg> {
     match b {
         'r' => .Some(.R)
         'l' => .Some(.L)
         'f' => .Some(.F)
         'd' => .Some(.D)
         'h' => .Some(.H)
-        'b' => if allow_byte { .Some(.B) } else { .None }
+        'b' => if allow_byte is .Allow { .Some(.B) } else { .None }
         'n' => if dir is .Input { .Some(.Imm) } else { .None }
         _ => .None
     }
 }
 
-pub fn parse_ptx_constraints(text: str) -> Result<PtxConstraints, PtxSpecError> {
-    parse_ptx_constraints_allow_byte(text, false)
-}
-
-pub fn parse_ptx_constraints_allow_byte(text: str, allow_byte: bool) -> Result<PtxConstraints, PtxSpecError> {
+pub fn parse_ptx_constraints(text: str, allow_byte: PtxByteConstraint = .Forbid) -> Result<PtxConstraints, PtxSpecError> {
     let outputs: Vec<PtxReg> = Vec.new()
     let inputs: Vec<PtxReg> = Vec.new()
     let clobber_memory = false
@@ -457,5 +464,5 @@ pub fn ptx_or_gpu_spec_decode(name: str) -> Option<PtxSpec> {
 }
 
 pub fn ptx_kernel_sym_ok(sym: str) -> bool {
-    sym.len() <= 255u64 && ptx_ident_ok(sym)
+    sym.len() <= 255u64 && !sym.starts_with("__blood_") && ptx_ident_ok(sym)
 }

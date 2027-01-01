@@ -56,8 +56,11 @@ priv fn push_ptx_asm_call(
 ) {
     e.out.push(prefix)
     if ret_ty.len() != 0u64 { e.out.push(ret_ty); e.out.push(" ") }
+    // LLVM -O3 can DCE an unused-return convergent inline asm without sideeffect; keep
+    // sideeffect and memory(none)/memory(read) mutually exclusive.
+    let sideeffect = sp.sideeffect || sp.convergent
     e.out.push("asm ")
-    if sp.sideeffect { e.out.push("sideeffect ") }
+    if sideeffect { e.out.push("sideeffect ") }
     e.out.push("\"")
     push_llvm_str_bytes(mut e.out, sp.asm_text)
     e.out.push("\", \"")
@@ -66,9 +69,9 @@ priv fn push_ptx_asm_call(
     e.out.push(ops)
     e.out.push(")")
     if sp.convergent { e.out.push(" convergent") }
-    if sp.pure && !sp.sideeffect {
+    if sp.pure && !sideeffect {
         e.out.push(" memory(none)")
-    } else if sp.readonly && !sp.sideeffect {
+    } else if sp.readonly && !sideeffect {
         e.out.push(" memory(read)")
     }
     push_inst_end(mut e.out, fe)
@@ -397,12 +400,16 @@ pub fn emit_ptx_op(
 ) fails { BodyGap } {
     let sp = ptx_or_gpu_spec_decode(spec) ?? fail BodyGap { reason: "invalid PTX specification" }
     if sp.infer { fail BodyGap { reason: "inferred PTX specifications are not supported by LLVM emission" } }
-    let pc = match parse_ptx_constraints_allow_byte(sp.constraints, sp.asm_text.starts_with("__blood_gpu_")) {
+    let is_builtin = is_gpu_builtin_intrinsic(spec)
+    if !is_builtin && sp.asm_text.starts_with("__blood_gpu_") {
+        fail BodyGap { reason: "PTX assembly names a reserved GPU builtin sentinel" }
+    }
+    let pc = match parse_ptx_constraints(sp.constraints, if is_builtin { .Allow } else { .Forbid }) {
         .Ok(value) => value,
         .Err(_) => fail BodyGap { reason: "invalid PTX constraints" },
     }
 
-    if sp.asm_text == PTX_SMEM_BASE_SENTINEL || sp.asm_text == "__blood_gpu_smem_base" {
+    if sp.asm_text == PTX_SMEM_BASE_SENTINEL || (is_builtin && sp.asm_text == "__blood_gpu_smem_base") {
         let d = ptx_builtin_dst(dst)?
         ptx_builtin_arity(pc, args, 1u64, 0u64)?
         if !(pc.outputs[0] is PtxReg.R) {
@@ -421,7 +428,7 @@ pub fn emit_ptx_op(
         fail BodyGap { reason: "PTX input count mismatch" }
     }
 
-    if sp.asm_text.starts_with("__blood_gpu_") {
+    if is_builtin {
         if imm_mask != 0u64 { fail BodyGap { reason: "GPU builtins do not accept immediate operands" } }
         let name = sp.asm_text["__blood_gpu_".len()..].clone()
         if gpu_builtin_ptx_spec("gpu_$name") is .None {
@@ -484,6 +491,7 @@ pub fn emit_ptx_op(
     }
 
     if pc.outputs.len() == 0u64 {
+        if dst is .Some(_) { fail BodyGap { reason: "zero-output PTX must not have a destination" } }
         push_ptx_asm_call(mut e, fe, sp, ops, "  call void ", "")
         return
     }
@@ -499,6 +507,9 @@ pub fn emit_ptx_op(
         return
     }
 
+    if dty.to_u64() >= m.types.len() {
+        fail BodyGap { reason: "PTX output type index out of range" }
+    }
     let items = match m.types[dty.to_u64()] {
         BirTypeNode.Tuple { items } => items,
         _ => fail BodyGap { reason: "multi-output PTX destination is not a tuple" },

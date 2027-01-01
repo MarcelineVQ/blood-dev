@@ -660,13 +660,47 @@ priv fn put_test_meta(meta: Option<blood.TestMeta>, mut o: Out) fails { blood.Un
     }
 }
 
-/// PTX source strings prefer untagged raw strings when single-line and quote-free, and otherwise
-/// keep dollars literal while retaining the ordinary string escapes.
+/// PTX source strings prefer untagged raw strings when single-line, quote-free, and free of
+/// non-tab control bytes. Otherwise they emit only the five escapes `item_ptx_raw_literal`
+/// accepts (keeping `$` literal), falling back to a hashed raw string for other control bytes.
 priv fn quoted_ptx(s: str) -> str {
-    if !s.contains("\"") && !s.contains("\n") && !s.contains("\r") {
+    let has_quote = false
+    let has_nl = false
+    let has_other_ctrl = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { has_quote = true }
+        else if b == '\n' || b == '\r' { has_nl = true }
+        else if (b < 32u8 && b != '\t') || b == 127u8 { has_other_ctrl = true }
+    }
+    if !has_quote && !has_nl && !has_other_ctrl {
         return "r\"$s\""
     }
-    quoted_item(s).replace("$$$$", "$$")
+    if !has_other_ctrl {
+        let out: str = "\""
+        let start: u64 = 0u64
+        for i in 0..s.len() {
+            let esc = match s.byte(i) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                _ => "",
+            }
+            if esc.len() != 0u64 {
+                out.push(s[start..i])
+                out.push(esc)
+                start = i + 1u64
+            }
+        }
+        out.push(s[start..])
+        out.push("\"")
+        return out
+    }
+    let hashes: str = "#"
+    while s.contains("\"$hashes") { hashes.push("#") }
+    "r$hashes\"$s\"$hashes"
 }
 
 priv fn attr_arg_push(mut args: str, word: str) {

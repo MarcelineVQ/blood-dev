@@ -195,7 +195,11 @@ priv fn sn_ptx_gpu_wrapper(deps: blood.Sigs, types: blood.Types, ty: blood.TyId,
     let blood.TyNode.Named { slot, args } = types.nodes[i] else { return false }
     if args.len() != 1 { return false }
     let .Some(row) = blood.row_at(deps, slot) else { return false }
-    let sig = deps.sig_view(row.to_u64())
+    let r = row.to_u64()
+    let want_name = if origin == blood.STD_NVPTX_PTR_ORIGIN { "std.nvptx.Ptr" } else { "std.nvptx.Smem" }
+    // Contract-stage intrinsic checks populate `deps.names` only for platform-trusted bindings.
+    if r >= deps.names.len() || deps.names[r] != want_name { return false }
+    let sig = deps.sig_view(r)
     let blood.SigNode.Struct { origin: found, fields, ownership, repr, .. } = sig.node else { return false }
     if found != origin || ownership.is_linear() || !(repr is blood.StructRepr.Transparent) || fields.len() != 1 { return false }
     let fi = blood.Ordinal.index(fields[0].ty)
@@ -223,7 +227,8 @@ priv fn sn_ptx_intrinsic_types(op: str, params: Vec<blood.SigParam>, ret: blood.
     if spec.infer {
         fail sn_intrinsic_refusal(body, "internal error: unresolved inferred @ptx constraints")
     }
-    let pc = match compiler.parse_ptx_constraints_allow_byte(spec.constraints, compiler.is_gpu_builtin_intrinsic(op)) {
+    let bytes: compiler.PtxByteConstraint = if compiler.is_gpu_builtin_intrinsic(op) { .Allow } else { .Forbid }
+    let pc = match compiler.parse_ptx_constraints(spec.constraints, bytes) {
         .Ok(value) => value,
         .Err(err) => fail sn_intrinsic_refusal(body, "invalid @ptx constraints: ${err.message}"),
     }
@@ -353,12 +358,15 @@ priv fn sn_ptx_finalize_intrinsic(intrinsic: Option<str>, params: Vec<blood.SigP
     {
         fail sn_intrinsic_refusal(body, "@ptx shared-memory base sentinel requires exactly one u32 output and no inputs or memory clobber")
     }
-    if !spec.asm_text.starts_with("__blood_") {
+    if spec.asm_text != compiler.PTX_SMEM_BASE_SENTINEL {
         spec.asm_text = match compiler.ptx_rewrite_named_operands(spec.asm_text, outputs.len(), param_names.view_of()) {
             .Ok(text) => text,
             .Err(err) => fail sn_intrinsic_refusal(body, err.message),
         }
         spec.asm_text = compiler.ptx_wrap_multiline(spec.asm_text)
+        if spec.asm_text.len() > 16384u64 {
+            fail sn_intrinsic_refusal(body, "@ptx assembly exceeds 16384 bytes after operand rewriting")
+        }
     }
     spec.constraints = sn_ptx_constraints(outputs, inputs, spec.memory)
     spec.infer = false

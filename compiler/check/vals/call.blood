@@ -272,10 +272,14 @@ pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: 
         let Option.Some(spec) = compiler.ptx_or_gpu_spec_decode(op) else {
             fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "invalid encoded @ptx intrinsic specification" }])
         }
+        if compiler.is_ptx_intrinsic_name(op) && spec.asm_text.starts_with("__blood_gpu_") {
+            fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "@ptx assembly names a reserved GPU builtin sentinel" }])
+        }
         if spec.infer {
             fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "unresolved inferred @ptx constraints" }])
         }
-        let pc = match compiler.parse_ptx_constraints_allow_byte(spec.constraints, spec.asm_text.starts_with("__blood_gpu_")) {
+        let bytes: compiler.PtxByteConstraint = if compiler.is_gpu_builtin_intrinsic(op) { .Allow } else { .Forbid }
+        let pc = match compiler.parse_ptx_constraints(spec.constraints, bytes) {
             .Ok(parsed) => parsed
             .Err(why) => fail reject(at, .InvalidIntrinsicSignature, [.Word { text: "invalid @ptx constraints: ${why.message}" }])
         }
@@ -303,7 +307,7 @@ pub fn v_intrinsic(env: Env, mut s: State, op: str, args: Vec<CArg>, type_args: 
             passed.push(a)
         }
         let Option.Some(pending) = v_intrinsic_operands(env, mut s, row, passed)? else { return v_dead(mut s, ty, origin) }
-        return v_intrinsic_emit(mut s, row, pending, type_args, ty, origin, .None, op.clone())?
+        return v_intrinsic_emit(mut s, row, pending, type_args, ty, origin, .None, op)?
     }
     v_check_intrinsic_view(env, mut s, row, args, ty)?
     v_intrinsic_args(env, mut s, row, args, type_args, ty, origin)?
