@@ -755,15 +755,6 @@ pub fn front_run_sig<R: blood_core.Reads + FrontReads>(mut ctx: R, product: bloo
     front_run_sig_mode(mut ctx, product, .Enforce)?
 }
 
-/// Whether a package may declare `@ptx` or GPU builtin intrinsics: platform realm or a local,
-/// non-external package declaring `ffi: Ffi { gpu: true }`.
-priv fn qt_pkg_allows_gpu(meta: Option<blood.PkgMeta>) -> bool {
-    match meta {
-        .Some(pkg) => !(pkg.trust is blood.PackageTrust.User) || (pkg.allow_ffi && pkg.allow_gpu && !pkg.is_external),
-        .None => false,
-    }
-}
-
 /// Unrefused `.Defer` outputs are never accepted; `solve_rounds` runs `VerifyContracts` first.
 priv fn front_run_sig_mode<R: blood_core.Reads + FrontReads>(
     mut ctx: R, product: blood_core.Product, attr_owners: blood.check.AttrOwnerCheck,
@@ -802,7 +793,8 @@ priv fn front_run_sig_mode<R: blood_core.Reads + FrontReads>(
         blood.Unsupported { .. } => fail blood_core.ReadFault.Inconsistent
     }
     if def.kind is .Fn { func } && func.intrinsic is .Some(op) && compiler.is_ptx_or_gpu_intrinsic(op) {
-        if !qt_pkg_allows_gpu(qt_pkg_meta(mut ctx, member_name.pkg)?) {
+        let allows_gpu = qt_pkg_meta(mut ctx, member_name.pkg)? is .Some(pkg) && pkg.allows_gpu()
+        if !allows_gpu {
             let who = display_name(member_name)
             let diag = blood.Diag {
                 site: blood.Site.Whole,

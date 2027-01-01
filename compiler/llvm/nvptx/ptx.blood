@@ -118,6 +118,13 @@ priv fn ptx_sreg_range(name: str, max_threads: u32) -> (u32, u32) {
     (1u32, 65536u32)
 }
 
+priv fn ptx_declare_intrinsic(mut fe: FnEmitter, name: str, decl: str) {
+    let key = "@$name"
+    if !trap_has_site_key(mut fe.traps, key) {
+        trap_push_site(mut fe.traps, c_decl(name, decl))
+    }
+}
+
 priv fn ptx_push_sreg(
     mut e: Emit,
     mut fe: FnEmitter,
@@ -127,6 +134,7 @@ priv fn ptx_push_sreg(
     let (lo, hi) = ptx_sreg_range(name, fe.nvptx_max_threads)
     let range = md_range_i32(mut e.md, lo, hi)
     let intrinsic = ptx_sreg_intrinsic(name)
+    ptx_declare_intrinsic(mut fe, intrinsic, "declare i32 @$intrinsic() nounwind memory(none)")
     inst_push(mut e.out, fe, "  $ssa = call i32 @$intrinsic(), !range !$range")
 }
 
@@ -332,12 +340,14 @@ priv fn ptx_emit_gpu_direct(
     }
     if name == "sync_threads" {
         ptx_builtin_arity(pc, args, 0u64, 0u64)?
+        ptx_declare_intrinsic(mut fe, "llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0() convergent nounwind")
         inst_push(mut e.out, fe, "  call void @llvm.nvvm.barrier0() convergent nounwind")
         return true
     }
     if name == "sync_warp" {
         ptx_builtin_arity(pc, args, 0u64, 1u64)?
         ptx_check_value_ty(m, c, args[0], "i32")?
+        ptx_declare_intrinsic(mut fe, "llvm.nvvm.bar.warp.sync", "declare void @llvm.nvvm.bar.warp.sync(i32) convergent nounwind")
         inst_push(mut e.out, fe, "  call void @llvm.nvvm.bar.warp.sync(i32 ${reg_ssa(fe, args[0])}) convergent nounwind")
         return true
     }
@@ -346,6 +356,7 @@ priv fn ptx_emit_gpu_direct(
         let d = ptx_builtin_dst(dst)?
         ptx_check_value_ty(m, c, d, "float")?
         for arg in args { ptx_check_value_ty(m, c, arg, "float")? }
+        ptx_declare_intrinsic(mut fe, "llvm.fma.f32", "declare float @llvm.fma.f32(float, float, float) nounwind readnone")
         inst_push(mut e.out, fe, "  ${reg_ssa(fe, d)} = call float @llvm.fma.f32(float ${reg_ssa(fe, args[0])}, float ${reg_ssa(fe, args[1])}, float ${reg_ssa(fe, args[2])}) nounwind")
         return true
     }

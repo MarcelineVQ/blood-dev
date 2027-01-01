@@ -159,11 +159,6 @@ priv fn nvptx_push_fn_def(mut out: str, d: IrFnDef) {
     out.push(d.body)
 }
 
-priv fn nvptx_count_needle(text: str, needle: str) -> u64 {
-    let n = text.split(needle).len()
-    if n == 0u64 { 0u64 } else { n - 1u64 }
-}
-
 priv fn nvptx_reachable_traps(m: BirModule, fn_traps: [u64], root: u64) -> u64 {
     let seen: Vec<bool> = Vec.filled(m.functions.len(), false)
     let q: Vec<u64> = [root]
@@ -189,55 +184,35 @@ priv fn nvptx_reachable_traps(m: BirModule, fn_traps: [u64], root: u64) -> u64 {
     total
 }
 
-priv fn nvptx_ir_ident_byte(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-        || b == '_' || b == '.' || b == '$' || b == '-'
-}
-
-/// Collect every LLVM global token (`@name` or `@"..."`) in `text`, skipping quoted string
-/// literals (such as inline PTX assembly and debug metadata) and `;` line comments.
-priv fn nvptx_collect_global_refs(text: str) -> (Set<str>, Vec<str>) {
-    let out: Set<str> = Set.new()
-    let order: Vec<str> = Vec.new()
-    let n = text.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = text.byte(i)
-        if b == ';' {
-            while i < n && text.byte(i) != '\n' { i += 1u64 }
-            continue
-        }
-        if b == '"' {
-            i += 1u64
-            while i < n && text.byte(i) != '"' {
-                if text.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
-            }
-            if i < n { i += 1u64 }
-            continue
-        }
-        if b == '@' && i + 1u64 < n {
-            let start = i
-            if text.byte(i + 1u64) == '"' {
-                i += 2u64
-                while i < n && text.byte(i) != '"' {
-                    if text.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
-                }
-                if i < n { i += 1u64 }
-                let tok = text[start..i].clone()
-                if out.insert(tok.clone()) { order.push(tok) }
-                continue
-            }
-            if nvptx_ir_ident_byte(text.byte(i + 1u64)) {
-                i += 1u64
-                while i < n && nvptx_ir_ident_byte(text.byte(i)) { i += 1u64 }
-                let tok = text[start..i].clone()
-                if out.insert(tok.clone()) { order.push(tok) }
-                continue
-            }
-        }
-        i += 1u64
+/// Validate structured `UnitRefs` collected across all reachable NVPTX functions and return the
+/// set of non-inlined constant `def` ids whose globals must be emitted.
+priv fn nvptx_admit_unit_refs(
+    m: BirModule,
+    memo: EmitMemo,
+    refs: UnitRefs,
+    body_sym_set: Set<str>,
+) -> Set<u32> fails { BodyGap } {
+    if refs.slices.len() > 0u64 || refs.closures.len() > 0u64
+        || refs.cb_targets.len() > 0u64 || refs.cb_encs.len() > 0u64 || refs.cb_list.len() > 0u64
+        || refs.objc_blocks.len() > 0u64 || refs.fail_exits.len() > 0u64
+        || refs.objc_sels.len() > 0u64 || refs.objc_classes.len() > 0u64
+    {
+        fail BodyGap { reason: "NVPTX emission referenced host-only closure, callback, slice-drop, or failure glue" }
     }
-    (out, order)
+    for callee in refs.callees {
+        let sym = memo_fn_symbol(m, memo, callee)?
+        if !body_sym_set.contains(sym) {
+            fail BodyGap { reason: "NVPTX call targets unemitted function '$sym'" }
+        }
+    }
+    let const_needed: Set<u32> = Set.new()
+    for def in refs.consts {
+        if nvptx_const_row(m, def) is Option.None {
+            fail BodyGap { reason: "NVPTX constant reference has no definition" }
+        }
+        let _ = const_needed.insert(def)
+    }
+    const_needed
 }
 
 /// Allowlist of portable and NVVM LLVM intrinsic names (without leading `@`).
@@ -250,12 +225,13 @@ priv fn nvptx_intrinsic_allowed(name: str) -> bool {
     {
         return true
     }
-    let prefixes: [str; 38] = [
+    let prefixes: [str; 40] = [
         "llvm.nvvm.",
         "llvm.sadd.with.overflow.", "llvm.uadd.with.overflow.",
         "llvm.ssub.with.overflow.", "llvm.usub.with.overflow.",
         "llvm.smul.with.overflow.", "llvm.umul.with.overflow.",
         "llvm.sadd.sat.", "llvm.uadd.sat.", "llvm.ssub.sat.", "llvm.usub.sat.",
+        "llvm.fptosi.sat.", "llvm.fptoui.sat.",
         "llvm.ctlz.", "llvm.cttz.", "llvm.ctpop.",
         "llvm.bswap.", "llvm.bitreverse.", "llvm.fshl.", "llvm.fshr.",
         "llvm.smin.", "llvm.smax.", "llvm.umin.", "llvm.umax.", "llvm.abs.",
@@ -295,32 +271,9 @@ priv fn nvptx_admit_emit_row(
         fail BodyGap { reason: "NVPTX emission rejected unsupported declaration '$full'" }
     }
     if bare == "llvm.trap" {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", "declare void @llvm.trap() noreturn nounwind\n")
+        nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", DECL_TRAP)
     } else {
         nvptx_push_decl(mut decls, mut decl_names, bare, row.text)
-    }
-}
-
-priv fn nvptx_push_gpu_decls(mut out: str, mut names: Set<str>, used: Set<str>) {
-    for family in ["tid", "ntid", "ctaid", "nctaid"] {
-        for axis in ["x", "y", "z"] {
-            let name = "llvm.nvvm.read.ptx.sreg.$family.$axis"
-            if used.contains("@$name") {
-                nvptx_push_decl(mut out, mut names, name, "declare i32 @$name() nounwind memory(none)\n")
-            }
-        }
-    }
-    if used.contains("@llvm.nvvm.read.ptx.sreg.laneid") {
-        nvptx_push_decl(mut out, mut names, "llvm.nvvm.read.ptx.sreg.laneid", "declare i32 @llvm.nvvm.read.ptx.sreg.laneid() nounwind memory(none)\n")
-    }
-    if used.contains("@llvm.nvvm.barrier0") {
-        nvptx_push_decl(mut out, mut names, "llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0() convergent nounwind\n")
-    }
-    if used.contains("@llvm.nvvm.bar.warp.sync") {
-        nvptx_push_decl(mut out, mut names, "llvm.nvvm.bar.warp.sync", "declare void @llvm.nvvm.bar.warp.sync(i32) convergent nounwind\n")
-    }
-    if used.contains("@llvm.fma.f32") {
-        nvptx_push_decl(mut out, mut names, "llvm.fma.f32", "declare float @llvm.fma.f32(float, float, float) nounwind memory(none)\n")
     }
 }
 
@@ -390,7 +343,6 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
 
     // Breadth-first discovery keeps function and constant emission in module discovery order.
     let fn_seen: Vec<bool> = Vec.filled(m.functions.len(), false)
-    let const_seen: Vec<bool> = Vec.filled(m.consts.len(), false)
     let reachable: Vec<u64> = Vec.new()
     let queue: Vec<u64> = Vec.new()
     for root in roots {
@@ -423,10 +375,9 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
                         }
                     }
                     BirOp.LoadConstDef { def_hash, .. } => {
-                        let ci = nvptx_const_row(m, def_hash) ?? fail BodyGap {
-                            reason: "NVPTX constant reference has no definition",
+                        if nvptx_const_row(m, def_hash) is Option.None {
+                            fail BodyGap { reason: "NVPTX constant reference has no definition" }
                         }
-                        const_seen[ci] = true
                     }
                     _ => ()
                 }
@@ -459,6 +410,8 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
     let body_rets: Vec<str> = Vec.with_capacity(reachable.len())
     let body_abis: Vec<FnAbi> = Vec.with_capacity(reachable.len())
     let fn_traps: Vec<u64> = Vec.filled(m.functions.len(), 0u64)
+    let trap_count: u64 = 0u64
+    let refs = empty_unit_refs()
     let uses_dyn_smem = false
     for ri in 0..reachable.len() {
         let fi = reachable[ri]
@@ -469,7 +422,6 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
             collect_op_decls_isa(m, LlvmTarget.Nvptx64, SimdIsa.Generic, false, TargetCpuAttrs {}, ops[oi], mut e.memo, mut op_decls)?
         }
         let strings = static_strings()
-        let refs = empty_unit_refs()
         scan_unit_ops(m, mut e.memo, f, ops, mut strings, mut refs)?
         if strings.texts.len() > 0u64 {
             fail BodyGap { reason: "NVPTX does not support string constants" }
@@ -502,21 +454,28 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         if run.ctx.strings.texts.len() > 0u64 {
             fail BodyGap { reason: "NVPTX does not support string constants" }
         }
-        if e.glue.len() > 0u64 {
+        if e.glue.len() > 0u64 || e.glue_ops.len() > 0u64 {
             fail BodyGap { reason: "NVPTX emission produced retain/drop/runtime glue" }
         }
         if e.traps.allocs.len() > 0u64 {
-            fail BodyGap { reason: "NVPTX emission produced host allocation site metadata" }
+            fail BodyGap { reason: "NVPTX emission produced unsupported helper or allocation-site rows" }
+        }
+        if e.traps.trap_interns > 0u64 {
+            fail BodyGap { reason: "NVPTX emission recorded a host trap site" }
         }
         if run.state.tls_refs.len() > 0u64 {
             fail BodyGap { reason: "NVPTX emission referenced thread-local state" }
+        }
+        if run.state.stack_caps.len() > 0u64 {
+            fail BodyGap { reason: "NVPTX emission allocated owning stack-closure captures" }
         }
         if run.state.uses_dyn_smem { uses_dyn_smem = true }
         let _ = body_sym_set.insert(d.sym.clone())
         body_syms.push(d.sym.clone())
         body_rets.push(d.ret.clone())
         body_abis.push(abi)
-        fn_traps[fi] = nvptx_count_needle(d.body, "call void @llvm.trap()")
+        fn_traps[fi] = run.state.trap_count
+        trap_count += run.state.trap_count
         nvptx_push_fn_def(mut functions_ir, d)
     }
 
@@ -679,16 +638,14 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         }
     }
 
-    let (used_globals, used_global_order) = nvptx_collect_global_refs(functions_ir)
+    let const_needed = nvptx_admit_unit_refs(m, e.memo, refs, body_sym_set)?
     let const_globals: str = ""
-    let const_sym_set: Set<str> = Set.new()
     let cg = ConstGlobals { rows: Vec.new(), next: 0u64 }
     let cstrings = static_strings()
     for ci in 0..m.consts.len() {
-        if !const_seen[ci] { continue }
         let c = m.consts[ci]
+        if !const_needed.contains(c.def) { continue }
         let sym = memo_const_symbol(m, e.memo, c.def)?
-        if !used_globals.contains(sym) { continue }
         let val_id: Option<u32> = match c.baked {
             Option.Some(BirConstValue.Value { value }) => Option.Some(value),
             Option.Some(BirConstValue.Trap { .. }) => fail BodyGap { reason: "reachable NVPTX constant trapped during evaluation" },
@@ -718,61 +675,33 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         const_globals.push(", align ")
         const_globals.push_u64(if sa.align == 0u64 { 1u64 } else { sa.align })
         const_globals.push("\n")
-        let _ = const_sym_set.insert(sym)
     }
 
-    // Admit only allowlisted portable/NVVM LLVM intrinsic declarations from structured EmitRows.
+    // Admit only allowlisted portable/NVVM LLVM intrinsic declarations from structured EmitRows
+    // (including lifetime, noalias.scope.decl, and NVVM/fma rows recorded in `e.traps.sites`).
     let decls: str = ""
     let decl_names: Set<str> = Set.new()
     for row in op_decls {
         nvptx_admit_emit_row(row, body_sym_set, mut decls, mut decl_names)?
     }
     if e.traps.sites.len() > 0u64 {
+        for row in e.traps.sites {
+            if !(row.kind is RowKind.Declare { .. }) {
+                fail BodyGap { reason: "NVPTX emission rejected non-declaration row '${row.key}'" }
+            }
+        }
         for row in sorted_defs(e.traps.sites) {
             nvptx_admit_emit_row(row, body_sym_set, mut decls, mut decl_names)?
         }
     }
-    if used_globals.contains("@llvm.assume") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.assume", DECL_ASSUME)
-    }
-    if used_globals.contains("@llvm.experimental.noalias.scope.decl") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.experimental.noalias.scope.decl", DECL_NOALIAS_SCOPE_DECL)
-    }
-    if used_globals.contains("@llvm.trap") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", "declare void @llvm.trap() noreturn nounwind\n")
-    }
-    if used_globals.contains("@llvm.memcpy.p0.p0.i64") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.memcpy.p0.p0.i64",
-            "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind\n")
-    }
-    if used_globals.contains("@llvm.memmove.p0.p0.i64") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.memmove.p0.p0.i64",
-            "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg) nounwind\n")
-    }
-    if used_globals.contains("@llvm.memset.p0.i64") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.memset.p0.i64",
-            "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nounwind\n")
-    }
-    if used_globals.contains("@llvm.lifetime.start.p0") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.lifetime.start.p0",
-            "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n")
-    }
-    if used_globals.contains("@llvm.lifetime.end.p0") {
-        nvptx_push_decl(mut decls, mut decl_names, "llvm.lifetime.end.p0",
-            "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n")
-    }
-    nvptx_push_gpu_decls(mut decls, mut decl_names, used_globals)
-
-    // Verify every unquoted global reference in emitted function bodies is explicitly admitted.
-    for sym in used_global_order {
-        let bare = if sym.starts_with("@") { sym[1..].clone() } else { sym.clone() }
-        let ok = body_sym_set.contains(sym)
-            || const_sym_set.contains(sym)
-            || decl_names.contains(bare)
-            || (uses_dyn_smem && sym == "@__blood_dyn_smem")
-        if !ok {
-            fail BodyGap { reason: "unallowlisted global symbol '$sym' survived NVPTX emission" }
-        }
+    // Base portable LLVM intrinsics shared with `llvm_unit/decls.blood` and `freestanding.blood`;
+    // body helpers emit calls to these directly without pushing per-site `EmitRow`s.
+    nvptx_push_decl(mut decls, mut decl_names, "llvm.assume", DECL_ASSUME)
+    nvptx_push_decl(mut decls, mut decl_names, "llvm.memcpy.p0.p0.i64", DECL_MEMCPY)
+    nvptx_push_decl(mut decls, mut decl_names, "llvm.memmove.p0.p0.i64", DECL_MEMMOVE)
+    nvptx_push_decl(mut decls, mut decl_names, "llvm.memset.p0.i64", DECL_MEMSET)
+    if trap_count > 0u64 {
+        nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", DECL_TRAP)
     }
 
     let ir: str = "source_filename = \"blood_nvptx\"\n"
@@ -796,7 +725,6 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
     ir.push(COLD_PROF_ELSE_ROW)
     for node in metadata_rows(e.md) { ir.push(node.text) }
 
-    let trap_count = nvptx_count_needle(functions_ir, "call void @llvm.trap()")
     for root in roots {
         if m.functions[root].function.kernel is Option.Some(k) && k.max_traps is Option.Some(limit) {
             let k_traps = nvptx_reachable_traps(m, fn_traps.view_of(), root)

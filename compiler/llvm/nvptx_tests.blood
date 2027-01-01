@@ -634,11 +634,74 @@ test "NVPTX structural checks allow keyword names in symbols, PTX text, and path
     assert emitted.ir.contains("define ptx_kernel void @personality()")
     assert !emitted.ir.contains("@__blood_dyn_smem")
 
-    // Token scanner extracts every unquoted @global even beside @__blood_dyn_smem.
-    let (refs, _) = nvptx_collect_global_refs("  call void @__blood_bad(ptr @__blood_dyn_smem) ; @ignored\n  \"@quoted \\\"@still_in\\\" \\\\\"@after @\"q.sym\"\n")
-    assert refs.contains("@__blood_bad") && refs.contains("@__blood_dyn_smem")
-    assert refs.contains("@after") && refs.contains("@\"q.sym\"")
-    assert !refs.contains("@ignored") && !refs.contains("@quoted") && !refs.contains("@still_in")
+    // Quoted inline PTX mentioning `call void @llvm.trap()` does not count as a trap or declare it.
+    let ctrap_spec = nvptx_spec("// call void @llvm.trap()", "")
+    let ctf = nvptx_body_kernel(0, "commented_trap", [0], [
+        ir_probe_inst(.Ptx { dst: .None, args: [], spec: ctrap_spec, imm_mask: 0, imms: [] }),
+        ir_probe_const(0, .Unit),
+    ], 0)
+    ctf.kernel = .Some(BirKernel { sym: "commented_trap", max_traps: .Some(0u32) })
+    let ct_out = nvptx_emit(nvptx_module([.Unit], [ctf]))?
+    assert ct_out.trap_count == 0u64
+    assert !ct_out.ir.contains("declare void @llvm.trap()")
+
+    // Structured EmitRow admission rejects non-declaration rows and host/unknown declarations,
+    // and reuses DECL_TRAP for llvm.trap.
+    let bodies: Set<str> = Set.new()
+    let decls: str = ""
+    let names: Set<str> = Set.new()
+    assert (try nvptx_admit_emit_row(global_row("@.stpl_x", "@.stpl_x = internal constant i8 0", true), bodies, mut decls, mut names)) is .Err(_)
+    assert (try nvptx_admit_emit_row(c_decl("__blood_bad", "declare void @__blood_bad()"), bodies, mut decls, mut names)) is .Err(_)
+    nvptx_admit_emit_row(c_decl("llvm.trap", DECL_TRAP), bodies, mut decls, mut names)?
+    assert decls.contains(DECL_TRAP)
+
+    // Structured UnitRefs admission rejects host-only glue refs and unemitted callees.
+    let um = nvptx_module([.Unit], [nvptx_kernel_fn(0, "u_k")])
+    let umemo = emit_memo_at(um, PtrWidth.B64)
+    let bad_fail = empty_unit_refs()
+    bad_fail.fail_exits.push(0u32)
+    assert (try nvptx_admit_unit_refs(um, umemo, bad_fail, bodies)) is .Err(_)
+    let bad_callee = empty_unit_refs()
+    bad_callee.callees.push(0u32)
+    assert (try nvptx_admit_unit_refs(um, umemo, bad_callee, bodies)) is .Err(_)
+}
+
+test "NVPTX admits saturating float-to-int casts and emits NVVM decls from EmitRows" {
+    let f_scalars: [BirScalar; 2] = [.F32, .F64]
+    let i_scalars: [BirScalar; 8] = [.I8, .I16, .I32, .I64, .U8, .U16, .U32, .U64]
+    for fs in f_scalars {
+        for isc in i_scalars {
+            let signed = is_signed_int(isc)
+            let kind = if signed { BirCastKind.FloatToIntSatSigned } else { BirCastKind.FloatToIntSatUnsigned }
+            let stem = if signed { "fptosi" } else { "fptoui" }
+            let f = nvptx_body_kernel(0, "sat_k", [1, 2, 0], [
+                ir_probe_const(0, .Scalar { scalar: fs, bits: 0 }),
+                ir_probe_inst(.Cast { dst: 1, src: 0, src_ty: 1, dst_ty: 2, kind }),
+                ir_probe_const(2, .Unit),
+            ], 2)
+            let out = nvptx_emit(nvptx_module([.Unit, ty_scalar(fs), ty_scalar(isc)], [f]))?
+            let want = "@llvm.$stem.sat.${llvm_scalar(isc)}.${scalar_spelling(fs)}"
+            assert out.ir.contains("declare ${llvm_scalar(isc)} $want(")
+            assert out.ir.contains("call ${llvm_scalar(isc)} $want(")
+            assert out.trap_count == 0u64
+        }
+    }
+
+    let gf = nvptx_body_kernel(0, "gpu_decls_k", [1, 2, 2, 0], [
+        ir_probe_inst(.Ptx { dst: .Some(0), args: [], spec: "gpu_tid_x", imm_mask: 0, imms: [] }),
+        ir_probe_inst(.Ptx { dst: .None, args: [], spec: "gpu_sync_threads", imm_mask: 0, imms: [] }),
+        ir_probe_inst(.Ptx { dst: .None, args: [0], spec: "gpu_sync_warp", imm_mask: 0, imms: [] }),
+        ir_probe_const(1, .Scalar { scalar: .F32, bits: 0 }),
+        ir_probe_inst(.Ptx { dst: .Some(2), args: [1, 1, 1], spec: "gpu_fma_f32", imm_mask: 0, imms: [] }),
+        ir_probe_const(3, .Unit),
+    ], 3)
+    let gout = nvptx_emit(nvptx_module([.Unit, ty_scalar(.U32), ty_scalar(.F32)], [gf]))?
+    assert gout.ir.count("declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()") == 1
+    assert gout.ir.count("declare void @llvm.nvvm.barrier0()") == 1
+    assert gout.ir.count("declare void @llvm.nvvm.bar.warp.sync(i32)") == 1
+    assert gout.ir.count("declare float @llvm.fma.f32(float, float, float)") == 1
+    assert !gout.ir.contains("declare i32 @llvm.nvvm.read.ptx.sreg.tid.y()")
+    assert gout.ir.contains(DECL_MEMCPY) && gout.ir.contains(DECL_MEMMOVE) && gout.ir.contains(DECL_MEMSET)
 }
 
 test "NVPTX rejects baked str LoadConstDef, Interrupt, invalid bounds, arch mismatch, and bad PTX flags" {
