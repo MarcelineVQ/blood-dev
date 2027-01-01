@@ -229,4 +229,28 @@ test "sn_node stores @kernel PTX symbol in trailing Sig.values and hashes it" {
     let bad = nv_fn_sig(.Kernel, .None)
     bad.values = [blood.SigValue.Text { value: "__blood_reserved" }]
     assert sig_kernel_sym(bad) is .None
+    // A trailing SigValue.Text referenced by a parameter default is not a PTX entry symbol.
+    let defaulted = sa.clone()
+    if defaulted.node is blood.SigNode.Fn { params, ret, needs, fails, has_requires, intrinsic, inline, budget, from, export_name, inline_uses, forwards_fails, gpu_role, .. } {
+        defaulted.node = blood.SigNode.Fn {
+            params: params.clone(), ret, needs: needs.clone(), fails: fails.clone(),
+            has_requires, intrinsic: intrinsic.clone(), inline, budget, from: from.clone(),
+            export_name: export_name.clone(), inline_uses: inline_uses.clone(),
+            forwards_fails, gpu_role, defaults: [.Some((defaulted.values.len() - 1).to_u32())],
+        }
+    }
+    assert sig_kernel_sym(defaulted) is .None
+    assert GPU_CUDA_LAUNCH_LABELS.len() == 20
+    assert gpu_launch_row_needed("gpu.cuda.Args.new")
+    assert !gpu_launch_row_needed("gpu.cuda.args_new")
+    assert !gpu_launch_row_needed("~priv:other/a.blood:gpu.cuda.Args.new")
+}
+
+test "call_gpu_guard diagnostic names positional gpu.cuda.Launch instead of named grid/block" {
+    let k_tgt = nv_target(nv_fn_sig(.Kernel, .None))
+    let res = try call_gpu_guard(nv_env(.Host, nv_pkg(.Allowed)), k_tgt, blood.Site.Whole)
+    let .Err(rej) = res else { assert false; return }
+    assert rej.diags.len() == 1
+    let .Word { text } = rej.diags[0].args[0] else { assert false; return }
+    assert text.contains("gpu.cuda.Launch") && !text.contains("grid:")
 }

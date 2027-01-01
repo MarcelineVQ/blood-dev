@@ -1,4 +1,4 @@
-namespace gpu.cuda;
+namespace gpu.cuda
 
 priv fn test_image() -> Vec<u8> {
     let raw: Vec<u8> = Vec.new<u8>();
@@ -61,7 +61,7 @@ impl KernelArg for TestArg {
 }
 
 test "Args pack scalar representations and cap alignment at sixteen bytes" {
-    let a: Args = args_new()
+    let a: Args = Args.new()
         .u32(0x1122_3344u32)
         .u64(0x0102_0304_0506_0708u64)
         .i32(-2i32)
@@ -81,9 +81,10 @@ test "Args pack scalar representations and cap alignment at sixteen bytes" {
 }
 
 test "Args bool f16 and generic Copy values use their NVPTX object representation" {
-    let a: Args = args_with_bool(args_new(), true);
-    let a: Args = args_with_f16(move a, std.f16.from_bits(0x3c00u16));
-    let a: Args = args_with_val<TestArg>(move a, TestArg { x: 7u32, y: 9u64 });
+    let a: Args = Args.new()
+        .bool(true)
+        .f16(std.f16.from_bits(0x3c00u16))
+        .val<TestArg>(TestArg { x: 7u32, y: 9u64 });
     assert a.offsets == [0u64, 2u64, 8u64] && a.sizes == [1u64, 2u64, 16u64];
     assert a.data[0u64] == 1u8 && a.data[1u64] == 0u8;
     assert a.data[2u64] == 0u8 && a.data[3u64] == 0x3cu8;
@@ -134,4 +135,51 @@ test "a stock host has no strong embedded GPU image table" {
     provide { Sys } {
         assert !has_embedded_images();
     }
+}
+
+@derive(Copy)
+@repr(C)
+priv struct ShortArg { priv x: u64 }
+
+impl KernelArg for ShortArg {
+    fn write_arg_bytes(v: Self, mut out: Vec<u8>) {
+        out.push_u32_le(v.x.to_u32());
+    }
+}
+
+test "flat-state layout regions and field offsets do not overlap" {
+    assert ST_MAGIC + 8u64 <= ST_DL;
+    assert ST_DL + 8u64 <= ST_FP;
+    assert ST_FP + FP_COUNT * 8u64 <= ST_DEVICE_COUNT;
+    assert ST_LAST_KERNEL_LEN + 8u64 <= GPU_DEVICE_BASE;
+    assert DEV_UUID + 16u64 <= DEV_BUSY;
+    assert DEV_BUSY + 8u64 <= DEV_CLOSING;
+    assert DEV_CLOSING + 8u64 <= DEV_NAME;
+    assert DEV_NAME + 256u64 <= GPU_DEVICE_STRIDE;
+    assert MOD_HANDLE + 8u64 <= GPU_MODULE_STRIDE;
+    assert FN_PARAM_COUNT + 8u64 <= GPU_FUNCTION_STRIDE;
+    assert GRAPH_NODES + 8u64 <= GPU_GRAPH_STRIDE;
+    assert TR_REGS + 8u64 <= GPU_TRACE_STRIDE;
+    assert GPU_DEVICE_BASE + GPU_MAX_DEVICES * GPU_DEVICE_STRIDE <= GPU_MODULE_BASE;
+    assert GPU_MODULE_BASE + GPU_MAX_MODULES * GPU_MODULE_STRIDE <= GPU_FUNCTION_BASE;
+    assert GPU_FUNCTION_BASE + GPU_MAX_FUNCTIONS * GPU_FUNCTION_STRIDE <= GPU_GRAPH_BASE;
+    assert GPU_GRAPH_BASE + GPU_MAX_GRAPHS * GPU_GRAPH_STRIDE <= GPU_TRACE_BASE;
+    assert GPU_TRACE_BASE + GPU_TRACE_SLOTS * GPU_TRACE_STRIDE <= GPU_NAME_BASE;
+    assert GPU_NAME_BASE + GPU_NAME_BYTES <= GPU_STATE_BYTES;
+}
+
+test "gpu_cstr_bytes, launch config validation, and short KernelArg writes fail closed" {
+    let ok: Vec<u8> = gpu_cstr_bytes("saxpy")?;
+    assert ok.len() == 6u64 && ok[5u64] == 0u8;
+    let with_nul: str = std.text.from_utf8_slice([97u8, 0u8, 98u8])?;
+    assert (try gpu_cstr_bytes(with_nul)) is .Err(Error.InvalidArg { .. });
+
+    assert (try gpu_validate_launch_cfg(Launch {})) is .Ok(_);
+    assert (try gpu_validate_launch_cfg(Launch { smem: 0x7fff_ffffu32 })) is .Ok(_);
+    assert (try gpu_validate_launch_cfg(Launch { smem: 0x8000_0000u32 })) is .Err(Error.InvalidArg { .. });
+    assert (try gpu_validate_launch_cfg(Launch { grid: 0u32 })) is .Err(Error.InvalidArg { .. });
+
+    let short: Args = Args.new().val<ShortArg>(ShortArg { x: 5u64 });
+    assert short.sizes == [4u64] && short.data.len() == 4u64;
+    assert short.sizes[0u64] != std.mem.size_of<ShortArg>();
 }

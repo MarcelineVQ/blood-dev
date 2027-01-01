@@ -1093,7 +1093,10 @@ priv fn qv2_binary_archived(
     if stage_obj is Option.Some(sp) { link_objs.push(sp.clone()) }
     let gpu_pgo = blood.emit.emit_pgo_report_empty()
     if gpu_record.len() != 0 {
-        let gpu_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+        let gpu_fp = knobs.frame_pointer ?? compiler.FramePointer.NonLeaf
+        let gpu_emitter = compiler.unit_emitter_id_frame_pointer(
+            compiler.unit_emitter_id_sanitizer(emitter, sanitizer), gpu_fp,
+        )
         let gpu_cache: Option<str> = if host_cache_access is .ReadWrite {
             eff_host_cache.clone()
         } else {
@@ -1107,7 +1110,7 @@ priv fn qv2_binary_archived(
             host_cache: gpu_cache,
         }
         let (gpu_obj, report) = try {
-            blood.emit.gpu_images_object(gpu_target, gpu_record, gpu_cfg, dir)?
+            blood.emit.gpu_images_object(gpu_target, gpu_record, gpu_cfg, dir, gpu_fp)?
         } catch {
             why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
         }

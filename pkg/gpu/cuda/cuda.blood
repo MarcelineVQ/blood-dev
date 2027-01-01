@@ -3,12 +3,15 @@
 /// Device-only NVPTX intrinsics and `Ptr<T>`/`Smem<T>` live in `std.nvptx`. Process-wide driver
 /// lock and flat state mapping are anchored in `cuda_shim.c` (not `std.rt.RtRoot`), so repeated
 /// opens and launches do not allocate modules, contexts, or function-name caches on the Blood
-/// heap, and Blood code needs no unsafe or raw-pointer capabilities.
-namespace gpu.cuda;
+/// heap. Linking via `allow_ffi: true` treats `cuda_shim.c` and `libcuda.so.1` as trusted native
+/// code executing with full host process privileges.
+namespace gpu.cuda
 
+/// Typed handle to a contiguous CUDA device allocation of `len` elements (`bytes` total).
 @derive(Copy, Eq, Show)
 pub struct Buf<T> { pub ptr: std.nvptx.Ptr<T>, pub len: u64, pub bytes: u64 }
 
+/// Grid, block, shared-memory, cluster, PDL, stream, and device configuration for a kernel launch.
 @derive(Copy, Eq, Show)
 pub struct Launch {
     pub grid: u32 = 1u32,
@@ -24,6 +27,7 @@ pub struct Launch {
     pub device: i32 = 0i32,
 }
 
+/// Errors returned by CUDA Driver API initialization, image lookup, validation, and launches.
 @derive(Eq, Show)
 pub enum Error {
     Unavailable { reason: str },
@@ -33,6 +37,7 @@ pub enum Error {
     InvalidArg { reason: str },
 }
 
+/// Formats `e` as a human-readable diagnostic message.
 pub fn Error.message(e: Error) -> str {
     match e {
         .Unavailable { reason } => "CUDA unavailable: $reason",
@@ -48,18 +53,20 @@ pub fn Error.message(e: Error) -> str {
 }
 
 /// Explicit object-representation encoder for `@repr(C)` struct kernel arguments.
-/// Keeps `pkg/gpu/cuda` free of unsafe capabilities and raw `Copy`-to-bytes intrinsics.
+/// Avoids raw `Copy`-to-bytes intrinsics; callers encode the exact C-ABI bytes explicitly.
 pub trait KernelArg {
     /// Appends the exact `std.mem.size_of<Self>()` little-endian C-ABI bytes of `v` to `out`.
     fn write_arg_bytes(v: Self, mut out: Vec<u8>)
 }
 
 /// Scalar element types supported by `Device.copy_h2d` / `copy_d2h` / `upload` / `download`.
-/// Traits are strictly pure in Blood, so `Elem` encodes and decodes little-endian bytes for a
-/// single `Sys.htod_u8` / `Sys.dtoh_u8` transfer without raw-pointer casts. Copies stage through a
-/// temporary `Vec<u8>` that stays alive until the stream is synchronized.
+/// Sealed so external impls cannot supply mismatched byte lengths to staged transfers. Copies
+/// stage through a temporary `Vec<u8>` kept alive until the stream is synchronized.
+@sealed
 pub trait Elem {
+    /// Appends the little-endian encoding of every element in `src` to `out`.
     fn encode_le(src: [Self], mut out: Vec<u8>)
+    /// Decodes element `index` from a little-endian byte buffer `src`.
     fn decode_at(src: [u8], index: u64) -> Self
 }
 
@@ -128,15 +135,15 @@ impl Elem for f64 {
     fn decode_at(src: [u8], index: u64) -> Self { std.f64.from_bits(std.bytes.load_u64_le(src, index * 8u64)) }
 }
 
+/// Packed, aligned little-endian kernel argument buffer passed to `launch_raw` and `Device.launch`.
 pub struct Args {
     pub data: Vec<u8>,
     pub offsets: Vec<u64>,
     pub sizes: Vec<u64>,
 }
 
-pub fn Args.new() -> Args { args_new() }
-
-pub fn args_new() -> Args {
+/// Returns an empty kernel argument builder.
+pub fn Args.new() -> Args {
     Args { data: Vec.new<u8>(), offsets: Vec.new<u64>(), sizes: Vec.new<u64>() }
 }
 
@@ -151,59 +158,63 @@ priv fn args_offset(len: u64, align: u64) -> u64 {
     if rem == 0u64 { len } else { len + (a - rem) }
 }
 
-priv fn args_bits(move a: Args, bits: u64, size: u64, align: u64) -> Args {
+priv fn args_reserve(mut a: Args, size: u64, align: u64) {
     let off: u64 = args_offset(a.data.len(), align);
-    a.data.resize_u8(off + size, 0u8);
-    for i in 0..size {
-        a.data[off + i] = (bits >> (i * 8u64)).to_u8();
-    }
+    a.data.resize_u8(off, 0u8);
     a.offsets.push(off);
     a.sizes.push(size);
-    a
 }
 
-pub fn args_with_u8(move a: Args, v: u8) -> Args { args_bits(move a, v.to_u64(), 1u64, 1u64) }
-pub fn args_with_i8(move a: Args, v: i8) -> Args { args_bits(move a, v.to_i64().to_u64(), 1u64, 1u64) }
-pub fn args_with_u16(move a: Args, v: u16) -> Args { args_bits(move a, v.to_u64(), 2u64, 2u64) }
-pub fn args_with_i16(move a: Args, v: i16) -> Args { args_bits(move a, v.to_i64().to_u64(), 2u64, 2u64) }
-pub fn args_with_u32(move a: Args, v: u32) -> Args { args_bits(move a, v.to_u64(), 4u64, 4u64) }
-pub fn args_with_i32(move a: Args, v: i32) -> Args { args_bits(move a, v.to_i64().to_u64(), 4u64, 4u64) }
-pub fn args_with_u64(move a: Args, v: u64) -> Args { args_bits(move a, v, 8u64, 8u64) }
-pub fn args_with_i64(move a: Args, v: i64) -> Args { args_bits(move a, v.to_u64(), 8u64, 8u64) }
-pub fn args_with_f16(move a: Args, v: f16) -> Args { args_bits(move a, std.f16.to_bits(v).to_u64(), 2u64, 2u64) }
-pub fn args_with_f32(move a: Args, v: f32) -> Args { args_bits(move a, v.to_bits().to_u64(), 4u64, 4u64) }
-pub fn args_with_f64(move a: Args, v: f64) -> Args { args_bits(move a, v.to_bits(), 8u64, 8u64) }
-/// NVPTX kernel booleans use the C ABI's one-byte `i8` parameter, not LLVM `i1`.
-pub fn args_with_bool(move a: Args, v: bool) -> Args { args_bits(move a, if v { 1u64 } else { 0u64 }, 1u64, 1u64) }
+/// Appends a `u8` kernel argument.
+pub fn Args.u8(move a: Args, v: u8) -> Args { args_reserve(mut a, 1u64, 1u64); a.data.push(v); a }
+/// Appends an `i8` kernel argument.
+pub fn Args.i8(move a: Args, v: i8) -> Args { Args.u8(move a, v.to_u8()) }
+/// Appends a little-endian `u16` kernel argument.
+pub fn Args.u16(move a: Args, v: u16) -> Args { args_reserve(mut a, 2u64, 2u64); a.data.push_u16_le(v); a }
+/// Appends a little-endian `i16` kernel argument.
+pub fn Args.i16(move a: Args, v: i16) -> Args { Args.u16(move a, v.to_u16()) }
+/// Appends a little-endian `u32` kernel argument.
+pub fn Args.u32(move a: Args, v: u32) -> Args { args_reserve(mut a, 4u64, 4u64); a.data.push_u32_le(v); a }
+/// Appends a little-endian `i32` kernel argument.
+pub fn Args.i32(move a: Args, v: i32) -> Args { Args.u32(move a, v.to_u32()) }
+/// Appends a little-endian `u64` kernel argument.
+pub fn Args.u64(move a: Args, v: u64) -> Args { args_reserve(mut a, 8u64, 8u64); a.data.push_u64_le(v); a }
+/// Appends a little-endian `i64` kernel argument.
+pub fn Args.i64(move a: Args, v: i64) -> Args { Args.u64(move a, v.to_u64()) }
+/// Appends a little-endian `f16` kernel argument.
+pub fn Args.f16(move a: Args, v: f16) -> Args { Args.u16(move a, std.f16.to_bits(v)) }
+/// Appends a little-endian `f32` kernel argument.
+pub fn Args.f32(move a: Args, v: f32) -> Args { Args.u32(move a, v.to_bits()) }
+/// Appends a little-endian `f64` kernel argument.
+pub fn Args.f64(move a: Args, v: f64) -> Args { Args.u64(move a, v.to_bits()) }
+/// Appends a `bool` using the NVPTX C ABI's one-byte `i8` parameter, not LLVM `i1`.
+pub fn Args.bool(move a: Args, v: bool) -> Args { Args.u8(move a, if v { 1u8 } else { 0u8 }) }
 
-pub fn args_with_val<T: Copy + KernelArg>(move a: Args, v: T) -> Args {
+/// Appends a `@repr(C)` `KernelArg` value, recording the exact byte count written so a short or
+/// oversized `write_arg_bytes` implementation is rejected at launch instead of padded or truncated.
+pub fn Args.val<T: Copy + KernelArg>(move a: Args, v: T) -> Args {
     let size: u64 = std.mem.size_of<T>();
     let off: u64 = args_offset(a.data.len(), std.mem.align_of<T>());
     a.data.resize_u8(off, 0u8);
     KernelArg.write_arg_bytes(v, mut a.data);
-    a.data.resize_u8(off + size, 0u8);
+    let written: u64 = if a.data.len() >= off { a.data.len() - off } else { size };
     a.offsets.push(off);
-    a.sizes.push(size);
+    a.sizes.push(written);
     a
 }
 
-pub fn Args.u32(move a: Args, v: u32) -> Args { args_with_u32(move a, v) }
-pub fn Args.i32(move a: Args, v: i32) -> Args { args_with_i32(move a, v) }
-pub fn Args.u64(move a: Args, v: u64) -> Args { args_with_u64(move a, v) }
-pub fn Args.i64(move a: Args, v: i64) -> Args { args_with_i64(move a, v) }
-pub fn Args.f32(move a: Args, v: f32) -> Args { args_with_f32(move a, v) }
-pub fn Args.f64(move a: Args, v: f64) -> Args { args_with_f64(move a, v) }
-pub fn Args.ptr<T>(move a: Args, v: std.nvptx.Ptr<T>) -> Args { args_with_u64(move a, v.addr) }
-pub fn Args.buf<T>(move a: Args, v: Buf<T>) -> Args { args_with_u64(move a, v.ptr.addr) }
+/// Appends a 64-bit device pointer argument.
+pub fn Args.ptr<T>(move a: Args, v: std.nvptx.Ptr<T>) -> Args { Args.u64(move a, v.addr) }
+/// Appends the 64-bit base device pointer of `v`.
+pub fn Args.buf<T>(move a: Args, v: Buf<T>) -> Args { Args.u64(move a, v.ptr.addr) }
+/// Appends raw pre-encoded argument bytes aligned to 16 bytes.
 pub fn Args.bytes(move a: Args, v: [u8]) -> Args {
-    let off: u64 = args_offset(a.data.len(), 16u64);
-    a.data.resize_u8(off, 0u8);
+    args_reserve(mut a, v.len(), 16u64);
     a.data.push_bytes(v);
-    a.offsets.push(off);
-    a.sizes.push(v.len());
     a
 }
 
+/// Maps a supported CUDA compute capability `(major, minor)` to its exact `sm_*` architecture tag.
 pub fn arch_from_compute_cap(major: i32, minor: i32) -> Option<str> {
     if major == 8i32 && minor == 9i32 { .Some("sm_89") }
     else if major == 9i32 && minor == 0i32 { .Some("sm_90a") }
@@ -215,15 +226,6 @@ pub fn arch_from_compute_cap(major: i32, minor: i32) -> Option<str> {
 
 priv fn gpu_image_ptr() -> u64 needs { Sys } {
     Sys.images_ptr()
-}
-
-priv fn table_u32(raw: [u8], at: u64) -> Option<u32> {
-    if at > raw.len() || raw.len() - at < 4u64 {
-        .None
-    } else {
-        .Some(raw[at].to_u32() | (raw[at + 1u64].to_u32() << 8u32)
-            | (raw[at + 2u64].to_u32() << 16u32) | (raw[at + 3u64].to_u32() << 24u32))
-    }
 }
 
 priv fn table_range(total: u64, off: u32, len: u32, nul: bool) -> bool {
@@ -243,6 +245,37 @@ priv fn table_string(raw: [u8], off: u32, len: u32) -> Option<str> {
     .Some(text)
 }
 
+@derive(Copy)
+priv struct TableEntry {
+    priv pkg_off: u32,
+    priv pkg_len: u32,
+    priv arch_off: u32,
+    priv arch_len: u32,
+    priv data_off: u32,
+    priv data_len: u32,
+}
+
+priv fn read_table_entry(dir: [u8], at: u64, total: u64, directory_end: u64) -> Option<TableEntry> {
+    let pkg_off: u32 = std.bytes.load_u32_le(dir, at);
+    let pkg_len: u32 = std.bytes.load_u32_le(dir, at + 4u64);
+    let arch_off: u32 = std.bytes.load_u32_le(dir, at + 8u64);
+    let arch_len: u32 = std.bytes.load_u32_le(dir, at + 12u64);
+    let data_off: u32 = std.bytes.load_u32_le(dir, at + 16u64);
+    let data_len: u32 = std.bytes.load_u32_le(dir, at + 20u64);
+    if pkg_len == 0u32 || arch_len == 0u32 || pkg_off.to_u64() < directory_end
+        || arch_off.to_u64() < directory_end || (data_off.to_u64() & 15u64) != 0u64
+        || data_off.to_u64() < directory_end
+        || !table_range(total, pkg_off, pkg_len, true)
+        || !table_range(total, arch_off, arch_len, true)
+        || !table_range(total, data_off, data_len, true) {
+        return .None
+    }
+    let payload_end: u64 = data_off.to_u64() + data_len.to_u64();
+    let padded_end: u64 = (payload_end + 1u64 + 15u64) & 0xffff_fff0u64;
+    if padded_end > total { return .None }
+    .Some(TableEntry { pkg_off, pkg_len, arch_off, arch_len, data_off, data_len })
+}
+
 /// Parses one complete BLDGPU01 record. Tuple addresses are payload offsets relative to `raw`;
 /// [[embedded_images]] rebases them onto the process image pointer.
 pub fn parse_embedded_table(raw: [u8]) -> Option<Vec<(str, str, u64, u64)>> {
@@ -251,46 +284,34 @@ pub fn parse_embedded_table(raw: [u8]) -> Option<Vec<(str, str, u64, u64)>> {
         || raw[6u64] != 48u8 || raw[7u64] != 49u8 {
         return .None
     }
-    let count: u32 = table_u32(raw, 8u64)?
-    let total: u32 = table_u32(raw, 12u64)?
-    let directory_end: u64 = 16u64 + count.to_u64() * 24u64;
-    if total > 0x7fff_ffffu32 || total.to_u64() != raw.len() || directory_end > raw.len()
-        || directory_end < 16u64 + count.to_u64() * 24u64 {
+    let count: u32 = std.bytes.load_u32_le(raw, 8u64);
+    let total: u32 = std.bytes.load_u32_le(raw, 12u64);
+    if total > 0x7fff_ffffu32 || total.to_u64() != raw.len()
+        || count.to_u64() > (raw.len() - 16u64) / 24u64 {
         return .None
     }
+    let directory_end: u64 = 16u64 + count.to_u64() * 24u64;
     if count == 0u32 { return .Some(Vec.new<(str, str, u64, u64)>()) }
     let out: Vec<(str, str, u64, u64)> = Vec.with_capacity(count.to_u64());
     let previous_pkg: str = "";
     let previous_arch: str = "";
     for i in 0..count.to_u64() {
-        let at: u64 = 16u64 + i * 24u64;
-        let pkg_off: u32 = table_u32(raw, at)?
-        let pkg_len: u32 = table_u32(raw, at + 4u64)?
-        let arch_off: u32 = table_u32(raw, at + 8u64)?
-        let arch_len: u32 = table_u32(raw, at + 12u64)?
-        let data_off: u32 = table_u32(raw, at + 16u64)?
-        let data_len: u32 = table_u32(raw, at + 20u64)?
-        if pkg_len == 0u32 || arch_len == 0u32 || pkg_off.to_u64() < directory_end
-            || arch_off.to_u64() < directory_end || (data_off.to_u64() & 15u64) != 0u64
-            || data_off.to_u64() < directory_end || !table_range(raw.len(), data_off, data_len, true) {
-            return .None
-        }
-        let payload_end: u64 = data_off.to_u64() + data_len.to_u64();
+        let e: TableEntry = read_table_entry(raw, 16u64 + i * 24u64, raw.len(), directory_end)?;
+        let payload_end: u64 = e.data_off.to_u64() + e.data_len.to_u64();
         if raw[payload_end] != 0u8 { return .None }
-        let padded_end: u64 = (payload_end + 1u64 + 15u64) & 0xffff_fff0u64;
-        if padded_end > raw.len() { return .None }
-        let pkg: str = table_string(raw, pkg_off, pkg_len)?
-        let arch: str = table_string(raw, arch_off, arch_len)?
+        let pkg: str = table_string(raw, e.pkg_off, e.pkg_len)?
+        let arch: str = table_string(raw, e.arch_off, e.arch_len)?
         if i > 0u64 && (previous_pkg > pkg || (previous_pkg == pkg && previous_arch >= arch)) {
             return .None
         }
-        out.push((pkg, arch, data_off.to_u64(), data_len.to_u64()));
+        out.push((pkg, arch, e.data_off.to_u64(), e.data_len.to_u64()));
         previous_pkg = out[i].0.clone();
         previous_arch = out[i].1.clone();
     }
     .Some(out)
 }
 
+/// Descriptor for one cubin entry inside the process's embedded `BLDGPU01` image table.
 pub struct EmbeddedImage {
     pub pkg: str,
     pub arch: str,
@@ -298,14 +319,18 @@ pub struct EmbeddedImage {
     pub len: u64,
 }
 
-pub fn has_embedded_images() -> bool needs { Sys } {
-    let base: u64 = gpu_image_ptr();
-    if base == 0u64 { return false }
+priv fn gpu_has_image_magic(base: u64) -> bool needs { Sys } {
     gpu_load_u8(base, 0u64) == 66u8 && gpu_load_u8(base, 1u64) == 76u8
         && gpu_load_u8(base, 2u64) == 68u8 && gpu_load_u8(base, 3u64) == 71u8
         && gpu_load_u8(base, 4u64) == 80u8 && gpu_load_u8(base, 5u64) == 85u8
         && gpu_load_u8(base, 6u64) == 48u8 && gpu_load_u8(base, 7u64) == 49u8
-        && (gpu_load_u64(base, 8u64) & 0xffff_ffffu64) != 0u64
+}
+
+/// Returns `true` when the linked executable carries a non-empty `BLDGPU01` image table.
+pub fn has_embedded_images() -> bool needs { Sys } {
+    let base: u64 = gpu_image_ptr();
+    if base == 0u64 || !gpu_has_image_magic(base) { return false }
+    (gpu_load_u64(base, 8u64) & 0xffff_ffffu64) != 0u64
 }
 
 priv fn raw_image_bytes(base: u64, bytes: u64) -> Vec<u8> needs { Sys } {
@@ -316,22 +341,53 @@ priv fn raw_image_bytes(base: u64, bytes: u64) -> Vec<u8> needs { Sys } {
     out
 }
 
+priv fn raw_table_string(base: u64, off: u32, len: u32) -> Option<str> needs { Sys } {
+    let o: u64 = off.to_u64();
+    let n: u64 = len.to_u64();
+    if gpu_load_u8(base, o + n) != 0u8 { return .None }
+    let bytes: Vec<u8> = raw_image_bytes(base + o, n);
+    let text: str = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None };
+    .Some(text)
+}
+
+/// Lists all valid entries in the embedded `BLDGPU01` table without copying cubin payloads.
 pub fn embedded_images() -> Vec<EmbeddedImage> needs { Sys } {
     let base: u64 = gpu_image_ptr();
-    if base == 0u64 { return Vec.new<EmbeddedImage>() }
-    let total: u64 = gpu_load_u64(base, 8u64) >> 32u64;
-    if total < 16u64 || total > 0x7fff_ffffu64 { return Vec.new<EmbeddedImage>() }
-    let raw: Vec<u8> = raw_image_bytes(base, total);
-    let parsed: Option<Vec<(str, str, u64, u64)>> = parse_embedded_table(raw.view_of());
-    let .Some(rows) = parsed else { return Vec.new<EmbeddedImage>() };
-    let out: Vec<EmbeddedImage> = Vec.with_capacity(rows.len());
-    for row in move rows {
-        let (pkg, arch, off, len) = move row;
-        out.push(EmbeddedImage { pkg, arch, addr: base + off, len });
+    if base == 0u64 || !gpu_has_image_magic(base) { return Vec.new<EmbeddedImage>() }
+    let hdr: u64 = gpu_load_u64(base, 8u64);
+    let count: u64 = hdr & 0xffff_ffffu64;
+    let total: u64 = hdr >> 32u64;
+    if total < 16u64 || total > 0x7fff_ffffu64 || count > (total - 16u64) / 24u64 {
+        return Vec.new<EmbeddedImage>()
+    }
+    if count == 0u64 { return Vec.new<EmbeddedImage>() }
+    let dir_bytes: u64 = count * 24u64;
+    let directory_end: u64 = 16u64 + dir_bytes;
+    let dir: Vec<u8> = raw_image_bytes(base + 16u64, dir_bytes);
+    let dv: [u8] = dir.view_of();
+    let out: Vec<EmbeddedImage> = Vec.with_capacity(count);
+    let previous_pkg: str = "";
+    let previous_arch: str = "";
+    for i in 0..count {
+        let .Some(e) = read_table_entry(dv, i * 24u64, total, directory_end) else {
+            return Vec.new<EmbeddedImage>()
+        };
+        if gpu_load_u8(base, e.data_off.to_u64() + e.data_len.to_u64()) != 0u8 {
+            return Vec.new<EmbeddedImage>()
+        }
+        let .Some(pkg) = raw_table_string(base, e.pkg_off, e.pkg_len) else { return Vec.new<EmbeddedImage>() };
+        let .Some(arch) = raw_table_string(base, e.arch_off, e.arch_len) else { return Vec.new<EmbeddedImage>() };
+        if i > 0u64 && (previous_pkg > pkg || (previous_pkg == pkg && previous_arch >= arch)) {
+            return Vec.new<EmbeddedImage>()
+        }
+        out.push(EmbeddedImage { pkg, arch, addr: base + e.data_off.to_u64(), len: e.data_len.to_u64() });
+        previous_pkg = out[i].pkg.clone();
+        previous_arch = out[i].arch.clone();
     }
     out
 }
 
+/// Finds the embedded image matching `(pkg, arch)` without copying cubin payloads.
 pub fn embedded_image(pkg: str, arch: str) -> Option<EmbeddedImage> needs { Sys } {
     let images: Vec<EmbeddedImage> = embedded_images();
     for img in move images {
@@ -340,6 +396,7 @@ pub fn embedded_image(pkg: str, arch: str) -> Option<EmbeddedImage> needs { Sys 
     .None
 }
 
+/// Copies the raw cubin payload bytes of `img` into a new `Vec<u8>`.
 pub fn EmbeddedImage.bytes(img: EmbeddedImage) -> Vec<u8> needs { Sys } {
     raw_image_bytes(img.addr, img.len)
 }
@@ -375,10 +432,9 @@ priv const ST_GRAPH_COUNT: u64 = 392u64;
 priv const ST_TRACE_ENV: u64 = 400u64;
 priv const ST_TRACE_FD: u64 = 408u64;
 priv const ST_TRACE_HEADER: u64 = 416u64;
-priv const ST_TRACE_MODE: u64 = 424u64;
 // Last direct launch attempted under gpu_lock; asynchronous errors have no exact attribution.
-priv const ST_LAST_KERNEL_NAME: u64 = 432u64;
-priv const ST_LAST_KERNEL_LEN: u64 = 440u64;
+priv const ST_LAST_KERNEL_NAME: u64 = 424u64;
+priv const ST_LAST_KERNEL_LEN: u64 = 432u64;
 priv const GPU_STATE_MAGIC: u64 = 0x424c_4447_5055_5631u64;
 
 priv const FP_INIT: u64 = 0u64;
@@ -424,6 +480,7 @@ priv const FP_EVENT_RECORD: u64 = 39u64;
 priv const FP_EVENT_SYNC: u64 = 40u64;
 priv const FP_EVENT_ELAPSED: u64 = 41u64;
 priv const FP_MEMSET8_ASYNC: u64 = 42u64;
+priv const FP_COUNT: u64 = 43u64;
 
 priv const D_CLOCK_RATE: i32 = 13i32;
 priv const D_SM_COUNT: i32 = 16i32;
@@ -450,13 +507,20 @@ priv const DEV_L2_PTR: u64 = 104u64;
 priv const DEV_L2_ALLOC: u64 = 112u64;
 priv const DEV_L2_PATTERN: u64 = 120u64;
 priv const DEV_UUID: u64 = 128u64;
+priv const DEV_BUSY: u64 = 144u64;
+priv const DEV_CLOSING: u64 = 152u64;
 priv const DEV_NAME: u64 = 256u64;
 
 priv fn gpu_lock() needs { Sys } { Sys.lock() }
 
 priv fn gpu_unlock() needs { Sys } { Sys.unlock() }
 
-priv fn gpu_cstr_bytes(s: str) -> Vec<u8> {
+priv fn gpu_cstr_bytes(s: str) -> Vec<u8> fails { Error } {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            fail .InvalidArg { reason: "CUDA string argument contains an embedded NUL byte" }
+        }
+    }
     let out: Vec<u8> = Vec.with_capacity<u8>(s.len() + 1u64);
     out.push_bytes(s);
     out.push(0u8);
@@ -536,13 +600,11 @@ priv fn gpu_check_kernel(s: u64, op: str, code: i32) needs { Sys } fails { Error
 priv fn gpu_fp(s: u64, index: u64) -> u64 needs { Sys } { gpu_load_u64(s, ST_FP + index * 8u64) }
 
 priv fn gpu_dlsym(handle: u64, name: str) -> u64 needs { Sys } {
-    {
-        let _ = Sys.dlerror();
-        let cname: Vec<u8> = gpu_cstr_bytes(name);
-        let fp: u64 = Sys.dlsym(handle, cname.view_of());
-        if fp == 0u64 { let _ = Sys.dlerror(); }
-        fp
-    }
+    let .Ok(cname) = (try gpu_cstr_bytes(name)) else { return 0u64 };
+    let _ = Sys.dlerror();
+    let fp: u64 = Sys.dlsym(handle, cname.view_of());
+    if fp == 0u64 { let _ = Sys.dlerror(); }
+    fp
 }
 
 priv fn gpu_resolve(s: u64, handle: u64, index: u64, name: str, required: bool) needs { Sys } fails { Error } {
@@ -579,8 +641,8 @@ priv fn gpu_driver_locked() -> u64 needs { Sys } fails { Error } {
         let candidates: [str; 3] = ["libcuda.so.1", "/usr/lib/wsl/lib/libcuda.so.1", "libcuda.so"];
         for candidate in candidates {
             if found == 0u64 {
-                let cpath: Vec<u8> = gpu_cstr_bytes(candidate);
-                let h: u64 = { Sys.dlopen(cpath.view_of(), 258i32) };
+                let cpath: Vec<u8> = gpu_cstr_bytes(candidate)?;
+                let h: u64 = { Sys.dlopen(cpath.view_of()) };
                 if h == 0u64 {
                     { let _ = Sys.dlerror(); };
                 } else {
@@ -655,10 +717,13 @@ priv fn gpu_attr(s: u64, device: i32, attr: i32, op: str) -> i32 needs { Sys } f
     let value: i32 = 0i32;
     let rc: i32 = { Sys.cu_device_attr(gpu_fp(s, FP_DEVICE_ATTR), mut value, attr, device) };
     gpu_check(op, rc)?;
+    if value < 0i32 {
+        fail .Unavailable { reason: "$op returned negative value $value" }
+    }
     value
 }
 
-priv fn gpu_device_arch(s: u64, slot: u64) -> str needs { Sys } {
+priv fn gpu_device_arch(slot: u64) -> str needs { Sys } {
     let major: i32 = gpu_load_u64(slot, DEV_MAJOR).to_i32();
     let minor: i32 = gpu_load_u64(slot, DEV_MINOR).to_i32();
     arch_from_compute_cap(major, minor) ?? ""
@@ -673,7 +738,10 @@ priv fn gpu_device_locked(ordinal: i32, retain: bool) -> u64 needs { Sys } fails
     if gpu_load_u64(slot, DEV_READY) != 0u64 {
         let rc: i32 = { Sys.cu_ctx_set(gpu_fp(s, FP_CTX_SET), gpu_load_u64(slot, DEV_CONTEXT)) };
         gpu_check("cuCtxSetCurrent", rc)?;
-        if retain { gpu_store_u64(slot, DEV_REFS, gpu_load_u64(slot, DEV_REFS) + 1u64) }
+        if retain {
+            gpu_store_u64(slot, DEV_CLOSING, 0u64);
+            gpu_store_u64(slot, DEV_REFS, gpu_load_u64(slot, DEV_REFS) + 1u64);
+        }
         return s
     }
     let device: i32 = 0i32;
@@ -706,6 +774,8 @@ priv fn gpu_device_locked(ordinal: i32, retain: bool) -> u64 needs { Sys } fails
     gpu_store_u64(slot, DEV_MAJOR, major.to_u64());
     gpu_store_u64(slot, DEV_MINOR, minor.to_u64());
     gpu_store_u64(slot, DEV_REFS, if retain { 1u64 } else { 0u64 });
+    gpu_store_u64(slot, DEV_BUSY, 0u64);
+    gpu_store_u64(slot, DEV_CLOSING, 0u64);
     let rc_name: i32 = { Sys.cu_device_name(gpu_fp(s, FP_DEVICE_NAME), slot + DEV_NAME, 255i32, device) };
     gpu_check("cuDeviceGetName", rc_name)?;
     let name_len: u64 = 0u64;
@@ -722,9 +792,11 @@ priv fn gpu_device_locked(ordinal: i32, retain: bool) -> u64 needs { Sys } fails
     s
 }
 
+/// Copyable handle to a retained CUDA device ordinal in `0..64`.
 @derive(Copy, Eq, Show)
 pub struct Device { priv ord: i32 }
 
+/// Opens CUDA device `ordinal`, retaining its primary context and incrementing its reference count.
 pub fn open(ordinal: i32 = 0i32) -> Device needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -732,6 +804,7 @@ pub fn open(ordinal: i32 = 0i32) -> Device needs { Sys } fails { Error } {
     Device { ord: ordinal }
 }
 
+/// Returns the number of visible CUDA devices on Linux, or `0` when unavailable.
 pub fn device_count() -> i32 needs { Sys } {
     if !std.os.linux() { return 0i32 }
     gpu_lock();
@@ -755,8 +828,10 @@ priv fn gpu_device_string(slot: u64, base: u64, len: u64) -> str needs { Sys } {
     std.text.from_utf8(out) catch { std.Malformed { .. } => "invalid-device-text" }
 }
 
+/// Returns the zero-based CUDA ordinal of `d`.
 pub fn Device.ordinal(d: Device) -> i32 { d.ord }
 
+/// Returns the driver-reported name of `d`, or `""` if not initialized.
 pub fn Device.name(d: Device) -> str needs { Sys } {
     gpu_lock();
     defer gpu_unlock();
@@ -766,16 +841,25 @@ pub fn Device.name(d: Device) -> str needs { Sys } {
     gpu_device_string(slot, DEV_NAME, gpu_load_u64(slot, DEV_NAME_LEN))
 }
 
+/// Returns the `sm_*` architecture tag of `d`, or `""` if not initialized.
 pub fn Device.arch(d: Device) -> str needs { Sys } {
     gpu_lock();
     defer gpu_unlock();
     let s: u64 = Sys.state_get();
     if s == 0u64 || d.ord < 0i32 || d.ord.to_u64() >= GPU_MAX_DEVICES { return "" }
-    gpu_device_arch(s, gpu_device_slot(s, d.ord))
+    gpu_device_arch(gpu_device_slot(s, d.ord))
 }
 
-priv fn gpu_hex_digit(v: u8) -> u8 { if v < 10u8 { 48u8 + v } else { 87u8 + v } }
+priv fn gpu_push_uuid(mut out: Vec<u8>, slot: u64) needs { Sys } {
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push(45u8) }
+        let b: u8 = gpu_load_u8(slot, DEV_UUID + i);
+        out.push(std.enc.hex_digit_lower((b >> 4u8).to_u64()));
+        out.push(std.enc.hex_digit_lower((b & 15u8).to_u64()));
+    }
+}
 
+/// Returns the lowercase hyphenated UUID of `d`, or `""` if not initialized.
 pub fn Device.uuid(d: Device) -> str needs { Sys } {
     gpu_lock();
     defer gpu_unlock();
@@ -783,12 +867,7 @@ pub fn Device.uuid(d: Device) -> str needs { Sys } {
     if s == 0u64 || d.ord < 0i32 || d.ord.to_u64() >= GPU_MAX_DEVICES { return "" }
     let slot: u64 = gpu_device_slot(s, d.ord);
     let out: Vec<u8> = Vec.with_capacity(36u64);
-    for i in 0..16u64 {
-        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push(45u8) }
-        let b: u8 = gpu_load_u8(slot, DEV_UUID + i);
-        out.push(gpu_hex_digit(b >> 4u8));
-        out.push(gpu_hex_digit(b & 15u8));
-    }
+    gpu_push_uuid(mut out, slot);
     std.text.from_utf8(out) catch { std.Malformed { .. } => "invalid-device-text" }
 }
 
@@ -800,16 +879,23 @@ priv fn gpu_device_word(d: Device, field: u64) -> u64 needs { Sys } {
     gpu_load_u64(gpu_device_slot(s, d.ord), field)
 }
 
+/// Returns the streaming multiprocessor count of `d`.
 pub fn Device.sm_count(d: Device) -> u32 needs { Sys } { gpu_device_word(d, DEV_SM_COUNT).to_u32() }
+/// Returns the L2 cache size of `d` in bytes.
 pub fn Device.l2_bytes(d: Device) -> u64 needs { Sys } { gpu_device_word(d, DEV_L2) }
+/// Returns the peak SM clock rate of `d` in kHz.
 pub fn Device.clock_khz(d: Device) -> u32 needs { Sys } { gpu_device_word(d, DEV_CLOCK).to_u32() }
+/// Returns the peak memory clock rate of `d` in kHz.
 pub fn Device.mem_clock_khz(d: Device) -> u32 needs { Sys } { gpu_device_word(d, DEV_MEM_CLOCK).to_u32() }
+/// Returns the global memory bus width of `d` in bits.
 pub fn Device.mem_bus_bits(d: Device) -> u32 needs { Sys } { gpu_device_word(d, DEV_MEM_BUS).to_u32() }
 
+/// Estimates peak global memory bandwidth of `d` in decimal GB/s from clock and bus width.
 pub fn Device.peak_bw_gbs(d: Device) -> f64 needs { Sys } {
     2.0f64 * d.mem_clock_khz().to_f64() * 1000.0f64 * (d.mem_bus_bits().to_f64() / 8.0f64) / 1000000000.0f64
 }
 
+/// Estimates peak FP32 throughput of `d` in TFLOP/s assuming 128 FP32 FMA lanes per SM.
 pub fn Device.peak_fp32_tflops(d: Device) -> f64 needs { Sys } {
     d.sm_count().to_f64() * 128.0f64 * 2.0f64 * d.clock_khz().to_f64() * 1000.0f64 / 1000000000000.0f64
 }
@@ -818,7 +904,6 @@ priv const GPU_TRACE_NONE: u64 = 0xffff_ffff_ffff_ffffu64;
 priv const TRACE_KERNEL: u64 = 1u64;
 priv const TRACE_H2D: u64 = 2u64;
 priv const TRACE_D2H: u64 = 3u64;
-priv const TRACE_D2D: u64 = 4u64;
 priv const TRACE_MEMSET: u64 = 5u64;
 priv const TRACE_GRAPH: u64 = 6u64;
 
@@ -838,6 +923,7 @@ priv fn gpu_alloc_locked(s: u64, bytes: u64) -> u64 needs { Sys } fails { Error 
     ptr
 }
 
+/// Allocates `bytes` of uninitialized device memory on `d`.
 pub fn Device.alloc_bytes(d: Device, bytes: u64) -> Buf<u8> needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -846,6 +932,7 @@ pub fn Device.alloc_bytes(d: Device, bytes: u64) -> Buf<u8> needs { Sys } fails 
     Buf<u8> { ptr: std.nvptx.Ptr<u8> { addr: ptr }, len: bytes, bytes }
 }
 
+/// Allocates uninitialized device memory for `len` elements of `T` on `d`.
 pub fn Device.alloc<T: Copy>(d: Device, len: u64) -> Buf<T> needs { Sys } fails { Error } {
     let bytes: u64 = gpu_bytes_for<T>(len)?;
     gpu_lock();
@@ -855,6 +942,7 @@ pub fn Device.alloc<T: Copy>(d: Device, len: u64) -> Buf<T> needs { Sys } fails 
     Buf<T> { ptr: std.nvptx.Ptr<T> { addr: ptr }, len, bytes }
 }
 
+/// Frees a device allocation previously returned by `alloc`, `alloc_bytes`, or `upload`.
 pub fn Device.free<T>(d: Device, b: Buf<T>) needs { Sys } fails { Error } {
     if b.ptr.addr == 0u64 { return }
     gpu_lock();
@@ -865,7 +953,7 @@ pub fn Device.free<T>(d: Device, b: Buf<T>) needs { Sys } fails { Error } {
 }
 
 priv fn gpu_copy_finish(s: u64, tr: u64, rc: i32, stream: u64, h2d: bool) needs { Sys } fails { Error } {
-    gpu_trace_finish(s, tr);
+    if rc == 0i32 { gpu_trace_finish(s, tr) } else { gpu_trace_cancel(s, tr) }
     gpu_check_kernel(s, if h2d { "cuMemcpyHtoD" } else { "cuMemcpyDtoH" }, rc)?;
     if stream != 0u64 {
         // The source/destination is a borrowed Blood slice; do not let its lifetime end while an
@@ -876,6 +964,7 @@ priv fn gpu_copy_finish(s: u64, tr: u64, rc: i32, stream: u64, h2d: bool) needs 
     if !h2d { gpu_trace_drain_locked(s); }
 }
 
+/// Copies `src` from host memory into `dst` on `d`, synchronizing `stream` when nonzero.
 pub fn Device.copy_h2d<T: Copy + Elem>(d: Device, dst: Buf<T>, src: [T], stream: u64 = 0u64) needs { Sys } fails { Error } {
     if src.len() > dst.len { fail .InvalidArg { reason: "host source is larger than the device buffer" } }
     let bytes: u64 = gpu_bytes_for<T>(src.len())?;
@@ -884,12 +973,18 @@ pub fn Device.copy_h2d<T: Copy + Elem>(d: Device, dst: Buf<T>, src: [T], stream:
     if dst.ptr.addr == 0u64 { fail .InvalidArg { reason: "non-empty copy has a null device pointer" } }
     let staged: Vec<u8> = Vec.with_capacity<u8>(bytes);
     Elem.encode_le(src, mut staged);
+    if staged.len() != bytes {
+        fail .InvalidArg { reason: "element encoder produced an unexpected byte count" }
+    }
     gpu_lock();
     defer gpu_unlock();
     let s: u64 = gpu_device_locked(d.ord, false)?;
     let tr: u64 = gpu_trace_begin(s, d.ord, TRACE_H2D, stream, 0u64, 0u64, bytes, Launch {});
-    let fp: u64 = gpu_fp(s, if stream == 0u64 { FP_HTOD } else { FP_HTOD_ASYNC });
-    let rc: i32 = Sys.htod_u8(fp, dst.ptr.addr, staged.view_of(), bytes, stream);
+    let rc: i32 = if stream == 0u64 {
+        Sys.htod_u8(gpu_fp(s, FP_HTOD), dst.ptr.addr, staged.view_of(), bytes)
+    } else {
+        Sys.htod_u8_async(gpu_fp(s, FP_HTOD_ASYNC), dst.ptr.addr, staged.view_of(), bytes, stream)
+    };
     gpu_copy_finish(s, tr, rc, stream, true)?;
 }
 
@@ -900,31 +995,37 @@ priv fn gpu_d2h_bytes(d: Device, src_addr: u64, bytes: u64, stream: u64) -> Vec<
     defer gpu_unlock();
     let s: u64 = gpu_device_locked(d.ord, false)?;
     let tr: u64 = gpu_trace_begin(s, d.ord, TRACE_D2H, stream, 0u64, 0u64, bytes, Launch {});
-    let fp: u64 = gpu_fp(s, if stream == 0u64 { FP_DTOH } else { FP_DTOH_ASYNC });
-    let rc: i32 = Sys.dtoh_u8(fp, mut staged.slice_mut(0u64, bytes), src_addr, bytes, stream);
+    let rc: i32 = if stream == 0u64 {
+        Sys.dtoh_u8(gpu_fp(s, FP_DTOH), mut staged.slice_mut(0u64, bytes), src_addr, bytes)
+    } else {
+        Sys.dtoh_u8_async(gpu_fp(s, FP_DTOH_ASYNC), mut staged.slice_mut(0u64, bytes), src_addr, bytes, stream)
+    };
     gpu_copy_finish(s, tr, rc, stream, false)?;
     staged
 }
 
+/// Copies `src` from device memory on `d` into `dst`, synchronizing `stream` when nonzero.
 pub fn Device.copy_d2h<T: Copy + Elem>(d: Device, mut dst: [T], src: Buf<T>, stream: u64 = 0u64) needs { Sys } fails { Error } {
     if dst.len() < src.len { fail .InvalidArg { reason: "host destination is smaller than the device buffer" } }
     let bytes: u64 = gpu_bytes_for<T>(src.len)?;
-    if bytes > src.bytes { fail .InvalidArg { reason: "device byte length is inconsistent with its element count" } }
+    if bytes != src.bytes { fail .InvalidArg { reason: "device byte length does not match its element count" } }
     if bytes == 0u64 { return }
     let staged: Vec<u8> = gpu_d2h_bytes(d, src.ptr.addr, bytes, stream)?;
     let raw: [u8] = staged.view_of();
     for i in 0..src.len { dst[i] = Elem.decode_at<T>(raw, i) }
 }
 
+/// Allocates a device buffer on `d` and copies `src` into it, preserving copy errors on cleanup.
 pub fn Device.upload<T: Copy + Elem>(d: Device, src: [T]) -> Buf<T> needs { Sys } fails { Error } {
     let out: Buf<T> = d.alloc<T>(src.len())?;
     d.copy_h2d(out, src) catch { e => {
-        d.free(out) catch { cleanup => fail cleanup };
+        let _ = try d.free(out);
         fail e
     } };
     out
 }
 
+/// Copies all elements of `src` from device memory on `d` into a newly allocated `Vec<T>`.
 pub fn Device.download<T: Copy + Elem>(d: Device, src: Buf<T>) -> Vec<T> needs { Sys } fails { Error } {
     let bytes: u64 = gpu_bytes_for<T>(src.len)?;
     if bytes != src.bytes { fail .InvalidArg { reason: "device byte length does not match its element count" } }
@@ -936,34 +1037,44 @@ pub fn Device.download<T: Copy + Elem>(d: Device, src: Buf<T>) -> Vec<T> needs {
     out
 }
 
+/// Zero-fills `b` on `d`, using 32-bit async memset only when both address and length are aligned.
 pub fn Device.zero<T>(d: Device, b: Buf<T>, stream: u64 = 0u64) needs { Sys } fails { Error } {
     if b.bytes == 0u64 { return }
+    if b.ptr.addr == 0u64 { fail .InvalidArg { reason: "non-empty memset has a null device pointer" } }
     gpu_lock();
     defer gpu_unlock();
     let s: u64 = gpu_device_locked(d.ord, false)?;
     let tr: u64 = gpu_trace_begin(s, d.ord, TRACE_MEMSET, stream, 0u64, 0u64, b.bytes, Launch {});
     let rc: i32 = if stream == 0u64 {
         { Sys.cu_memset8(gpu_fp(s, FP_MEMSET8), b.ptr.addr, 0u8, b.bytes) }
-    } else if (b.bytes & 3u64) == 0u64 {
+    } else if (b.bytes & 3u64) == 0u64 && (b.ptr.addr & 3u64) == 0u64 {
         { Sys.cu_memset32_async(gpu_fp(s, FP_MEMSET32_ASYNC), b.ptr.addr, 0u32, b.bytes / 4u64, stream) }
     } else {
         { Sys.cu_memset8_async(gpu_fp(s, FP_MEMSET8_ASYNC), b.ptr.addr, 0u8, b.bytes, stream) }
     };
-    gpu_trace_finish(s, tr);
+    if rc == 0i32 { gpu_trace_finish(s, tr) } else { gpu_trace_cancel(s, tr) }
     gpu_check("cuMemset", rc)?;
 }
 
+/// Evicts `d`'s L2 cache by filling a cached scratch buffer of at least twice the L2 size.
 pub fn Device.flush_l2(d: Device, stream: u64 = 0u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
     let s: u64 = gpu_device_locked(d.ord, false)?;
     let slot: u64 = gpu_device_slot(s, d.ord);
-    let wanted: u64 = 2u64 * (if gpu_load_u64(slot, DEV_L2) > 4194304u64 { gpu_load_u64(slot, DEV_L2) } else { 4194304u64 });
+    let raw_l2: u64 = gpu_load_u64(slot, DEV_L2);
+    let base_l2: u64 = if raw_l2 > 4194304u64 { raw_l2 } else { 4194304u64 };
+    if base_l2 > 0x3fff_ffff_ffff_ffffu64 {
+        fail .InvalidArg { reason: "L2 flush size overflows CUDA size_t" }
+    }
+    let wanted: u64 = 2u64 * base_l2;
     let ptr: u64 = gpu_load_u64(slot, DEV_L2_PTR);
     if ptr == 0u64 || gpu_load_u64(slot, DEV_L2_ALLOC) < wanted {
         if ptr != 0u64 {
             let free_rc: i32 = { Sys.cu_mem_free(gpu_fp(s, FP_MEM_FREE), ptr) };
             gpu_check("cuMemFree_v2(flush_l2)", free_rc)?;
+            gpu_store_u64(slot, DEV_L2_PTR, 0u64);
+            gpu_store_u64(slot, DEV_L2_ALLOC, 0u64);
         }
         let fresh: u64 = gpu_alloc_locked(s, wanted)?;
         gpu_store_u64(slot, DEV_L2_PTR, fresh);
@@ -975,7 +1086,7 @@ pub fn Device.flush_l2(d: Device, stream: u64 = 0u64) needs { Sys } fails { Erro
     let rc: i32 = {
         Sys.cu_memset32_async(gpu_fp(s, FP_MEMSET32_ASYNC), gpu_load_u64(slot, DEV_L2_PTR), pattern, wanted / 4u64, stream)
     };
-    gpu_trace_finish(s, tr);
+    if rc == 0i32 { gpu_trace_finish(s, tr) } else { gpu_trace_cancel(s, tr) }
     gpu_check("cuMemsetD32Async(flush_l2)", rc)?;
 }
 
@@ -1032,10 +1143,6 @@ priv fn gpu_raw_u32(base: u64, off: u64) -> u64 needs { Sys } {
     gpu_raw_u16(base, off) | (gpu_raw_u16(base, off + 2u64) << 16u64)
 }
 
-priv fn gpu_raw_u64(base: u64, off: u64) -> u64 needs { Sys } {
-    gpu_raw_u32(base, off) | (gpu_raw_u32(base, off + 4u64) << 32u64)
-}
-
 priv fn gpu_raw_eq_nvinfo(base: u64, start: u64, limit: u64, name: str) -> bool needs { Sys } {
     let prefix: str = ".nv.info.";
     let need: u64 = prefix.len() + name.len() + 1u64;
@@ -1060,15 +1167,16 @@ priv fn gpu_cubin_param_count(base: u64, len: u64, name: str) -> u64 needs { Sys
         || gpu_load_u8(base, 4u64) != 2u8 || gpu_load_u8(base, 5u64) != 1u8 {
         return std.u64.MAX
     }
-    let shoff: u64 = gpu_raw_u64(base, 40u64);
+    // `Sys.load_u64` uses `memcpy` in `cuda_shim.c`, so unaligned ELF64 offsets are safe on LE hosts.
+    let shoff: u64 = gpu_load_u64(base, 40u64);
     let shent: u64 = gpu_raw_u16(base, 58u64);
     let shnum: u64 = gpu_raw_u16(base, 60u64);
     let shstr: u64 = gpu_raw_u16(base, 62u64);
     if shent < 64u64 || shnum == 0u64 || shstr >= shnum || shoff > len { return std.u64.MAX }
     if shnum > (len - shoff) / shent { return std.u64.MAX }
     let str_sh: u64 = shoff + shstr * shent;
-    let str_off: u64 = gpu_raw_u64(base, str_sh + 24u64);
-    let str_sz: u64 = gpu_raw_u64(base, str_sh + 32u64);
+    let str_off: u64 = gpu_load_u64(base, str_sh + 24u64);
+    let str_sz: u64 = gpu_load_u64(base, str_sh + 32u64);
     if str_off > len || str_sz > len - str_off { return std.u64.MAX }
     let str_end: u64 = str_off + str_sz;
     for i in 0..shnum {
@@ -1076,8 +1184,8 @@ priv fn gpu_cubin_param_count(base: u64, len: u64, name: str) -> u64 needs { Sys
         let noff: u64 = gpu_raw_u32(base, sh);
         if noff >= str_sz { continue }
         if !gpu_raw_eq_nvinfo(base, str_off + noff, str_end, name) { continue }
-        let off: u64 = gpu_raw_u64(base, sh + 24u64);
-        let sz: u64 = gpu_raw_u64(base, sh + 32u64);
+        let off: u64 = gpu_load_u64(base, sh + 24u64);
+        let sz: u64 = gpu_load_u64(base, sh + 32u64);
         if off > len || sz > len - off { return std.u64.MAX }
         let end: u64 = off + sz;
         let p: u64 = off;
@@ -1102,6 +1210,16 @@ priv fn gpu_cubin_param_count(base: u64, len: u64, name: str) -> u64 needs { Sys
     std.u64.MAX
 }
 
+priv fn gpu_store_func_regs(s: u64, slot: u64, func: u64) needs { Sys } {
+    gpu_store_u64(slot, FN_REGS, 0u64);
+    let fp: u64 = gpu_fp(s, FP_FUNC_ATTR);
+    if fp != 0u64 {
+        let regs: i32 = 0i32;
+        let rc: i32 = { Sys.cu_func_attr(fp, mut regs, 4i32, func) };
+        if rc == 0i32 && regs >= 0i32 { gpu_store_u64(slot, FN_REGS, regs.to_u64()) }
+    }
+}
+
 priv fn gpu_function_add(s: u64, ordinal: i32, name: str, func: u64, param_count: u64) -> u64 needs { Sys } fails { Error } {
     for i in 0..gpu_load_u64(s, ST_FUNCTION_COUNT) {
         let old: u64 = s + GPU_FUNCTION_BASE + i * GPU_FUNCTION_STRIDE;
@@ -1109,11 +1227,7 @@ priv fn gpu_function_add(s: u64, ordinal: i32, name: str, func: u64, param_count
             && gpu_name_matches(gpu_load_u64(old, FN_NAME), gpu_load_u64(old, FN_LEN), name) {
             gpu_store_u64(old, FN_HANDLE, func);
             gpu_store_u64(old, FN_PARAM_COUNT, param_count);
-            if gpu_fp(s, FP_FUNC_ATTR) != 0u64 {
-                let regs: i32 = 0i32;
-                let rc: i32 = { Sys.cu_func_attr(gpu_fp(s, FP_FUNC_ATTR), mut regs, 4i32, func) };
-                if rc == 0i32 && regs >= 0i32 { gpu_store_u64(old, FN_REGS, regs.to_u64()) }
-            }
+            gpu_store_func_regs(s, old, func);
             return old
         }
     }
@@ -1126,11 +1240,7 @@ priv fn gpu_function_add(s: u64, ordinal: i32, name: str, func: u64, param_count
     gpu_store_u64(slot, FN_LEN, len);
     gpu_store_u64(slot, FN_HANDLE, func);
     gpu_store_u64(slot, FN_PARAM_COUNT, param_count);
-    if gpu_fp(s, FP_FUNC_ATTR) != 0u64 {
-        let regs: i32 = 0i32;
-        let rc: i32 = { Sys.cu_func_attr(gpu_fp(s, FP_FUNC_ATTR), mut regs, 4i32, func) };
-        if rc == 0i32 && regs >= 0i32 { gpu_store_u64(slot, FN_REGS, regs.to_u64()) }
-    }
+    gpu_store_func_regs(s, slot, func);
     gpu_store_u64(s, ST_FUNCTION_COUNT, count + 1u64);
     slot
 }
@@ -1165,9 +1275,10 @@ priv fn gpu_module_locked(s: u64, ordinal: i32, image: EmbeddedImage) -> u64 nee
 }
 
 priv fn gpu_function_locked(s: u64, ordinal: i32, name: str) -> u64 needs { Sys } fails { Error } {
+    let cname: Vec<u8> = gpu_cstr_bytes(name)?;
     let cached: u64 = gpu_function_find(s, ordinal, name);
     if cached != 0u64 { return cached }
-    let arch: str = gpu_device_arch(s, gpu_device_slot(s, ordinal));
+    let arch: str = gpu_device_arch(gpu_device_slot(s, ordinal));
     let images: Vec<EmbeddedImage> = embedded_images();
     let matched: bool = false;
     for image in images {
@@ -1175,7 +1286,6 @@ priv fn gpu_function_locked(s: u64, ordinal: i32, name: str) -> u64 needs { Sys 
             matched = true;
             let module: u64 = gpu_module_locked(s, ordinal, image)?;
             let func: u64 = 0u64;
-            let cname: Vec<u8> = gpu_cstr_bytes(name);
             let rc: i32 = { Sys.cu_module_function(gpu_fp(s, FP_MODULE_FUNCTION), mut func, module, cname.view_of()) };
             if rc == 0i32 {
                 let pcount: u64 = gpu_cubin_param_count(image.addr, image.len, name);
@@ -1216,8 +1326,10 @@ priv fn gpu_validate_args(s: u64, func: u64, expected_params: u64, args: Args) n
         let offset: u64 = 0u64;
         let size: u64 = 0u64;
         let rc: i32 = { Sys.cu_func_param_info(fp, func, i, mut offset, mut size) };
-        if rc != 0i32 {
+        if rc == 1i32 {
             fail .InvalidArg { reason: "kernel expects fewer arguments than supplied" }
+        } else if rc != 0i32 {
+            fail gpu_driver_error("cuFuncGetParamInfo", rc)
         }
         if size != args.sizes[i] {
             fail .InvalidArg { reason: "kernel argument size does not match cuFuncGetParamInfo" }
@@ -1242,17 +1354,24 @@ priv fn gpu_launch_invoke(s: u64, func: u64, cfg: Launch, data: [u8], offsets: [
         cfg.grid, cfg.grid_y, cfg.grid_z,
         cfg.block, cfg.block_y, cfg.block_z,
         cfg.smem, cfg.stream,
-        data, offsets, offsets.len(),
+        data, data.len(), offsets, offsets.len(),
         attrs, attrs.len().to_u32(),
         if needs_ex { 1i32 } else { 0i32 },
     )
 }
 
-priv fn gpu_launch_locked(s: u64, sym: str, cfg: Launch, args: Args) needs { Sys } fails { Error } {
+priv fn gpu_validate_launch_cfg(cfg: Launch) fails { Error } {
     if cfg.grid == 0u32 || cfg.grid_y == 0u32 || cfg.grid_z == 0u32
         || cfg.block == 0u32 || cfg.block_y == 0u32 || cfg.block_z == 0u32 {
         fail .InvalidArg { reason: "grid and block dimensions must be nonzero" }
     }
+    if cfg.smem > 0x7fff_ffffu32 {
+        fail .InvalidArg { reason: "dynamic shared memory exceeds i32::MAX bytes" }
+    }
+}
+
+priv fn gpu_launch_locked(s: u64, sym: str, cfg: Launch, args: Args) needs { Sys } fails { Error } {
+    gpu_validate_launch_cfg(cfg)?;
     let fn_slot: u64 = gpu_function_locked(s, cfg.device, sym)?;
     let func: u64 = gpu_load_u64(fn_slot, FN_HANDLE);
     gpu_validate_args(s, func, gpu_load_u64(fn_slot, FN_PARAM_COUNT), args)?;
@@ -1285,32 +1404,60 @@ priv fn gpu_launch_locked(s: u64, sym: str, cfg: Launch, args: Args) needs { Sys
     gpu_store_u64(s, ST_LAST_KERNEL_NAME, gpu_load_u64(fn_slot, FN_NAME))
     gpu_store_u64(s, ST_LAST_KERNEL_LEN, gpu_load_u64(fn_slot, FN_LEN))
     let rc: i32 = gpu_launch_invoke(s, func, cfg, args.data.view_of(), args.offsets.view_of(), attrs.view_of(), needs_ex);
-    gpu_trace_finish(s, tr);
+    if rc == 0i32 { gpu_trace_finish(s, tr) } else { gpu_trace_cancel(s, tr) }
     gpu_check_kernel(s, "cuLaunchKernel", rc)?;
 }
 
+/// Launches embedded kernel symbol `sym` on `config.device` with validated packed `args`.
 pub fn launch_raw(sym: str, config: Launch, args: Args) needs { Sys } fails { Error } {
+    gpu_validate_launch_cfg(config)?;
     gpu_lock();
     defer gpu_unlock();
     let s: u64 = gpu_device_locked(config.device, false)?;
     gpu_launch_locked(s, sym, config, args)?;
 }
 
+/// Launches embedded kernel symbol `sym` on `d`, overriding `config.device` with `d.ordinal()`.
 pub fn Device.launch(d: Device, sym: str, config: Launch, args: Args) needs { Sys } fails { Error } {
     let actual: Launch = config;
     actual.device = d.ord;
     launch_raw(sym, actual, args)?;
 }
 
-pub fn Device.sync(d: Device) needs { Sys } fails { Error } {
+priv fn gpu_sync_begin(ordinal: i32, fp_index: u64) -> (u64, u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
-    let s: u64 = gpu_device_locked(d.ord, false)?;
-    let rc: i32 = { Sys.cu_ctx_sync(gpu_fp(s, FP_CTX_SYNC)) };
-    gpu_check_kernel(s, "cuCtxSynchronize", rc)?;
-    gpu_trace_drain_locked(s);
+    let s: u64 = gpu_device_locked(ordinal, false)?;
+    let slot: u64 = gpu_device_slot(s, ordinal);
+    gpu_store_u64(slot, DEV_BUSY, gpu_load_u64(slot, DEV_BUSY) + 1u64);
+    (s, gpu_fp(s, fp_index))
 }
 
+priv fn gpu_sync_end(s: u64, ordinal: i32, op: str, rc: i32, drain: bool) needs { Sys } fails { Error } {
+    gpu_lock();
+    defer gpu_unlock();
+    let slot: u64 = gpu_device_slot(s, ordinal);
+    let busy: u64 = gpu_load_u64(slot, DEV_BUSY);
+    let next_busy: u64 = if busy > 0u64 { busy - 1u64 } else { 0u64 };
+    gpu_store_u64(slot, DEV_BUSY, next_busy);
+    let retire: bool = next_busy == 0u64 && gpu_load_u64(slot, DEV_CLOSING) != 0u64
+        && gpu_load_u64(slot, DEV_REFS) == 0u64 && gpu_load_u64(slot, DEV_READY) != 0u64;
+    if retire {
+        gpu_device_retire_locked(s, ordinal, slot);
+    } else if drain && rc == 0i32 {
+        gpu_trace_drain_locked(s);
+    }
+    gpu_check_kernel(s, op, rc)?;
+}
+
+/// Synchronizes `d`'s primary context without holding the global driver mutex while blocked.
+pub fn Device.sync(d: Device) needs { Sys } fails { Error } {
+    let (s, fp): (u64, u64) = gpu_sync_begin(d.ord, FP_CTX_SYNC)?;
+    let rc: i32 = Sys.cu_ctx_sync(fp);
+    gpu_sync_end(s, d.ord, "cuCtxSynchronize", rc, true)?;
+}
+
+/// Creates a new CUDA stream on `d` and returns its opaque handle.
 pub fn Device.stream_create(d: Device) -> u64 needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1321,6 +1468,7 @@ pub fn Device.stream_create(d: Device) -> u64 needs { Sys } fails { Error } {
     stream
 }
 
+/// Destroys a CUDA stream previously created on `d`.
 pub fn Device.stream_destroy(d: Device, stream: u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1329,15 +1477,14 @@ pub fn Device.stream_destroy(d: Device, stream: u64) needs { Sys } fails { Error
     gpu_check("cuStreamDestroy_v2", rc)?;
 }
 
+/// Synchronizes `stream` on `d` without holding the global driver mutex while blocked.
 pub fn Device.stream_sync(d: Device, stream: u64) needs { Sys } fails { Error } {
-    gpu_lock();
-    defer gpu_unlock();
-    let s: u64 = gpu_device_locked(d.ord, false)?;
-    let rc: i32 = { Sys.cu_stream_sync(gpu_fp(s, FP_STREAM_SYNC), stream) };
-    gpu_check_kernel(s, "cuStreamSynchronize", rc)?;
-    gpu_trace_drain_locked(s);
+    let (s, fp): (u64, u64) = gpu_sync_begin(d.ord, FP_STREAM_SYNC)?;
+    let rc: i32 = Sys.cu_stream_sync(fp, stream);
+    gpu_sync_end(s, d.ord, "cuStreamSynchronize", rc, true)?;
 }
 
+/// Creates a new CUDA timing event on `d` and returns its opaque handle.
 pub fn Device.event_create(d: Device) -> u64 needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1348,6 +1495,7 @@ pub fn Device.event_create(d: Device) -> u64 needs { Sys } fails { Error } {
     event
 }
 
+/// Destroys a CUDA event previously created on `d`.
 pub fn Device.event_destroy(d: Device, event: u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1356,6 +1504,7 @@ pub fn Device.event_destroy(d: Device, event: u64) needs { Sys } fails { Error }
     gpu_check("cuEventDestroy_v2", rc)?;
 }
 
+/// Records `event` into `stream` (or the default stream when `0`) on `d`.
 pub fn Device.event_record(d: Device, event: u64, stream: u64 = 0u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1364,14 +1513,14 @@ pub fn Device.event_record(d: Device, event: u64, stream: u64 = 0u64) needs { Sy
     gpu_check("cuEventRecord", rc)?;
 }
 
+/// Waits for `event` on `d` to complete without holding the global driver mutex while blocked.
 pub fn Device.event_sync(d: Device, event: u64) needs { Sys } fails { Error } {
-    gpu_lock();
-    defer gpu_unlock();
-    let s: u64 = gpu_device_locked(d.ord, false)?;
-    let rc: i32 = { Sys.cu_event_sync(gpu_fp(s, FP_EVENT_SYNC), event) };
-    gpu_check_kernel(s, "cuEventSynchronize", rc)?;
+    let (s, fp): (u64, u64) = gpu_sync_begin(d.ord, FP_EVENT_SYNC)?;
+    let rc: i32 = Sys.cu_event_sync(fp, event);
+    gpu_sync_end(s, d.ord, "cuEventSynchronize", rc, false)?;
 }
 
+/// Returns elapsed GPU time in milliseconds between completed events `start` and `end`.
 pub fn Device.event_elapsed_ms(d: Device, start: u64, end: u64) -> f64 needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1382,6 +1531,7 @@ pub fn Device.event_elapsed_ms(d: Device, start: u64, end: u64) -> f64 needs { S
     elapsed.to_f64()
 }
 
+/// Begins thread-local CUDA graph capture on `stream`.
 pub fn Device.graph_begin(d: Device, stream: u64 = 0u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1409,6 +1559,7 @@ priv fn gpu_graph_add(s: u64, ordinal: i32, exec: u64, nodes: u64) needs { Sys }
     gpu_store_u64(s, ST_GRAPH_COUNT, count + 1u64);
 }
 
+/// Ends CUDA graph capture on `stream`, instantiates the executable graph, and returns its handle.
 pub fn Device.graph_end(d: Device, stream: u64 = 0u64) -> u64 needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1448,6 +1599,7 @@ priv fn gpu_graph_nodes(s: u64, exec: u64) -> u64 needs { Sys } {
     0u64
 }
 
+/// Launches an instantiated CUDA graph `exec` on `stream`.
 pub fn Device.graph_launch(d: Device, exec: u64, stream: u64 = 0u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1457,10 +1609,11 @@ pub fn Device.graph_launch(d: Device, exec: u64, stream: u64 = 0u64) needs { Sys
     gpu_store_u64(s, ST_LAST_KERNEL_NAME, 0u64)
     gpu_store_u64(s, ST_LAST_KERNEL_LEN, 0u64)
     let rc: i32 = { Sys.cu_graph_launch(gpu_fp(s, FP_GRAPH_LAUNCH), exec, stream) };
-    gpu_trace_finish(s, tr);
+    if rc == 0i32 { gpu_trace_finish(s, tr) } else { gpu_trace_cancel(s, tr) }
     gpu_check("cuGraphLaunch", rc)?;
 }
 
+/// Destroys an instantiated CUDA graph `exec` and removes it from the device cache.
 pub fn Device.graph_destroy(d: Device, exec: u64) needs { Sys } fails { Error } {
     gpu_lock();
     defer gpu_unlock();
@@ -1477,37 +1630,65 @@ pub fn Device.graph_destroy(d: Device, exec: u64) needs { Sys } fails { Error } 
     }
 }
 
-priv fn gpu_clear_device_caches(s: u64, ordinal: i32) -> bool needs { Sys } {
-    let ok: bool = true;
+priv fn gpu_clear_device_caches(s: u64, ordinal: i32, has_ctx: bool) needs { Sys } {
     for i in 0..gpu_load_u64(s, ST_FUNCTION_COUNT) {
         let slot: u64 = s + GPU_FUNCTION_BASE + i * GPU_FUNCTION_STRIDE;
         if gpu_load_u64(slot, FN_HANDLE) != 0u64 && gpu_load_u64(slot, FN_DEVICE).to_i32() == ordinal {
             gpu_store_u64(slot, FN_HANDLE, 0u64);
+            gpu_store_u64(slot, FN_REGS, 0u64);
+            gpu_store_u64(slot, FN_PARAM_COUNT, 0u64);
         }
     }
     for i in 0..gpu_load_u64(s, ST_GRAPH_COUNT) {
         let slot: u64 = s + GPU_GRAPH_BASE + i * GPU_GRAPH_STRIDE;
         if gpu_load_u64(slot, GRAPH_EXEC) != 0u64 && gpu_load_u64(slot, GRAPH_DEVICE).to_i32() == ordinal {
-            let rc: i32 = { Sys.cu_graph_exec_destroy(gpu_fp(s, FP_GRAPH_EXEC_DESTROY), gpu_load_u64(slot, GRAPH_EXEC)) };
-            if rc == 0i32 { gpu_store_u64(slot, GRAPH_EXEC, 0u64) } else { ok = false }
+            if has_ctx {
+                let _ = { Sys.cu_graph_exec_destroy(gpu_fp(s, FP_GRAPH_EXEC_DESTROY), gpu_load_u64(slot, GRAPH_EXEC)) };
+            }
+            gpu_store_u64(slot, GRAPH_EXEC, 0u64);
+            gpu_store_u64(slot, GRAPH_NODES, 0u64);
         }
     }
     for i in 0..gpu_load_u64(s, ST_MODULE_COUNT) {
         let slot: u64 = s + GPU_MODULE_BASE + i * GPU_MODULE_STRIDE;
         if gpu_load_u64(slot, MOD_HANDLE) != 0u64 && gpu_load_u64(slot, MOD_DEVICE).to_i32() == ordinal {
-            let rc: i32 = { Sys.cu_module_unload(gpu_fp(s, FP_MODULE_UNLOAD), gpu_load_u64(slot, MOD_HANDLE)) };
-            if rc == 0i32 { gpu_store_u64(slot, MOD_HANDLE, 0u64) } else { ok = false }
+            if has_ctx {
+                let _ = { Sys.cu_module_unload(gpu_fp(s, FP_MODULE_UNLOAD), gpu_load_u64(slot, MOD_HANDLE)) };
+            }
+            gpu_store_u64(slot, MOD_HANDLE, 0u64);
         }
     }
-    ok
+}
+
+priv fn gpu_device_retire_locked(s: u64, ordinal: i32, slot: u64) needs { Sys } {
+    let ctx: u64 = gpu_load_u64(slot, DEV_CONTEXT);
+    let has_ctx: bool = Sys.cu_ctx_set(gpu_fp(s, FP_CTX_SET), ctx) == 0i32;
+    if has_ctx {
+        gpu_trace_drain_locked(s);
+        // Draining may switch contexts to another device's trace slot; restore this slot's context.
+        has_ctx = Sys.cu_ctx_set(gpu_fp(s, FP_CTX_SET), ctx) == 0i32;
+        if has_ctx {
+            let _ = { Sys.cu_ctx_sync(gpu_fp(s, FP_CTX_SYNC)) };
+            let l2: u64 = gpu_load_u64(slot, DEV_L2_PTR);
+            if l2 != 0u64 {
+                let _ = { Sys.cu_mem_free(gpu_fp(s, FP_MEM_FREE), l2) };
+            }
+        }
+    }
+    gpu_store_u64(slot, DEV_L2_PTR, 0u64);
+    gpu_store_u64(slot, DEV_L2_ALLOC, 0u64);
+    gpu_clear_device_caches(s, ordinal, has_ctx);
+    let _ = { Sys.cu_primary_release(gpu_fp(s, FP_PRIMARY_RELEASE), gpu_load_u64(slot, DEV_HANDLE).to_i32()) };
+    gpu_store_u64(slot, DEV_REFS, 0u64);
+    gpu_store_u64(slot, DEV_CLOSING, 0u64);
+    gpu_store_u64(slot, DEV_READY, 0u64);
 }
 
 /// Drops one `open` reference; lazy `launch_raw` initialization does not invent a reference.
 /// Non-last closes only decrement the count. The last close makes a best-effort attempt to flush
 /// tracing, synchronize, free L2 storage, release cached modules/graphs, and release the primary
-/// context, then always retires the logical device slot. This void API cannot report driver errors;
-/// after a failed driver teardown, unreleased driver resources remain reclaimed only at process
-/// exit.
+/// context (deferred until any in-flight unlocked sync finishes), then retires the logical slot.
+/// Unreleased driver resources after a failed teardown are reclaimed at process exit.
 pub fn Device.close(d: Device) needs { Sys } {
     if !std.os.linux() { return }
     gpu_lock();
@@ -1522,21 +1703,12 @@ pub fn Device.close(d: Device) needs { Sys } {
         gpu_store_u64(slot, DEV_REFS, refs - 1u64);
         return
     }
-    let set_rc: i32 = { Sys.cu_ctx_set(gpu_fp(s, FP_CTX_SET), gpu_load_u64(slot, DEV_CONTEXT)) };
-    if set_rc == 0i32 { gpu_trace_drain_locked(s) }
-    let _ = { Sys.cu_ctx_sync(gpu_fp(s, FP_CTX_SYNC)) };
-    let l2: u64 = gpu_load_u64(slot, DEV_L2_PTR);
-    if l2 != 0u64 {
-        let free_rc: i32 = { Sys.cu_mem_free(gpu_fp(s, FP_MEM_FREE), l2) };
-        if free_rc == 0i32 {
-            gpu_store_u64(slot, DEV_L2_PTR, 0u64);
-            gpu_store_u64(slot, DEV_L2_ALLOC, 0u64);
-        }
-    }
-    let _ = gpu_clear_device_caches(s, d.ord);
-    let _ = { Sys.cu_primary_release(gpu_fp(s, FP_PRIMARY_RELEASE), gpu_load_u64(slot, DEV_HANDLE).to_i32()) };
     gpu_store_u64(slot, DEV_REFS, 0u64);
-    gpu_store_u64(slot, DEV_READY, 0u64);
+    if gpu_load_u64(slot, DEV_BUSY) != 0u64 {
+        gpu_store_u64(slot, DEV_CLOSING, 1u64);
+        return
+    }
+    gpu_device_retire_locked(s, d.ord, slot);
 }
 
 priv const TR_ACTIVE: u64 = 0u64;
@@ -1560,8 +1732,8 @@ priv const TR_REGS: u64 = 136u64;
 
 priv fn gpu_env(name: str) -> str needs { Sys } {
     if !std.os.linux() { return "" }
+    let .Ok(cname) = (try gpu_cstr_bytes(name)) else { return "" };
     let buf: Vec<u8> = Vec.filled(4096u64, 0u8);
-    let cname: Vec<u8> = gpu_cstr_bytes(name);
     let n: i64 = Sys.getenv(cname.view_of(), mut buf.slice_mut(0u64, 4096u64), 4096u64);
     if n <= 0i64 { return "" }
     let len: u64 = n.to_u64();
@@ -1580,13 +1752,19 @@ priv fn gpu_line_raw(mut out: Vec<u8>, addr: u64, len: u64) needs { Sys } {
 }
 
 priv fn gpu_trace_write(s: u64, bytes: Vec<u8>) needs { Sys } {
-    if bytes.len() == 0u64 { return }
+    if bytes.len() == 0u64 || gpu_load_u64(s, ST_TRACE_ENV) != 2u64 { return }
     let fd: i32 = gpu_load_u64(s, ST_TRACE_FD).to_i32();
     let written: u64 = 0u64;
     while written < bytes.len() {
         let rem: u64 = bytes.len() - written;
         let n: i64 = Sys.write_fd(fd, bytes.view_of()[written..], rem);
-        if n <= 0i64 { break }
+        if n < 0i64 {
+            let _ = Sys.close_fd(fd);
+            gpu_store_u64(s, ST_TRACE_FD, 0u64);
+            gpu_store_u64(s, ST_TRACE_ENV, 1u64);
+            break
+        }
+        if n == 0i64 { break }
         written += n.to_u64();
     }
 }
@@ -1600,31 +1778,28 @@ priv fn gpu_trace_header_locked(s: u64, ordinal: i32) needs { Sys } {
     line.push_bytes(" device=");
     gpu_line_raw(mut line, slot + DEV_NAME, gpu_load_u64(slot, DEV_NAME_LEN));
     line.push_bytes(" arch=");
-    let arch: str = gpu_device_arch(s, slot);
+    let arch: str = gpu_device_arch(slot);
     line.push_bytes(arch);
     line.push_bytes(" uuid=");
-    for i in 0..16u64 {
-        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { line.push(45u8) }
-        let b: u8 = gpu_load_u8(slot, DEV_UUID + i);
-        line.push(gpu_hex_digit(b >> 4u8));
-        line.push(gpu_hex_digit(b & 15u8));
-    }
+    gpu_push_uuid(mut line, slot);
     line.push(10u8);
     gpu_trace_write(s, line);
     gpu_store_u64(s, ST_TRACE_HEADER, 1u64);
 }
 
+// Opens the BLOOD_GPU_TRACE descriptor once (O_CLOEXEC, O_NOFOLLOW, 0600); on write error
+// gpu_trace_write closes and disables it, otherwise it remains open for the process lifetime.
 priv fn gpu_trace_init_locked(s: u64, ordinal: i32) needs { Sys } {
     if gpu_load_u64(s, ST_TRACE_ENV) == 0u64 {
         let path: str = gpu_env("BLOOD_GPU_TRACE");
-        let mode: str = gpu_env("BLOOD_GPU_TRACE_MODE");
-        gpu_store_u64(s, ST_TRACE_MODE, if mode == "cupti" { 1u64 } else { 0u64 });
-        // Only the honest events backend is implemented; never relabel event records as CUPTI.
-        if path == "" || path == "0" || mode == "cupti" {
+        if path == "" || path == "0" {
             gpu_store_u64(s, ST_TRACE_ENV, 1u64);
         } else {
-            let cpath: Vec<u8> = gpu_cstr_bytes(path);
-            let fd: i32 = { Sys.open_path(cpath.view_of(), 1089i32, 420u32) };
+            let .Ok(cpath) = (try gpu_cstr_bytes(path)) else {
+                gpu_store_u64(s, ST_TRACE_ENV, 1u64);
+                return
+            };
+            let fd: i32 = { Sys.open_path(cpath.view_of()) };
             if fd < 0i32 {
                 gpu_store_u64(s, ST_TRACE_ENV, 1u64);
             } else {
@@ -1638,7 +1813,7 @@ priv fn gpu_trace_init_locked(s: u64, ordinal: i32) needs { Sys } {
 
 priv fn gpu_now_ns() -> u64 needs { Sys } {
     let ts: CudaTimespec = CudaTimespec { sec: 0i64, nsec: 0i64 };
-    let rc: i32 = { Sys.clock_gettime(1i32, mut ts) };
+    let rc: i32 = { Sys.clock_gettime(mut ts) };
     if rc != 0i32 || ts.sec < 0i64 || ts.nsec < 0i64 { return 0u64 }
     ts.sec.to_u64() * 1000000000u64 + ts.nsec.to_u64()
 }
@@ -1665,6 +1840,10 @@ priv fn gpu_trace_begin(s: u64, ordinal: i32, kind: u64, stream: u64,
     let slot: u64 = gpu_trace_slot_free(s);
     if slot == 0u64 {
         gpu_trace_drain_locked(s);
+        let dev_slot: u64 = gpu_device_slot(s, ordinal);
+        if Sys.cu_ctx_set(gpu_fp(s, FP_CTX_SET), gpu_load_u64(dev_slot, DEV_CONTEXT)) != 0i32 {
+            return GPU_TRACE_NONE
+        }
         slot = gpu_trace_slot_free(s);
         if slot == 0u64 { return GPU_TRACE_NONE }
     }
@@ -1736,9 +1915,8 @@ priv fn gpu_trace_finish(s: u64, slot: u64) needs { Sys } {
     gpu_store_u64(slot, TR_ACTIVE, 1u64);
 }
 
-priv fn gpu_trace_number(mut line: Vec<u8>, label: str, value: u64) {
+priv fn gpu_trace_number(mut line: Vec<u8>, value: u64) {
     line.push(9u8);
-    line.push_bytes(label);
     line.push_u64(value);
 }
 
@@ -1753,13 +1931,12 @@ priv fn gpu_trace_emit(s: u64, slot: u64, duration: u64) needs { Sys } {
         gpu_line_raw(mut line, gpu_load_u64(slot, TR_NAME), gpu_load_u64(slot, TR_NAME_LEN));
     } else if kind == TRACE_H2D { line.push_bytes("h2d") }
     else if kind == TRACE_D2H { line.push_bytes("d2h") }
-    else if kind == TRACE_D2D { line.push_bytes("d2d") }
     else if kind == TRACE_MEMSET { line.push_bytes("memset") }
     else { line.push_bytes("graph") };
-    gpu_trace_number(mut line, "", gpu_load_u64(slot, TR_DEVICE));
-    gpu_trace_number(mut line, "", gpu_load_u64(slot, TR_STREAM));
-    gpu_trace_number(mut line, "", gpu_load_u64(slot, TR_START_NS));
-    gpu_trace_number(mut line, "", duration);
+    gpu_trace_number(mut line, gpu_load_u64(slot, TR_DEVICE));
+    gpu_trace_number(mut line, gpu_load_u64(slot, TR_STREAM));
+    gpu_trace_number(mut line, gpu_load_u64(slot, TR_START_NS));
+    gpu_trace_number(mut line, duration);
     if kind == TRACE_KERNEL {
         line.push(9u8);
         line.push_u64(gpu_load_u64(slot, TR_GX)); line.push(44u8);
@@ -1769,10 +1946,10 @@ priv fn gpu_trace_emit(s: u64, slot: u64, duration: u64) needs { Sys } {
         line.push_u64(gpu_load_u64(slot, TR_BX)); line.push(44u8);
         line.push_u64(gpu_load_u64(slot, TR_BY)); line.push(44u8);
         line.push_u64(gpu_load_u64(slot, TR_BZ));
-        gpu_trace_number(mut line, "", gpu_load_u64(slot, TR_SMEM));
-        gpu_trace_number(mut line, "", gpu_load_u64(slot, TR_REGS));
+        gpu_trace_number(mut line, gpu_load_u64(slot, TR_SMEM));
+        gpu_trace_number(mut line, gpu_load_u64(slot, TR_REGS));
     } else {
-        gpu_trace_number(mut line, "", gpu_load_u64(slot, TR_BYTES));
+        gpu_trace_number(mut line, gpu_load_u64(slot, TR_BYTES));
     }
     line.push(10u8);
     gpu_trace_write(s, line);
@@ -1783,6 +1960,19 @@ priv fn gpu_trace_drain_locked(s: u64) needs { Sys } {
     for i in 0..GPU_TRACE_SLOTS {
         let slot: u64 = s + GPU_TRACE_BASE + i * GPU_TRACE_STRIDE;
         if gpu_load_u64(slot, TR_ACTIVE) != 0u64 {
+            let dev_ord: u64 = gpu_load_u64(slot, TR_DEVICE);
+            let ctx_ok: bool = if dev_ord < GPU_MAX_DEVICES {
+                let dev_slot: u64 = s + GPU_DEVICE_BASE + dev_ord * GPU_DEVICE_STRIDE;
+                if gpu_load_u64(dev_slot, DEV_READY) != 0u64 {
+                    Sys.cu_ctx_set(gpu_fp(s, FP_CTX_SET), gpu_load_u64(dev_slot, DEV_CONTEXT)) == 0i32
+                } else { false }
+            } else { false };
+            if !ctx_ok {
+                gpu_store_u64(slot, TR_START, 0u64);
+                gpu_store_u64(slot, TR_END, 0u64);
+                gpu_store_u64(slot, TR_ACTIVE, 0u64);
+                continue
+            }
             let sync_rc: i32 = {
                 Sys.cu_event_sync(gpu_fp(s, FP_EVENT_SYNC), gpu_load_u64(slot, TR_END))
             };

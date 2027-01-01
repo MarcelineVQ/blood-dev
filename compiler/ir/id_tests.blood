@@ -52,7 +52,6 @@ test "std.nvptx and gpu.cuda origins are their blood.origin.v1 derivations" {
     assert GPU_CUDA_BUF_ORIGIN == derived_origin("gpu.cuda", "Buf")
     assert GPU_CUDA_LAUNCH_ORIGIN == derived_origin("gpu.cuda", "Launch")
     assert GPU_CUDA_ARGS_ORIGIN == derived_origin("gpu.cuda", "Args")
-    assert GPU_CUDA_ERROR_ORIGIN == derived_origin("gpu.cuda", "Error")
 }
 
 priv struct ColViewRow { priv label: str, priv items: Vec<u64> }

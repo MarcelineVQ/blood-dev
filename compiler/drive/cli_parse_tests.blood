@@ -2969,6 +2969,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     }
     assert bh.contains("ARCH[,ARCH...]")
     assert pa(["build", "app.main", "-o", "out", "--gpu-arch=sm_89,sm_90a"])?.cmd is Command.Build { gpu_arch: "sm_89,sm_90a", gpu_emit: .Off, .. }
+    assert pa(["build", "app.main", "-o", "out", "--gpu-arch= sm_89 , sm_90a , sm_89 "])?.cmd is Command.Build { gpu_arch: "sm_89,sm_90a", gpu_emit: .Off, .. }
     assert (try pa(["build", "app.main", "-o", "out.ll", "--emit=ir", "--gpu-arch=sm_89"])) is .Err(CliError.BadOperand { .. })
     assert (try pa(["build", "app.main", "-o", "out.ptx", "--emit=ptx", "--gpu-arch=sm_89,sm_90a"])) is .Err(CliError.BadOperand { .. })
     for (flag, val) in [

@@ -839,7 +839,7 @@ priv fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed:
         }
         let gpu_cfg = blood.emit.EmitConfig {
             purpose,
-            emitter: h.identity.emitter.clone(),
+            emitter: compiler.unit_emitter_id_sanitizer(h.identity.emitter, sanitizer),
             cc: cc.clone(),
             cc_path: cc_path.clone(),
             host_cache: gpu_cache,
@@ -1093,7 +1093,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
             }
             let gpu_cfg = blood.emit.EmitConfig {
                 purpose,
-                emitter: h.identity.emitter.clone(),
+                emitter: compiler.unit_emitter_id_sanitizer(h.identity.emitter, sanitizer),
                 cc,
                 cc_path: cc_path.clone(),
                 host_cache: .None,
@@ -1102,6 +1102,9 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
                 blood.emit.gpu_images_object(t.target, h.gpu_record.view_of(), gpu_cfg, dir)?
             } catch {
                 why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, t.name), .Compact) }
+            }
+            if !blood.emit.obj_receipt_regular(gpu_obj) {
+                fail HostRefusal { text: "object changed under the test build: $gpu_obj" }
             }
             native.inputs.native_objs.push(gpu_obj)
             let gpu_pgo_text = blood.emit.emit_format_pgo_report(gpu_pgo)

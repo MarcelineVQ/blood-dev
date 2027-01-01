@@ -2,18 +2,18 @@
 ///
 /// Trust boundary:
 /// - Linking `gpu.cuda` compiles `cuda_shim.c` and dynamically loads `libcuda.so.1` on Linux at
-///   runtime. Native code runs with full host process privileges; Blood does not sandbox it.
-/// - Every operation on `Sys` is `priv fn` and direct (no `@indirect`), so Blood code in
-///   `pkg/gpu/cuda` and its callers need no raw-pointer or unsafe capabilities.
+///   runtime. `allow_ffi: true` is trusted native code running with full host process privileges;
+///   Blood does not sandbox `cuda_shim.c` or `libcuda.so.1`.
+/// - Every operation on `Sys` is `priv fn` and direct (no `@indirect`); raw address arithmetic and
+///   driver dispatch are confined to the trusted C shim rather than exposed to callers.
 /// - Wire `provide { gpu.cuda.Sys }` at an authorized root after declaring
 ///   `Dep { name: "gpu.cuda", allow_ffi: true }`.
-namespace gpu.cuda;
+namespace gpu.cuda
 
 @derive(Copy)
 @repr(C)
 priv struct CudaTimespec { priv sec: i64, priv nsec: i64 }
 
-@derive(Copy)
 @repr(C)
 priv struct CudaLaunchAttribute { priv id: u32, priv pad: u32, priv value: [u64; 8] }
 
@@ -32,15 +32,16 @@ pub shareable extern service Sys {
     priv fn copy_from_addr(@ptr mut dst: [u8], src_addr: u64, n: u64) = "blood_cuda_copy_from_addr";
     priv fn cstr_len(addr: u64, max_len: u64) -> u64 = "blood_cuda_cstr_len";
     priv fn write_fd(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "blood_cuda_write_fd";
+    priv fn close_fd(fd: i32) -> i32 = "blood_cuda_close_fd";
     priv fn getenv(@ptr name: [u8], @ptr mut out: [u8], cap: u64) -> i64 = "blood_cuda_getenv";
 
-    priv fn dlopen(@ptr path: [u8], flags: i32) -> u64 = "blood_cuda_dlopen";
+    priv fn dlopen(@ptr path: [u8]) -> u64 = "blood_cuda_dlopen";
     priv fn dlsym(handle: u64, @ptr name: [u8]) -> u64 = "blood_cuda_dlsym";
     priv fn dlerror() -> u64 = "blood_cuda_dlerror";
     priv fn mmap_anon(bytes: u64) -> u64 = "blood_cuda_mmap";
     priv fn munmap(addr: u64, bytes: u64) -> i32 = "blood_cuda_munmap";
-    priv fn open_path(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "blood_cuda_open_path";
-    priv fn clock_gettime(clock: i32, mut ts: CudaTimespec) -> i32 = "blood_cuda_clock_gettime";
+    priv fn open_path(@ptr path: [u8]) -> i32 = "blood_cuda_open_path";
+    priv fn clock_gettime(mut ts: CudaTimespec) -> i32 = "blood_cuda_clock_gettime";
 
     priv fn cu_init(fp: u64, flags: u32) -> i32 = "blood_cuda_cu_init";
     priv fn cu_device_get(fp: u64, mut out: i32, ordinal: i32) -> i32 = "blood_cuda_cu_device_get";
@@ -82,8 +83,10 @@ pub shareable extern service Sys {
     priv fn cu_event_sync(fp: u64, event: u64) -> i32 = "blood_cuda_cu_event_sync";
     priv fn cu_event_elapsed(fp: u64, mut out: f32, start: u64, end: u64) -> i32 = "blood_cuda_cu_event_elapsed";
 
-    priv fn htod_u8(fp: u64, dst: u64, @ptr src: [u8], bytes: u64, stream: u64) -> i32 = "blood_cuda_htod_u8";
-    priv fn dtoh_u8(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64, stream: u64) -> i32 = "blood_cuda_dtoh_u8";
+    priv fn htod_u8(fp: u64, dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "blood_cuda_htod_u8";
+    priv fn htod_u8_async(fp: u64, dst: u64, @ptr src: [u8], bytes: u64, stream: u64) -> i32 = "blood_cuda_htod_u8_async";
+    priv fn dtoh_u8(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64) -> i32 = "blood_cuda_dtoh_u8";
+    priv fn dtoh_u8_async(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64, stream: u64) -> i32 = "blood_cuda_dtoh_u8_async";
 
     priv fn launch(
         fp: u64,
@@ -93,6 +96,7 @@ pub shareable extern service Sys {
         smem: u32,
         stream: u64,
         @ptr data: [u8],
+        data_len: u64,
         @ptr offsets: [u64],
         n_args: u64,
         @ptr attrs: [CudaLaunchAttribute],

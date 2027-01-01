@@ -3140,7 +3140,7 @@ priv fn validate_test_verdict_io(req: TestRequest) -> Option<(str, str)> {
 
 priv fn parse_gpu_arch_csv(verb: str, raw: str) -> str fails { CliError } {
     match blood.emit.nvptx_parse_arch_list(raw) {
-        .Ok(_) => raw.clone(),
+        .Ok(arches) => std.text.join(arches, ","),
         .Err(err) => fail CliError.BadOperand { verb: verb.clone(), arg: raw.clone(), want: err.message, refusal: true },
     }
 }
