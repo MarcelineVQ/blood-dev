@@ -4,7 +4,7 @@
 /// NVPTX backend lowers each `gpu_*` intrinsic. Calling these intrinsics is restricted to
 /// `@kernel` and `@device` functions in a local package declaring `ffi: Ffi { gpu: true }`.
 /// The CUDA Driver API host runtime and embedded-cubin loader live in `pkg/gpu/cuda`.
-namespace std.nvptx;
+namespace std.nvptx
 
 /// Typed 64-bit GPU global-memory address.
 @repr(transparent)

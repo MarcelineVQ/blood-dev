@@ -102,6 +102,9 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
 /// `blood.drive.catalog-decls-chunk.v3`, `blood.drive.accepted-catalog.v3`,
 /// `blood.drive.staged-catalog.v4`, `blood.drive.checkout-content.v10`, and
 /// `blood.drive.checkout-policy.v8`.
+/// Format 65 replaces the embedded `blood.Sigs` table on `InstCallbackEntry` with `env_slots` and
+/// non-`Definition` `env_extra` rows, reloading `Definition` rows from tracked `Contract` facets
+/// (`b2.query.instance.v8`).
 /// Format 64 adds `InlineBlockMeta.fail_leave` for unwinding enclosing scopes when forwarding a
 /// caller block's uncaught failure through a nested inline closure (`blood.cfg.v13`,
 /// `blood.block.expand.cfg.v13`, `blood.block.inst.cfg.v13`, `blood.cfg.instance.v13`,

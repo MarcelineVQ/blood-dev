@@ -138,13 +138,6 @@ pub fn ptx_spec_encode(spec: PtxSpec) -> str {
     out
 }
 
-priv fn ptx_read_u32_le(bytes: Vec<u8>, at: u64) -> u64 {
-    bytes[at].to_u64()
-        | (bytes[at + 1u64].to_u64() << 8u64)
-        | (bytes[at + 2u64].to_u64() << 16u64)
-        | (bytes[at + 3u64].to_u64() << 24u64)
-}
-
 pub fn ptx_spec_decode(name: str) -> Option<PtxSpec> {
     if !is_ptx_intrinsic_name(name) { return .None }
     let hex = name[PTX_INTRINSIC_PREFIX.len()..]
@@ -160,11 +153,11 @@ pub fn ptx_spec_decode(name: str) -> Option<PtxSpec> {
     if (pure && memory) || (pure && readonly) || (readonly && memory) { return .None }
     if (pure || readonly) && sideeffect { return .None }
     let infer = (flags & PTX_FLAG_INFER) != 0u8
-    let asm_len = ptx_read_u32_le(raw, 1u64)
+    let asm_len = std.bytes.load_u32_le(raw.view_of(), 1u64).to_u64()
     if asm_len == 0u64 || asm_len > 16384u64 { return .None }
     let asm_end = 5u64 + asm_len
     if asm_end > raw.len() || raw.len() - asm_end < 4u64 { return .None }
-    let cons_len = ptx_read_u32_le(raw, asm_end)
+    let cons_len = std.bytes.load_u32_le(raw.view_of(), asm_end).to_u64()
     let max_cons_len: u64 = if infer { 2048u64 } else { 1024u64 }
     if cons_len > max_cons_len { return .None }
     let cons_start = asm_end + 4u64
