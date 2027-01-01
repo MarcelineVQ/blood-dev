@@ -1426,7 +1426,7 @@ priv fn import_kernel_flag(d: ImportDecl, cand: blood.ingest.Candidate, record_a
     if d.name.pkg == "std" { return false }
     let at = record_at.get_cloned(d.binding.form) ?? fail ImportFault.Malformed("missing slot form of ${d.binding.name}")
     let payload = cand.records[at.to_u64()].payload.view_of()
-    if qv2_peek_fn_may_have_trailer(payload) is .Some(false) { return false }
+    if peek_fn_may_have_trailer(payload) is .Some(false) { return false }
     let sf = blood.ingest.slot_form_decode_view(payload)
         ?? fail ImportFault.Rejected([qv2_fault(d.binding.path, "this declaration's slot form does not decode")])
     let first = sf.canon.get_cloned(0) ?? return false
