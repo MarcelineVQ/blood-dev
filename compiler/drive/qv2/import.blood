@@ -227,17 +227,34 @@ priv fn PkgMemo.number(mut memo: PkgMemo, name: str) -> u32 {
     k
 }
 
-pub fn ImportSites.context(sites: ImportSites, name: blood_core.DefName) -> Option<blood.diag.StoreSpanContext> {
-    let site = sites.names.get_view(name) ?? return .None
-    let item_text = std.bytes.to_str(sites.payloads[site.text].view_of()) ?? return .None
+/// Borrowed `Shareable` presentation tables of [[ImportSites]] for callers that must not capture
+/// `sites.library`'s `Pinned` `std.rt.ReadView`.
+@derive(Copy)
+priv struct ImportSiteText {
+    names: view Map<blood_core.DefName, ImportSite>
+    anchors: view Map<blood.ingest.Lineage, blood.ingest.ItemAnchor>
+    payloads: view Vec<Vec<u8>>
+}
+
+priv fn import_site_text(sites: ImportSites) -> ImportSiteText from { sites } {
+    ImportSiteText { names: sites.names, anchors: sites.anchors, payloads: sites.payloads }
+}
+
+priv fn import_site_context(text: ImportSiteText, name: blood_core.DefName) -> Option<blood.diag.StoreSpanContext> {
+    let site = text.names.get_view(name) ?? return .None
+    let item_text = std.bytes.to_str(text.payloads[site.text].view_of()) ?? return .None
     let smap = blood.codec.unpack_bytes<blood.ingest.SourceMap>(
-        sites.payloads[site.map].view_of()
+        text.payloads[site.map].view_of()
     ) ?? return .None
     let pres = blood.Presentation {
         name: blood.declared_join(name.ns, name.label), docs: "", slots: []
         locals: smap.locals.clone(), type_params: smap.type_params.clone()
     }
-    .Some(blood.diag.StoreSpanContext { path: site.path.clone(), item_text, smap, anchor: sites.anchors.get_cloned(site.lineage), pres })
+    .Some(blood.diag.StoreSpanContext { path: site.path.clone(), item_text, smap, anchor: text.anchors.get_cloned(site.lineage), pres })
+}
+
+pub fn ImportSites.context(sites: ImportSites, name: blood_core.DefName) -> Option<blood.diag.StoreSpanContext> {
+    import_site_context(import_site_text(sites), name)
 }
 
 fn restore_sites(mut sites: ImportSites, lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, workers: u64, packages: Map<blood.PackageId, str>) {
@@ -1424,11 +1441,10 @@ priv fn qv2_private(move form: blood.ingest.SlotForm, d: ImportDecl) -> blood.in
 /// Decode the already-captured function form to catalog its kernel bit without any K2 fetch.
 priv fn import_kernel_flag(d: ImportDecl, cand: blood.ingest.Candidate, record_at: Map<blood.Hash, u32>) -> bool fails { ImportFault } {
     if d.name.pkg == "std" { return false }
-    if qv2_peek_slot_form(d, cand, record_at) is .Some((tb, _)) && !(blood.codec.def_tag_of(tb) is .Some(.Fn)) {
-        return false
-    }
     let at = record_at.get_cloned(d.binding.form) ?? fail ImportFault.Malformed("missing slot form of ${d.binding.name}")
-    let sf = blood.ingest.slot_form_decode_view(cand.records[at.to_u64()].payload.view_of())
+    let payload = cand.records[at.to_u64()].payload.view_of()
+    if peek_fn_may_have_trailer(payload) is .Some(false) { return false }
+    let sf = blood.ingest.slot_form_decode_view(payload)
         ?? fail ImportFault.Rejected([qv2_fault(d.binding.path, "this declaration's slot form does not decode")])
     let first = sf.canon.get_cloned(0) ?? return false
     if !(blood.codec.def_tag_of(first) is .Some(.Fn)) { return false }

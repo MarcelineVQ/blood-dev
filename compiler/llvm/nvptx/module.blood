@@ -1,6 +1,6 @@
-/// NVPTX whole-module emission: reachable, allocation-free Blood bodies plus PTX kernel entries.
-/// The host LLVM target is used only as the 64-bit little-endian ABI/layout carrier; the module's
-/// datalayout, triple, entry linkage and attribute groups are NVPTX-specific.
+/// NVPTX64 whole-module emission: reachable, allocation-free Blood bodies plus PTX kernel entries.
+/// Emits directly against `LlvmTarget.Nvptx64` with an exhaustive `BirOp`/`BirTerminator` allowlist
+/// and structured tracking of strings, glue, TLS, trap rows, dynamic shared memory, and globals.
 namespace compiler;
 
 pub struct NvptxEmitOptions {
@@ -32,8 +32,29 @@ priv fn nvptx_const_row(m: BirModule, def: u32) -> Option<u64> {
     Option.None
 }
 
-priv fn nvptx_forbidden_op(op: BirOp) -> bool {
+/// Exhaustive allowlist of BIR operations permitted in an NVPTX64 module (no wildcard arm so
+/// newly added `BirOp` variants must be classified explicitly).
+priv fn nvptx_op_allowed(op: BirOp) -> bool {
     match op {
+        BirOp.Const { .. } | BirOp.LoadConstDef { .. } | BirOp.Copy { .. }
+        | BirOp.Unary { .. } | BirOp.Binary { .. } | BirOp.Cast { .. }
+        | BirOp.MathUnary { .. } | BirOp.BlackBox { .. } | BirOp.CarryArith { .. }
+        | BirOp.TypeSize { .. }
+        | BirOp.LaneBinary { .. } | BirOp.LaneSplat { .. } | BirOp.LaneGet { .. }
+        | BirOp.LaneOp { .. }
+        | BirOp.MakeStruct { .. } | BirOp.MakeTuple { .. } | BirOp.MakeArrayRepeat { .. }
+        | BirOp.ExtractField { .. } | BirOp.MakeEnum { .. } | BirOp.ExtractEnumTag { .. }
+        | BirOp.ExtractEnumField { .. }
+        | BirOp.LoadPlace { .. } | BirOp.StorePlace { .. } | BirOp.DropSlot { .. }
+        | BirOp.TakeSlot { .. } | BirOp.SwapPlaces { .. } | BirOp.LendPlace { .. }
+        | BirOp.CheckBounds { .. }
+        | BirOp.LoadLe { .. } | BirOp.StoreLe { .. } | BirOp.SliceSub { .. } | BirOp.SliceLen { .. }
+        | BirOp.Call { .. }
+        | BirOp.AtomicLoad { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
+        | BirOp.AtomicCmpXchg { .. } | BirOp.AtomicFence { .. } | BirOp.AtomicAddr { .. }
+        | BirOp.ContractBegin | BirOp.ContractEnd
+        | BirOp.Ptx { .. } => true,
+
         BirOp.CallFn { .. } | BirOp.CCall { .. } | BirOp.MakeFn { .. } | BirOp.MakeStackFn { .. }
         | BirOp.StrPush { .. } | BirOp.StrConst { .. } | BirOp.StrLen { .. } | BirOp.StrSlice { .. }
         | BirOp.StrEq { .. } | BirOp.StrByte { .. } | BirOp.StrConcat { .. } | BirOp.StrFromChar { .. }
@@ -65,8 +86,16 @@ priv fn nvptx_forbidden_op(op: BirOp) -> bool {
         | BirOp.SiteHere { .. }
         | BirOp.CryptoSha256Blocks { .. } | BirOp.CryptoSha512Blocks { .. }
         | BirOp.CryptoSha1Blocks { .. } | BirOp.CryptoAesCtrXor { .. }
-        | BirOp.CryptoGhashBlocks { .. } => true,
-        _ => false,
+        | BirOp.CryptoGhashBlocks { .. } => false,
+    }
+}
+
+/// Exhaustive allowlist of BIR terminators permitted in an NVPTX64 module.
+priv fn nvptx_term_allowed(term: BirTerminator) -> bool {
+    match term {
+        BirTerminator.Jump { .. } | BirTerminator.Branch { .. } | BirTerminator.Switch { .. }
+        | BirTerminator.Return { .. } | BirTerminator.Trap { .. } => true,
+        BirTerminator.Interrupt { .. } => false,
     }
 }
 
@@ -82,9 +111,12 @@ priv fn nvptx_admit_function(f: BirFunction) fails { BodyGap } {
             if inst_op is BirOp.Binary { op, .. } && op is BirBinOp.Clmul {
                 fail BodyGap { reason: "NVPTX does not support carry-less multiply" }
             }
-            if nvptx_forbidden_op(inst_op) {
+            if !nvptx_op_allowed(inst_op) {
                 fail BodyGap { reason: "NVPTX reached a host-only or owning BIR operation" }
             }
+        }
+        if !nvptx_term_allowed(f.blocks[bi].term) {
+            fail BodyGap { reason: "NVPTX reached a host-only BIR terminator" }
         }
     }
 }
@@ -157,6 +189,88 @@ priv fn nvptx_reachable_traps(m: BirModule, fn_traps: [u64], root: u64) -> u64 {
     total
 }
 
+priv fn nvptx_ir_ident_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '.' || b == '$' || b == '-'
+}
+
+/// Collect every LLVM global token (`@name` or `@"..."`) in `text`, skipping quoted string
+/// literals (such as inline PTX assembly and debug metadata) and `;` line comments.
+priv fn nvptx_collect_global_refs(text: str) -> (Set<str>, Vec<str>) {
+    let out: Set<str> = Set.new()
+    let order: Vec<str> = Vec.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == ';' {
+            while i < n && text.byte(i) != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '"' {
+            i += 1u64
+            while i < n && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            }
+            if i < n { i += 1u64 }
+            continue
+        }
+        if b == '@' && i + 1u64 < n {
+            let start = i
+            if text.byte(i + 1u64) == '"' {
+                i += 2u64
+                while i < n && text.byte(i) != '"' {
+                    if text.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+                }
+                if i < n { i += 1u64 }
+                let tok = text[start..i].clone()
+                if out.insert(tok.clone()) { order.push(tok) }
+                continue
+            }
+            if nvptx_ir_ident_byte(text.byte(i + 1u64)) {
+                i += 1u64
+                while i < n && nvptx_ir_ident_byte(text.byte(i)) { i += 1u64 }
+                let tok = text[start..i].clone()
+                if out.insert(tok.clone()) { order.push(tok) }
+                continue
+            }
+        }
+        i += 1u64
+    }
+    (out, order)
+}
+
+/// Allowlist of portable and NVVM LLVM intrinsic names (without leading `@`).
+priv fn nvptx_intrinsic_allowed(name: str) -> bool {
+    if name == "llvm.trap" || name == "llvm.assume"
+        || name == "llvm.experimental.noalias.scope.decl"
+        || name == "llvm.memcpy.p0.p0.i64" || name == "llvm.memmove.p0.p0.i64"
+        || name == "llvm.memset.p0.i64"
+        || name == "llvm.lifetime.start.p0" || name == "llvm.lifetime.end.p0"
+    {
+        return true
+    }
+    let prefixes: [str; 38] = [
+        "llvm.nvvm.",
+        "llvm.sadd.with.overflow.", "llvm.uadd.with.overflow.",
+        "llvm.ssub.with.overflow.", "llvm.usub.with.overflow.",
+        "llvm.smul.with.overflow.", "llvm.umul.with.overflow.",
+        "llvm.sadd.sat.", "llvm.uadd.sat.", "llvm.ssub.sat.", "llvm.usub.sat.",
+        "llvm.ctlz.", "llvm.cttz.", "llvm.ctpop.",
+        "llvm.bswap.", "llvm.bitreverse.", "llvm.fshl.", "llvm.fshr.",
+        "llvm.smin.", "llvm.smax.", "llvm.umin.", "llvm.umax.", "llvm.abs.",
+        "llvm.fabs.", "llvm.sqrt.", "llvm.floor.", "llvm.ceil.", "llvm.trunc.",
+        "llvm.round.", "llvm.roundeven.", "llvm.rint.", "llvm.nearbyint.",
+        "llvm.copysign.", "llvm.minnum.", "llvm.maxnum.", "llvm.minimum.",
+        "llvm.maximum.", "llvm.fma.",
+    ]
+    for p in prefixes {
+        if name.starts_with(p) { return true }
+    }
+    name.starts_with("llvm.fmuladd.") || name.starts_with("llvm.expect.")
+        || name.starts_with("llvm.vector.reduce.")
+}
+
 priv fn nvptx_push_decl(mut out: str, mut names: Set<str>, name: str, declaration: str) {
     let key = if name.starts_with("@") { name[1..].clone() } else { name.clone() }
     if names.insert(key) {
@@ -165,25 +279,47 @@ priv fn nvptx_push_decl(mut out: str, mut names: Set<str>, name: str, declaratio
     }
 }
 
-priv fn nvptx_push_gpu_decls(mut out: str, mut names: Set<str>, functions_ir: str) {
+priv fn nvptx_admit_emit_row(
+    row: EmitRow,
+    body_sym_set: Set<str>,
+    mut decls: str,
+    mut decl_names: Set<str>,
+) fails { BodyGap } {
+    let RowKind.Declare { kind } = row.kind else {
+        fail BodyGap { reason: "NVPTX emission rejected non-declaration row '${row.key}'" }
+    }
+    let bare = if row.key.starts_with("@") { row.key[1..].clone() } else { row.key.clone() }
+    let full = "@$bare"
+    if kind is DeclKind.UserFn && body_sym_set.contains(full) { return }
+    if !nvptx_intrinsic_allowed(bare) {
+        fail BodyGap { reason: "NVPTX emission rejected unsupported declaration '$full'" }
+    }
+    if bare == "llvm.trap" {
+        nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", "declare void @llvm.trap() noreturn nounwind\n")
+    } else {
+        nvptx_push_decl(mut decls, mut decl_names, bare, row.text)
+    }
+}
+
+priv fn nvptx_push_gpu_decls(mut out: str, mut names: Set<str>, used: Set<str>) {
     for family in ["tid", "ntid", "ctaid", "nctaid"] {
         for axis in ["x", "y", "z"] {
             let name = "llvm.nvvm.read.ptx.sreg.$family.$axis"
-            if functions_ir.contains("@$name(") {
+            if used.contains("@$name") {
                 nvptx_push_decl(mut out, mut names, name, "declare i32 @$name() nounwind memory(none)\n")
             }
         }
     }
-    if functions_ir.contains("@llvm.nvvm.read.ptx.sreg.laneid(") {
+    if used.contains("@llvm.nvvm.read.ptx.sreg.laneid") {
         nvptx_push_decl(mut out, mut names, "llvm.nvvm.read.ptx.sreg.laneid", "declare i32 @llvm.nvvm.read.ptx.sreg.laneid() nounwind memory(none)\n")
     }
-    if functions_ir.contains("@llvm.nvvm.barrier0(") {
+    if used.contains("@llvm.nvvm.barrier0") {
         nvptx_push_decl(mut out, mut names, "llvm.nvvm.barrier0", "declare void @llvm.nvvm.barrier0() convergent nounwind\n")
     }
-    if functions_ir.contains("@llvm.nvvm.bar.warp.sync(") {
+    if used.contains("@llvm.nvvm.bar.warp.sync") {
         nvptx_push_decl(mut out, mut names, "llvm.nvvm.bar.warp.sync", "declare void @llvm.nvvm.bar.warp.sync(i32) convergent nounwind\n")
     }
-    if functions_ir.contains("@llvm.fma.f32(") {
+    if used.contains("@llvm.fma.f32") {
         nvptx_push_decl(mut out, mut names, "llvm.fma.f32", "declare float @llvm.fma.f32(float, float, float) nounwind memory(none)\n")
     }
 }
@@ -193,6 +329,33 @@ priv fn nvptx_struct_row(m: BirModule, def: u32) -> Option<u64> {
         if m.structs[i].def == def { return Option.Some(i) }
     }
     Option.None
+}
+
+priv fn nvptx_validate_kernel(k: BirKernel, gpu_arch: str) fails { BodyGap } {
+    if !ptx_kernel_sym_ok(k.sym) {
+        fail BodyGap { reason: "invalid NVPTX kernel symbol: ${k.sym}" }
+    }
+    if !bir_kernel_bound_ok(k.max_threads, 1024u32) {
+        fail BodyGap { reason: "NVPTX kernel '${k.sym}' max_threads must be in 1..=1024" }
+    }
+    if !bir_kernel_bound_ok(k.min_blocks, 32u32) {
+        fail BodyGap { reason: "NVPTX kernel '${k.sym}' min_blocks must be in 1..=32" }
+    }
+    if !bir_kernel_bound_ok(k.cluster, 16u32) {
+        fail BodyGap { reason: "NVPTX kernel '${k.sym}' cluster must be in 1..=16" }
+    }
+    if !bir_kernel_bound_ok(k.max_regs, 255u32) {
+        fail BodyGap { reason: "NVPTX kernel '${k.sym}' max_regs must be in 1..=255" }
+    }
+    if (k.arch_mask & NVPTX_ARCH_ALL_MASK) != k.arch_mask {
+        fail BodyGap { reason: "NVPTX kernel '${k.sym}' has an invalid arch_mask" }
+    }
+    if !nvptx_arch_matches(k.arch_mask, gpu_arch) {
+        fail BodyGap { reason: "NVPTX kernel '${k.sym}' does not target $gpu_arch" }
+    }
+    if gpu_arch == "sm_89" && (k.cluster ?? 0u32) > 1u32 {
+        fail BodyGap { reason: "sm_89 does not support thread-block clusters" }
+    }
 }
 
 /// Emit only the closed call graph rooted at @kernel functions. No host runtime declaration,
@@ -212,15 +375,10 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
     for fi in 0..m.functions.len() {
         let f = m.functions[fi].function
         if f.kernel is Option.Some(k) {
-            if !ptx_kernel_sym_ok(k.sym) {
-                fail BodyGap { reason: "invalid NVPTX kernel symbol: ${k.sym}" }
-            }
+            nvptx_validate_kernel(k, options.gpu_arch)?
             if k.fast_math { any_fast_math = true } else { all_fast_math = false }
             if !kernel_names.insert(k.sym.clone()) {
                 fail BodyGap { reason: "duplicate NVPTX kernel symbol: ${k.sym}" }
-            }
-            if options.gpu_arch == "sm_89" && k.cluster > 1u32 {
-                fail BodyGap { reason: "sm_89 does not support thread-block clusters" }
             }
             roots.push(fi)
         }
@@ -297,33 +455,37 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
     let functions_ir: str = ""
     let op_decls: Vec<EmitRow> = Vec.new()
     let body_syms: Vec<str> = Vec.with_capacity(reachable.len())
+    let body_sym_set: Set<str> = Set.new()
     let body_rets: Vec<str> = Vec.with_capacity(reachable.len())
     let body_abis: Vec<FnAbi> = Vec.with_capacity(reachable.len())
     let fn_traps: Vec<u64> = Vec.filled(m.functions.len(), 0u64)
+    let uses_dyn_smem = false
     for ri in 0..reachable.len() {
         let fi = reachable[ri]
         let f = m.functions[fi].function.clone()
         let abi = for_function(m, mut e.memo.abi, f)
         let ops = body_ops(f)
         for oi in 0..ops.len() {
-            collect_op_decls_isa(m, LlvmTarget.X86_64Linux, SimdIsa.Generic, false, TargetCpuAttrs {}, ops[oi], mut e.memo, mut op_decls)?
+            collect_op_decls_isa(m, LlvmTarget.Nvptx64, SimdIsa.Generic, false, TargetCpuAttrs {}, ops[oi], mut e.memo, mut op_decls)?
         }
         let strings = static_strings()
         let refs = empty_unit_refs()
         scan_unit_ops(m, mut e.memo, f, ops, mut strings, mut refs)?
+        if strings.texts.len() > 0u64 {
+            fail BodyGap { reason: "NVPTX does not support string constants" }
+        }
         let scan = scan_checks_rows(f, ops)
         let is_kernel = f.kernel is Option.Some
-        let max_threads = match f.kernel { .Some(k) => k.max_threads, .None => 0u32 }
+        let max_threads = match f.kernel { .Some(k) => k.max_threads ?? 0u32, .None => 0u32 }
         let body_name = sym_ident(memo_fn_symbol(m, e.memo, f.def)?)
         let run = FnEmit {
             ctx: FnCtx {
                 f: f.clone(),
-                target: LlvmTarget.X86_64Linux,
+                target: LlvmTarget.Nvptx64,
                 abi: abi.clone(),
                 ownership: frames[fi].clone(),
                 strings: move strings,
                 simd_isa: SimdIsa.Generic,
-                nvptx: true,
                 nvptx_max_threads: max_threads,
                 nvptx_fast_math: all_fast_math,
             },
@@ -337,17 +499,25 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         }
         e.out = ""
         let d = emit_function(mut e, mut run, m)?
+        if run.ctx.strings.texts.len() > 0u64 {
+            fail BodyGap { reason: "NVPTX does not support string constants" }
+        }
         if e.glue.len() > 0u64 {
             fail BodyGap { reason: "NVPTX emission produced retain/drop/runtime glue" }
         }
+        if e.traps.allocs.len() > 0u64 {
+            fail BodyGap { reason: "NVPTX emission produced host allocation site metadata" }
+        }
+        if run.state.tls_refs.len() > 0u64 {
+            fail BodyGap { reason: "NVPTX emission referenced thread-local state" }
+        }
+        if run.state.uses_dyn_smem { uses_dyn_smem = true }
+        let _ = body_sym_set.insert(d.sym.clone())
         body_syms.push(d.sym.clone())
         body_rets.push(d.ret.clone())
         body_abis.push(abi)
         fn_traps[fi] = nvptx_count_needle(d.body, "call void @llvm.trap()")
         nvptx_push_fn_def(mut functions_ir, d)
-    }
-    if e.glue.len() > 0u64 {
-        fail BodyGap { reason: "NVPTX emission produced retain/drop/runtime glue" }
     }
 
     // Kernel entries are the only externally visible functions. Scalars cross directly except
@@ -361,6 +531,9 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
     for root in roots {
         let f = m.functions[root].function
         let Option.Some(k) = f.kernel else { fail BodyGap { reason: "lost NVPTX kernel marker" } }
+        if body_sym_set.contains("@${k.sym}") {
+            fail BodyGap { reason: "NVPTX kernel symbol '${k.sym}' collides with an internal function symbol" }
+        }
         if f.return_type.to_u64() >= m.types.len() || !(m.types[f.return_type.to_u64()] is BirTypeNode.Unit) {
             fail BodyGap { reason: "an NVPTX @kernel must return ()" }
         }
@@ -426,7 +599,8 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
                         }
                         let mt = mem_ty(m, mut e.memo, ty)
                         let sa = type_size_align(m, mut e.memo.abi, ty)
-                        entry_params.push("ptr byval($mt) align ${sa.align} $value")
+                        let align = if sa.align == 0u64 { 1u64 } else { sa.align }
+                        entry_params.push("ptr byval($mt) align $align $value")
                         render_param_abi(mut forwarded, abi.params[pi], AbiSite.Call, PtrEscape.May, value, "")
                     }
                 }
@@ -463,14 +637,15 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         kernel_attrs.push("attributes #")
         kernel_attrs.push_u64(attr_id)
         kernel_attrs.push(" = { nounwind convergent")
-        if k.max_threads > 0u32 {
-            kernel_attrs.push(" \"nvvm.maxntid\"=\"${k.max_threads},1,1\"")
+        // Single-value nvvm.maxntid bounds total threads per CTA without assuming 1D (y=z=1).
+        if k.max_threads is Option.Some(v) {
+            kernel_attrs.push(" \"nvvm.maxntid\"=\"$v\"")
         }
-        if k.min_blocks > 0u32 {
-            kernel_attrs.push(" \"nvvm.minctasm\"=\"${k.min_blocks}\"")
+        if k.min_blocks is Option.Some(v) {
+            kernel_attrs.push(" \"nvvm.minctasm\"=\"$v\"")
         }
-        if k.cluster > 1u32 {
-            kernel_attrs.push(" \"nvvm.cluster_dim\"=\"${k.cluster},1,1\"")
+        if k.cluster is Option.Some(v) && v > 1u32 {
+            kernel_attrs.push(" \"nvvm.cluster_dim\"=\"$v,1,1\"")
         }
         if k.fast_math {
             kernel_attrs.push(" \"denormal-fp-math-f32\"=\"preserve-sign\"")
@@ -504,15 +679,16 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         }
     }
 
+    let (used_globals, used_global_order) = nvptx_collect_global_refs(functions_ir)
     let const_globals: str = ""
-    let const_syms: Vec<str> = Vec.new()
+    let const_sym_set: Set<str> = Set.new()
     let cg = ConstGlobals { rows: Vec.new(), next: 0u64 }
     let cstrings = static_strings()
     for ci in 0..m.consts.len() {
         if !const_seen[ci] { continue }
         let c = m.consts[ci]
         let sym = memo_const_symbol(m, e.memo, c.def)?
-        if !functions_ir.contains(sym) { continue }
+        if !used_globals.contains(sym) { continue }
         let val_id: Option<u32> = match c.baked {
             Option.Some(BirConstValue.Value { value }) => Option.Some(value),
             Option.Some(BirConstValue.Trap { .. }) => fail BodyGap { reason: "reachable NVPTX constant trapped during evaluation" },
@@ -523,6 +699,9 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
             fail BodyGap { reason: "reachable NVPTX constant has no baked value" }
         }
         let sa = type_size_align(m, mut e.memo.abi, c.ty)
+        if sa.size > BAKE_MAX_BYTES {
+            fail BodyGap { reason: "reachable NVPTX constant exceeds maximum baked size" }
+        }
         let blob = zero_blob_at(sa.size, PtrWidth.B64)
         if !bake_in(m, mut cg, mut cstrings, mut e.memo.abi, mut blob, 0u64, vid, c.ty) {
             fail BodyGap { reason: "reachable NVPTX constant could not be baked" }
@@ -539,88 +718,84 @@ pub fn emit_nvptx_module(m: BirModule, frames: Vec<FnOwnership>, options: NvptxE
         const_globals.push(", align ")
         const_globals.push_u64(if sa.align == 0u64 { 1u64 } else { sa.align })
         const_globals.push("\n")
-        const_syms.push(sym)
+        let _ = const_sym_set.insert(sym)
     }
 
-    // Collect LLVM intrinsic declarations from both op scanning and body trap/site rows.
-    // Host helper declarations, blame globals, and non-@llvm.* rows are dropped.
+    // Admit only allowlisted portable/NVVM LLVM intrinsic declarations from structured EmitRows.
     let decls: str = ""
     let decl_names: Set<str> = Set.new()
     for row in op_decls {
-        if !row.text.contains("@llvm.") { continue }
-        if row.text.contains("@llvm.trap") {
-            nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", "declare void @llvm.trap() noreturn nounwind\n")
-        } else if !row.text.contains("llvm.x86.") && !row.text.contains("llvm.aarch64.") && !row.text.contains("llvm.wasm.") && !row.text.contains("llvm.threadlocal.") {
-            nvptx_push_decl(mut decls, mut decl_names, row.key, row.text)
-        }
+        nvptx_admit_emit_row(row, body_sym_set, mut decls, mut decl_names)?
     }
     if e.traps.sites.len() > 0u64 {
         for row in sorted_defs(e.traps.sites) {
-            if !row.text.contains("@llvm.") { continue }
-            if row.text.contains("@llvm.trap") {
-                nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", "declare void @llvm.trap() noreturn nounwind\n")
-            } else if !row.text.contains("llvm.x86.") && !row.text.contains("llvm.aarch64.") && !row.text.contains("llvm.wasm.") && !row.text.contains("llvm.threadlocal.") {
-                nvptx_push_decl(mut decls, mut decl_names, row.key, row.text)
-            }
+            nvptx_admit_emit_row(row, body_sym_set, mut decls, mut decl_names)?
         }
     }
-    if functions_ir.contains("@llvm.assume(") {
+    if used_globals.contains("@llvm.assume") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.assume", DECL_ASSUME)
     }
-    if functions_ir.contains("@llvm.experimental.noalias.scope.decl(") {
+    if used_globals.contains("@llvm.experimental.noalias.scope.decl") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.experimental.noalias.scope.decl", DECL_NOALIAS_SCOPE_DECL)
     }
-    if functions_ir.contains("@llvm.trap()") {
+    if used_globals.contains("@llvm.trap") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.trap", "declare void @llvm.trap() noreturn nounwind\n")
     }
-    if functions_ir.contains("@llvm.memcpy.p0.p0.i64") {
+    if used_globals.contains("@llvm.memcpy.p0.p0.i64") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.memcpy.p0.p0.i64",
             "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind\n")
     }
-    if functions_ir.contains("@llvm.memmove.p0.p0.i64") {
+    if used_globals.contains("@llvm.memmove.p0.p0.i64") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.memmove.p0.p0.i64",
             "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg) nounwind\n")
     }
-    if functions_ir.contains("@llvm.memset.p0.i64") {
+    if used_globals.contains("@llvm.memset.p0.i64") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.memset.p0.i64",
             "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nounwind\n")
     }
-    if functions_ir.contains("@llvm.lifetime.start.p0") {
+    if used_globals.contains("@llvm.lifetime.start.p0") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.lifetime.start.p0",
             "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n")
     }
-    if functions_ir.contains("@llvm.lifetime.end.p0") {
+    if used_globals.contains("@llvm.lifetime.end.p0") {
         nvptx_push_decl(mut decls, mut decl_names, "llvm.lifetime.end.p0",
             "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n")
     }
+    nvptx_push_gpu_decls(mut decls, mut decl_names, used_globals)
 
-    nvptx_push_gpu_decls(mut decls, mut decl_names, functions_ir)
+    // Verify every unquoted global reference in emitted function bodies is explicitly admitted.
+    for sym in used_global_order {
+        let bare = if sym.starts_with("@") { sym[1..].clone() } else { sym.clone() }
+        let ok = body_sym_set.contains(sym)
+            || const_sym_set.contains(sym)
+            || decl_names.contains(bare)
+            || (uses_dyn_smem && sym == "@__blood_dyn_smem")
+        if !ok {
+            fail BodyGap { reason: "unallowlisted global symbol '$sym' survived NVPTX emission" }
+        }
+    }
 
-    let ir: str = "source_filename = \"blood_nvptx\"\ntarget datalayout = \"e-i64:64-i128:128-v16:16-v32:32-n16:32:64\"\ntarget triple = \"nvptx64-nvidia-cuda\"\n\n"
+    let ir: str = "source_filename = \"blood_nvptx\"\n"
+    push_target_header(mut ir, LlvmTarget.Nvptx64, target_profile(LlvmTarget.Nvptx64).triple())
+    ir.push("\n")
     ir.push(typedefs)
-    if functions_ir.contains("@__blood_dyn_smem") || wrappers.contains("@__blood_dyn_smem") {
+    if uses_dyn_smem {
         ir.push("@__blood_dyn_smem = external addrspace(3) global [0 x i8], align 1024\n")
     }
     ir.push(const_globals)
     ir.push(decls)
     ir.push(functions_ir)
     ir.push(wrappers)
-    ir.push("attributes #0 = { nounwind convergent }\n")
+    if all_fast_math {
+        ir.push("attributes #0 = { nounwind convergent \"denormal-fp-math-f32\"=\"preserve-sign\" }\n")
+    } else {
+        ir.push("attributes #0 = { nounwind convergent }\n")
+    }
     ir.push(kernel_attrs)
     ir.push(COLD_PROF_THEN_ROW)
     ir.push(COLD_PROF_ELSE_ROW)
     for node in metadata_rows(e.md) { ir.push(node.text) }
 
-    if ir.contains("thread_local") || ir.contains("personality") || ir.contains("landingpad") || ir.contains("__stack_chk") {
-        fail BodyGap { reason: "host-only construct survived NVPTX emission" }
-    }
-    for line in ir.split("\n") {
-        if !line.contains("@__blood_") || line.contains("@__blood_dyn_smem") { continue }
-        let allowed = for sym in const_syms {
-            if line.contains(sym) { break true }
-        } else { false }
-        if !allowed { fail BodyGap { reason: "host __blood_ symbol survived NVPTX emission" } }
-    }
     let trap_count = nvptx_count_needle(functions_ir, "call void @llvm.trap()")
     for root in roots {
         if m.functions[root].function.kernel is Option.Some(k) && k.max_traps is Option.Some(limit) {

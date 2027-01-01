@@ -53,11 +53,8 @@ priv fn vb_ptx_shape(m: compiler.BirModule, regs: Vec<u32>, dst: Option<u32>, ar
         .Ok(value) => value
         .Err(_) => return false
     }
+    if !compiler.ptx_spec_constraints_ok(sp, pc) { return false }
     if args.len() != pc.inputs.len() { return false }
-    if sp.asm_text == compiler.PTX_SMEM_BASE_SENTINEL
-        && !(pc.inputs.len() == 0u64 && pc.outputs.len() == 1u64 && pc.outputs[0] is compiler.PtxReg.R && !pc.clobber_memory) {
-        return false
-    }
     if (imm_mask >> args.len()) != 0u64 { return false }
     for i: u64 in 0..args.len() {
         if !vb_ptx_input_matches(m, regs, args[i], pc.inputs[i]) { return false }

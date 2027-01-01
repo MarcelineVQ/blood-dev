@@ -639,7 +639,7 @@ priv fn entry_link_root_check<R: blood_core.Reads + FrontReads>(
         _ => (false, false, false, false)
     }
     let name = close_name(mut ctx, id)?
-    if row.sig.node is .Fn { gpu_role, .. } && gpu_role != blood.GPU_ROLE_HOST {
+    if row.sig.node is .Fn { gpu_role, .. } && !(gpu_role is blood.GpuRole.Host) {
         if !(close_root_mode(mut ctx)? is .FunctionCone) {
             return .Some(entry_denied_root_output(
                 display_name(name),

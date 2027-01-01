@@ -5034,20 +5034,48 @@ test "verify_fn rejects forged PTX GPU builtins, smem clobber, and zero-output d
         vt_zero(1, .U64),
         .Ptx { dst: .Some(0), args: [1], spec: "gpu_ld_g_u8", imm_mask: 0, imms: [] },
     ]) is .None
-    let smem_clobber = compiler.ptx_spec_encode(compiler.PtxSpec {
-        asm_text: compiler.PTX_SMEM_BASE_SENTINEL,
+    let pure_clobber = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "mov.u32 $0, 0;",
         constraints: "=r,~{memory}",
         sideeffect: false,
-        convergent: false,
+        pure: true,
     })
     assert vt_ops_rule(m, [], [VT_U32], [
-        .Ptx { dst: .Some(0), args: [], spec: smem_clobber, imm_mask: 0, imms: [] },
+        .Ptx { dst: .Some(0), args: [], spec: pure_clobber, imm_mask: 0, imms: [] },
+    ]) is .Some(.LoadType)
+    let readonly_clobber = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "mov.u32 $0, 0;",
+        constraints: "=r,~{memory}",
+        sideeffect: false,
+        readonly: true,
+    })
+    assert vt_ops_rule(m, [], [VT_U32], [
+        .Ptx { dst: .Some(0), args: [], spec: readonly_clobber, imm_mask: 0, imms: [] },
+    ]) is .Some(.LoadType)
+    let mem_mismatch = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "bar.sync 0;",
+        constraints: "~{memory}",
+        sideeffect: true,
+        memory: false,
+    })
+    assert vt_ops_rule(m, [], [VT_UNIT], [
+        .Ptx { dst: .None, args: [], spec: mem_mismatch, imm_mask: 0, imms: [] },
+    ]) is .Some(.LoadType)
+    let pure_sideeffect = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "mov.u32 $0, 0;",
+        constraints: "=r",
+        sideeffect: true,
+        pure: true,
+    })
+    assert vt_ops_rule(m, [], [VT_U32], [
+        .Ptx { dst: .Some(0), args: [], spec: pure_sideeffect, imm_mask: 0, imms: [] },
     ]) is .Some(.LoadType)
     let zero_out = compiler.ptx_spec_encode(compiler.PtxSpec {
         asm_text: "bar.sync 0;",
         constraints: "~{memory}",
         sideeffect: true,
         convergent: true,
+        memory: true,
     })
     assert vt_ops_rule(m, [], [VT_UNIT], [
         .Ptx { dst: .Some(0), args: [], spec: zero_out, imm_mask: 0, imms: [] },
@@ -12880,4 +12908,45 @@ test "verify_bir rejects ranged scalars and range casts until range proofs land"
         let res = try build_bir_cfg_structural(m_ranged, f_ranged, mut om, true, true)
         assert res is .Err(BirFault { kind: VerifyKind.Structural { rule: .CastPair }, .. })
     }
+}
+
+test "verify_bir_own accepts unborrowed BirOp.Ptx scalar and tuple and rejects borrowed regs" {
+    let m = vt_operand_module()
+    let pair_ty = m.types.len().to_u32()
+    m.types.push(compiler.BirTypeNode.Tuple { items: [VT_U32, VT_U64] })
+    let scalar_spec = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "mov.u32 $0, $1;",
+        constraints: "=r,r",
+        sideeffect: false,
+        pure: true,
+    })
+    let ok_scalar = vt_own_fn([], [VT_U32, VT_U32], [
+        vt_inst(vt_zero(0, .U32)),
+        vt_inst(.Ptx { dst: .Some(1), args: [0], spec: scalar_spec.clone(), imm_mask: 0, imms: [] }),
+    ], 1)
+    assert vt_own_err(m, ok_scalar) is Option.None
+
+    let tuple_spec = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "mov.u32 $0, $2; mov.u64 $1, 0;",
+        constraints: "=r,=l,r",
+        sideeffect: false,
+        pure: true,
+    })
+    let ok_tuple = vt_own_fn([], [VT_U32, pair_ty], [
+        vt_inst(vt_zero(0, .U32)),
+        vt_inst(.Ptx { dst: .Some(1), args: [0], spec: tuple_spec, imm_mask: 0, imms: [] }),
+    ], 1)
+    assert vt_own_err(m, ok_tuple) is Option.None
+
+    let bad_in = ok_scalar.clone()
+    let Option.Some { value: own_in } = bad_in.counted else { assert false; return }
+    own_in.regs[0].borrowed = true
+    bad_in.counted = Option.Some { value: own_in }
+    assert vt_own_err(m, bad_in) is Option.Some { value: OwnRule.BorrowedDef }
+
+    let bad_dst = ok_scalar.clone()
+    let Option.Some { value: own_dst } = bad_dst.counted else { assert false; return }
+    own_dst.regs[1].borrowed = true
+    bad_dst.counted = Option.Some { value: own_dst }
+    assert vt_own_err(m, bad_dst) is Option.Some { value: OwnRule.BorrowedDef }
 }

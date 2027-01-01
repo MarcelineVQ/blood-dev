@@ -57,7 +57,7 @@ priv fn checkout_content_digest(backing: blood_core.ContentDigest, delta: blood.
         bind.Pack.pack(is_test, mut bytes.items)
     }
     bind.Pack.pack(digests, mut bytes.items)
-    .Some(blood_core.digest("blood.drive.checkout-content.v9", bytes))
+    .Some(blood_core.digest("blood.drive.checkout-content.v10", bytes))
 }
 
 /// Build the `CheckoutIndex` for `delta`, or `.None` when files mismatch or any unit carries a
@@ -83,7 +83,7 @@ priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.In
     }
     for meta in delta.pkgs { bind.Pack.pack(names.get_cloned(meta.id), mut bytes.items) }
     bind.Pack.pack(delta.pkgs, mut bytes.items)
-    let policy = blood_core.digest("blood.drive.checkout-policy.v7", bytes)
+    let policy = blood_core.digest("blood.drive.checkout-policy.v8", bytes)
     let units: Vec<CheckoutUnit> = Vec.with_capacity<CheckoutUnit>(delta.ops.len())
     for i in 0..delta.ops.len() {
         let .Upsert { unit } = delta.ops[i] else { return .None }
@@ -1024,8 +1024,8 @@ priv fn catalog_read_exact_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.byte
 /// `160 + runtime_len + decls_len + chunk_count * 32` without reading or hashing
 /// the unread `decls` tail or trailing chunk-digest table. Eager readers and
 /// `Staged -> Accepted` promotion call `catalog_bytes_in`, which verifies
-/// `runtime`, the chunk-digest table (`blood.drive.catalog-decls.v3`), and every
-/// 8 KiB `decls` chunk (`blood.drive.catalog-decls-chunk.v2`).
+/// `runtime`, the chunk-digest table (`blood.drive.catalog-decls.v4`), and every
+/// 8 KiB `decls` chunk (`blood.drive.catalog-decls-chunk.v3`).
 fn checkout_runtime(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest) -> Option<Vec<blood.query.RuntimeRoot>> needs { std.sys.Fs } {
     let f = checkout_file_in(dir, slot)
     let (fd, file_len) = checkout_file_open_read(f) ?? return .None
@@ -1078,11 +1078,15 @@ fn CheckoutFile.read(f: CheckoutFile) -> Option<Vec<u8>> needs { std.sys.Fs } {
 /// A missing cache record costs a later bind. It cannot undo a K2 commit.
 struct CheckoutWrite { written: u64 = 0, miss: Option<str> = .None }
 
-fn CheckoutFile.save_slice(f: CheckoutFile, bytes: [u8]) -> CheckoutWrite needs { std.sys.Fs } {
+fn CheckoutFile.save_slice(
+    f: CheckoutFile,
+    bytes: [u8],
+    options: std.sys.WriteOptions = std.sys.WriteOptions {},
+) -> CheckoutWrite needs { std.sys.Fs } {
     if bytes.len() > f.limit {
         return CheckoutWrite { miss: .Some("${f.path}: ${bytes.len()} bytes exceeds ${f.limit}") }
     }
-    try { std.sys.Fs.write_atomic(f.path, bytes)? } catch {
+    try { std.sys.Fs.write_atomic(f.path, bytes, options)? } catch {
         err => return CheckoutWrite { miss: .Some("${f.path}: ${err.kind.message()}") }
     }
     CheckoutWrite { written: bytes.len() }
@@ -1330,7 +1334,7 @@ fn accepted_catalog(
     checkout_directory(dir, key, std_backing)
 }
 
-priv const STAGED_CATALOG_TAG: str = "blood.drive.staged-catalog.v3"
+priv const STAGED_CATALOG_TAG: str = "blood.drive.staged-catalog.v4"
 
 /// Provenance of a [[StagedCatalog]] entry: either a disposable staged-sites snapshot carrying
 /// its `staged-sites` checkout digest, or a write-ahead path map from a clean accepting wave with

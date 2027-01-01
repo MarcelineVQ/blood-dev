@@ -871,8 +871,7 @@ pub fn index_of(id: str) -> Option<u64> {
 /// `intrinsics_tests.blood` asks for every id by `blood.Name`'s own spelling, so a name here cannot
 /// drift from its variant.
 pub fn id_of(text: str) -> Option<IntrinsicId> {
-    if compiler.is_ptx_or_gpu_intrinsic(text) || text == "ptx_asm" { return .Some(.PtxAsm) }
-    match text.len {
+    let hit: Option<IntrinsicId> = match text.len {
         4 => match text {
             "cast" => Option.Some(IntrinsicId.Cast), "lend" => Option.Some(IntrinsicId.Lend),
             _ => Option.None
@@ -1033,6 +1032,13 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
         },
         _ => Option.None
     }
+    if hit is .Some { return hit }
+    if text.len >= 4 && (text.starts_with("ptx_") || text.starts_with("gpu_"))
+        && compiler.is_ptx_or_gpu_intrinsic(text)
+    {
+        return .Some(.PtxAsm)
+    }
+    Option.None
 }
 
 

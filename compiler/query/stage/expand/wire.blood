@@ -339,7 +339,8 @@ priv fn link_const_inits(units: Vec<blood.link.LinkUnit>, all: blood.Sigs, const
 }
 
 /// Reject the first requested staged `const` whose reachable cone contains a non-deterministic
-/// comptime-disallowed intrinsic (`BufPushWithinCap`, `CpuHas`, `VolatileLoad`, `VolatileStore`, `Ptx`),
+/// comptime-disallowed intrinsic (`BufPushWithinCap`, `CpuHas`, `VolatileLoad`, `VolatileStore`,
+/// `Ptx`),
 /// before evaluating.
 /// Stops collecting at the first unnamed request so a later bad entry never masks an earlier
 /// `"missing initializer"` fault.

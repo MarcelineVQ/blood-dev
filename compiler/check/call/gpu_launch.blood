@@ -54,15 +54,21 @@ pub fn kernel_dot_target(env: Env, expr: u32, at: blood.Site) -> Option<Target> 
     if args.len() == 0 || args[0].value.id >= env.d.exprs.len() { return .None }
     let std.meta.ExprNode.Def { target: ref_ } = env.d.exprs[args[0].value.id] else { return .None }
     let path = target_path_only(env, ref_, at)?
-    let sig = if path.slots.len() == 0 {
-        env.own.clone()
-    } else {
-        env.sigs.sig_view(row_of(env, path, at)?).to_owned()
-    }
-    let is_kernel = match sig.node { .Fn { gpu_role, .. } => gpu_role == blood.GPU_ROLE_KERNEL, _ => false }
+    let sig = target_sig_for(env, path, at)?
+    let s_view = nominal_sig_view(env, path, at)?
+    let is_kernel = match s_view.node { .Fn { gpu_role, .. } => gpu_role is blood.GpuRole.Kernel, _ => false }
     if !is_kernel { return .None }
     let callee = if path.slots.len() == 0 { blood.Callee.SelfRef } else { call_def_callee(env.d, ref_, path) }
     .Some(Target { callee, path, sig })
+}
+
+/// Read the PTX entry symbol stored as the trailing `SigValue.Text` on a `@kernel` signature.
+priv fn sig_kernel_sym(sig: blood.Sig) -> Option<str> {
+    if !(sig.node is blood.SigNode.Fn { gpu_role: blood.GpuRole.Kernel, .. }) { return .None }
+    if sig.values.len() == 0 { return .None }
+    let blood.SigValue.Text { value } = sig.values[sig.values.len() - 1] else { return .None }
+    if !compiler.ptx_kernel_sym_ok(value) { return .None }
+    .Some(value.clone())
 }
 
 priv fn gpu_launch_target(env: Env, short: str, at: blood.Site) -> Target fails { blood.Unsupported } {
@@ -72,7 +78,7 @@ priv fn gpu_launch_target(env: Env, short: str, at: blood.Site) -> Target fails 
         if row >= env.sigs.names.len() || row >= env.sigs.sig_count() { continue }
         if blood.ingest.vis_label(env.sigs.names[row]) != want { continue }
         let path = blood.SlotPath { slots: [i.to_u16()] }
-        return Target { callee: .Slot { slot: i.to_u16() }, path, sig: env.sigs.sig_view(row).to_owned() }
+        return Target { callee: .Slot { slot: i.to_u16() }, path, sig: .Row { row: row.to_u32() } }
     }
     fail missing(at, blood.Construct.UnsignedDep)
 }
@@ -130,8 +136,9 @@ priv fn gpu_launch_append(env: Env, mut s: State, r: Request, acc: u32, value: u
 priv fn gpu_launch_append_val(env: Env, mut s: State, r: Request, acc: u32, value: u32, expected: blood.TyId, args_ty: blood.TyId) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let t = gpu_launch_target(env, "args_with_val", at)?
-    call_copied_args(env, mut s, t.sig.generics, [expected], at)?
-    let evidence = bound_evidence_wired(env, mut s, t.sig, t.path, args_subst([expected]), wiring_of(r, ImplNeed.All), at)?
+    let t_sig = t.sig_view(env)
+    call_copied_args(env, mut s, t_sig.generics, [expected], at)?
+    let evidence = bound_evidence_wired(env, mut s, t_sig, t.path, args_subst([expected]), wiring_of(r, ImplNeed.All), at)?
     v_call(env, mut s, t.callee, [CArg { value: acc, access: .Move }, CArg { value, access: .View }], [], [expected], evidence, args_ty, r.expr)?
 }
 
@@ -211,7 +218,8 @@ pub fn gpu_launch_call(env: Env, mut s: State, r: Request, kernel: Target, name:
     if type_args.len() != 0 {
         fail reject(at, .TypeArgument, [.Num { n: 0 }, .Num { n: type_args.len() }])
     }
-    let blood.SigNode.Fn { params: kparams, kernel_sym, .. } = kernel.sig.node else { fail missing(at, blood.Construct.Malformed) }
+    let k_sig = kernel.sig_view(env)
+    let blood.SigNode.Fn { params: kparams, .. } = k_sig.node else { fail missing(at, blood.Construct.Malformed) }
     let klen = kparams.len()
     let kargs = [args[i] for i in 1..args.len()]
     if kargs.len() != klen && kargs.len() != klen + 1 {
@@ -221,7 +229,7 @@ pub fn gpu_launch_call(env: Env, mut s: State, r: Request, kernel: Target, name:
     let (_, launch_ty) = gpu_launch_type(env, mut s, blood.GPU_CUDA_LAUNCH_ORIGIN, at)?
     let acc = gpu_launch_call0(env, mut s, r, "args_new", [], args_ty)?
     for i in 0..klen {
-        let expected = import_inst(env, mut s, kernel.sig.types, kernel.path, kparams[i].ty, own_subst(), at)?
+        let expected = import_inst(env, mut s, k_sig.types, kernel.path, kparams[i].ty, own_subst(), at)?
         acc = gpu_launch_arg(env, mut s, r, kargs[i], expected, acc, args_ty, i)?
     }
     let cfg = if kargs.len() == klen + 1 {
@@ -232,11 +240,12 @@ pub fn gpu_launch_call(env: Env, mut s: State, r: Request, kernel: Target, name:
     } else {
         gpu_launch_default(env, mut s, launch_ty, r.expr)?
     }
-    let .Some(sym) = kernel_sym.to_opt() else { fail missing(at, blood.Construct.Malformed) }
+    let .Some(sym) = sig_kernel_sym(k_sig) else { fail missing(at, blood.Construct.Malformed) }
     let str_ty = ty(mut s, blood.TyNode.Str, at)?
     let sym_v = v_text(mut s, sym, str_ty, r.expr)?
     let launch = gpu_launch_target(env, "launch_raw", at)?
-    let blood.SigNode.Fn { ret, needs, fails, intrinsic, .. } = launch.sig.node else { fail missing(at, blood.Construct.Malformed) }
+    let l_sig = launch.sig_view(env)
+    let blood.SigNode.Fn { ret, needs, fails, intrinsic, .. } = l_sig.node else { fail missing(at, blood.Construct.Malformed) }
     call_require(env, s, r, launch, needs)?
     let raised = call_finish_raised(env, launch, s, [], fails, r.ctx.mode, at)?
     let checked: Vec<CArg> = [
