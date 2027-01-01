@@ -92,15 +92,20 @@ pub fn ContentDigest.load_le(raw: [u8], at: u64) -> Option<ContentDigest> {
 
 /// Format 65 adds NVPTX64 kernel metadata, `GpuRole`, inline PTX (`BirOp.Ptx`), and package GPU
 /// authority. Bumps BIR wire v37, `blood.sig.v21`, `blood.sig.shell.v5`, `b2.solved-unit.v27`,
-/// `b2.cfg.v13`, `b2.block.expand.cfg.v13`, `b2.block.inst.cfg.v13`, `b2.cfg.instance.v13`,
-/// `blood.query.seal.v46`, `blood.query.selection.v40`, `blood.query.std-proof.v14`,
-/// `b2.query.dev-unit.v8`, `b2.query.instance.v8`, `blood.query.portable-unit.v5`,
-/// `b2.query.checked-unit.v9`, `b2.emit.unit-content.v4`, `blood.query.close-key.v9`,
-/// `CLOSE_CACHE_VERSION` 19, `blood.emit.unit-scan-key.v21`, `blood.emit.scan-table.v26`,
-/// `blood.dev.seal.v12`, `CATALOG_VERSION` 12 (`blood.drive.catalog.v12`),
-/// `blood.drive.catalog-decls.v4`, `blood.drive.catalog-decls-chunk.v3`,
-/// `blood.drive.accepted-catalog.v3`, `blood.drive.staged-catalog.v4`,
-/// `blood.drive.checkout-content.v10`, and `blood.drive.checkout-policy.v8`.
+/// `blood.cfg.v14`, `blood.block.expand.cfg.v14`, `blood.block.inst.cfg.v14`,
+/// `blood.cfg.instance.v14`, `blood.query.seal.v47`, `blood.query.selection.v41`,
+/// `blood.query.std-proof.v15`, `b2.query.dev-unit.v8`, `b2.query.instance.v8`,
+/// `blood.query.portable-unit.v5`, `b2.query.checked-unit.v9`, `b2.emit.unit-content.v4`,
+/// `blood.query.close-key.v9`, `CLOSE_CACHE_VERSION` 19, `blood.emit.unit-scan-key.v21`,
+/// `blood.emit.scan-table.v26`, `blood.dev.seal.v12`, `CATALOG_VERSION` 12
+/// (`blood.drive.catalog.v12`), `blood.drive.catalog-decls.v4`,
+/// `blood.drive.catalog-decls-chunk.v3`, `blood.drive.accepted-catalog.v3`,
+/// `blood.drive.staged-catalog.v4`, `blood.drive.checkout-content.v10`, and
+/// `blood.drive.checkout-policy.v8`.
+/// Format 64 adds `InlineBlockMeta.fail_leave` for unwinding enclosing scopes when forwarding a
+/// caller block's uncaught failure through a nested inline closure (`blood.cfg.v13`,
+/// `blood.block.expand.cfg.v13`, `blood.block.inst.cfg.v13`, `blood.cfg.instance.v13`,
+/// `blood.query.seal.v46`, `blood.query.selection.v40`, `blood.query.std-proof.v14`).
 /// Format 63 widens compiler target masks to `u16`. Explicit definition codecs in
 /// `blood.def.v6` write masks as two little-endian bytes; `blood.stem.v2` and
 /// `blood.iface-stem.v2` cover changed bodies, and `SLOT_FORM_VERSION` is 7.

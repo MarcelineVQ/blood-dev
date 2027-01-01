@@ -1,9 +1,10 @@
 // - `blood_core.CACHE_FORMAT` bumped to 65 (older local compiler cache entries
 //   are invalidated and rebuilt): adds NVPTX64 kernel metadata, `GpuRole`, inline PTX
 //   (`BirOp.Ptx`), and package GPU authority, bumping BIR wire v37, `blood.sig.v21`,
-//   `blood.sig.shell.v5`, `b2.solved-unit.v27`, `b2.cfg.v13`, `b2.block.expand.cfg.v13`,
-//   `b2.block.inst.cfg.v13`, `b2.cfg.instance.v13`, `blood.query.seal.v46`,
-//   `blood.query.selection.v40`, `blood.query.std-proof.v14`, `b2.query.dev-unit.v8`,
+//   `blood.sig.shell.v5`, `b2.solved-unit.v27`, `blood.cfg.v14`,
+//   `blood.block.expand.cfg.v14`, `blood.block.inst.cfg.v14`, `blood.cfg.instance.v14`,
+//   `blood.query.seal.v47`, `blood.query.selection.v41`, `blood.query.std-proof.v15`,
+//   `b2.query.dev-unit.v8`,
 //   `b2.query.instance.v8`, `blood.query.portable-unit.v5`, `b2.query.checked-unit.v9`,
 //   `b2.emit.unit-content.v4`, `blood.query.close-key.v9`, `CLOSE_CACHE_VERSION` 19,
 //   `blood.emit.unit-scan-key.v21`, `blood.emit.scan-table.v26`, `blood.dev.seal.v12`,
