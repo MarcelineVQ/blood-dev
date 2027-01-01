@@ -184,25 +184,26 @@ test "v_intrinsic accepts integer literal @imm arguments and rejects non-literal
     assert bad
 }
 
-test "sn_node stores @kernel PTX symbol in trailing Sig.values and hashes it" {
+priv fn nv_signed_kernel_sig(sym: str) -> blood.Sig fails { blood.Rejected, blood.Unsupported } {
     let deps = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
-    let mk = |sym: str| -> blood.Sig {
-        let env = nv_env(.Kernel, nv_pkg(.Allowed))
-        let d = env.d.clone()
-        d.types = [std.meta.TyNode.Unit]
-        d.exprs = [std.meta.ExprNode.Unit]
-        if d.kind is .Fn { func } {
-            d.kind = .Fn { func: blood.DefFn { kernel: .Some(std.Box.new(compiler.BirKernel { sym: sym.clone() })), ..func.clone() } }
-        }
-        let types = blood.Types { nodes: [] }
-        let generics: Vec<blood.SigGeneric> = []
-        let values: Vec<blood.SigValue> = []
-        let node = (try sn_node(d, deps, mut types, mut generics, mut values)).ok() ?? blood.SigNode.Bundle
-        let hash = sig_digest(generics, types, node, [], values, [])
-        blood.Sig { hash, generics, types, node, values }
+    let env = nv_env(.Kernel, nv_pkg(.Allowed))
+    let d = env.d.clone()
+    d.types = [std.meta.TyNode.Unit]
+    d.exprs = [std.meta.ExprNode.Unit]
+    if d.kind is .Fn { func } {
+        d.kind = .Fn { func: blood.DefFn { kernel: .Some(std.Box.new(compiler.BirKernel { sym: sym.clone() })), ..func.clone() } }
     }
-    let sa = mk("saxpy_a")
-    let sb = mk("saxpy_b")
+    let types = blood.Types { nodes: [] }
+    let generics: Vec<blood.SigGeneric> = []
+    let values: Vec<blood.SigValue> = []
+    let node = sn_node(d, deps, mut types, mut generics, mut values)?
+    let hash = sig_digest(generics, types, node, [], values, [])
+    blood.Sig { hash, generics, types, node, values }
+}
+
+test "sn_node stores @kernel PTX symbol in trailing Sig.values and hashes it" {
+    let sa = nv_signed_kernel_sig("saxpy_a")?
+    let sb = nv_signed_kernel_sig("saxpy_b")?
     assert sig_kernel_sym(sa) == .Some("saxpy_a")
     assert sig_kernel_sym(sb) == .Some("saxpy_b")
     assert !sa.hash.eq(sb.hash)

@@ -1081,7 +1081,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
                     fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
                 }
             }
-            let cc_path = try { blood.drive_core.cc_program_for_link(parsed_target, .Executable, sanitizer)? } catch {
+            let cc_path = try { blood.emit.cc_program_for_link(parsed_target, .Executable, sanitizer)? } catch {
                 why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
             }
             let cc = try {
