@@ -1506,7 +1506,8 @@ priv fn gpu_clear_device_caches(s: u64, ordinal: i32) -> bool needs { Sys } {
 /// Non-last closes only decrement the count. The last close makes a best-effort attempt to flush
 /// tracing, synchronize, free L2 storage, release cached modules/graphs, and release the primary
 /// context, then always retires the logical device slot. This void API cannot report driver errors;
-/// after a failed driver teardown, unreleased driver resources remain reclaimed only at process exit.
+/// after a failed driver teardown, unreleased driver resources remain reclaimed only at process
+/// exit.
 pub fn Device.close(d: Device) needs { Sys } {
     if !std.os.linux() { return }
     gpu_lock();

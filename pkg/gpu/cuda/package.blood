@@ -6,10 +6,10 @@
 ///
 /// Trust boundary: `ffi` compiles `cuda_shim.c` and dynamically loads `libcuda.so.1` on Linux.
 /// Native code executes with full host process privileges; Blood does not sandbox foreign
-/// libraries. Blood code in this package uses zero raw-pointer capabilities and zero `@indirect` ops, and
-/// restricts `ffi.symbols` to the exact `blood_cuda_*` entry points below. Consumers must opt in
-/// with `Dep { name: "gpu.cuda", allow_ffi: true }` and wire `provide { gpu.cuda.Sys }` at an
-/// authorized root.
+/// libraries. Blood code in this package uses zero raw-pointer capabilities and zero `@indirect`
+/// ops, and restricts `ffi.symbols` to the exact `blood_cuda_*` entry points below. Consumers must
+/// opt in with `Dep { name: "gpu.cuda", allow_ffi: true }` and wire `provide { gpu.cuda.Sys }` at
+/// an authorized root.
 Package {
     name: "gpu.cuda"
     src: "."
