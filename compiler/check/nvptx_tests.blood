@@ -116,6 +116,23 @@ test "gpu_pkg_allowed and call_gpu_guard enforce local Ffi { gpu: true } and GPU
     assert (try call_gpu_guard(nv_env(.Device, no_gpu), d_tgt, at)) is .Err(_)
     assert (try call_gpu_guard(nv_env(.Device, ext_pkg), d_tgt, at)) is .Err(_)
     assert (try call_gpu_guard(nv_env(.Host, no_gpu), h_tgt, at)) is .Ok(_)
+
+    // Encoded ptx_* intrinsics (even with Host gpu_role) cannot bypass PkgMeta.allows_gpu or GPU role.
+    assert ok_pkg.allows_gpu() && !no_gpu.allows_gpu() && !no_ffi.allows_gpu() && !ext_pkg.allows_gpu()
+    let ptx_name = compiler.ptx_spec_encode(compiler.PtxSpec {
+        asm_text: "bar.sync 0;",
+        constraints: "~{memory}",
+        sideeffect: true,
+        convergent: true,
+        memory: true,
+    })
+    let p_tgt = nv_target(nv_fn_sig(.Host, .Some(ptx_name)))
+    assert (try call_gpu_guard(nv_env(.Kernel, ok_pkg), p_tgt, at)) is .Ok(_)
+    assert (try call_gpu_guard(nv_env(.Device, ok_pkg), p_tgt, at)) is .Ok(_)
+    assert (try call_gpu_guard(nv_env(.Host, ok_pkg), p_tgt, at)) is .Err(_)
+    assert (try call_gpu_guard(nv_env(.Kernel, no_gpu), p_tgt, at)) is .Err(_)
+    assert (try call_gpu_guard(nv_env(.Device, no_ffi), p_tgt, at)) is .Err(_)
+    assert (try call_gpu_guard(nv_env(.Device, ext_pkg), p_tgt, at)) is .Err(_)
 }
 
 test "gpu_index_op maps Ptr and Smem scalar loads and stores and rejects non-scalars" {

@@ -1774,6 +1774,16 @@ test "@ptx and @kernel declarations parse, print, and round-trip cleanly" {
     nul_src.push("\");\n")
     assert (try blood.parse(nul_src)) is .Err(_)
 
+    // Direct @intrinsic("ptx_...") declarations (plain, escaped, raw, or block) are rejected.
+    for bad_intr in [
+        "namespace app;\nfn bad() = @intrinsic(\"ptx_00010000007800000000\");\n",
+        "namespace app;\nfn bad() = @intrinsic(\"\\x70tx_00010000007800000000\");\n",
+        "namespace app;\nfn bad() = @intrinsic(r\"ptx_00010000007800000000\");\n",
+        "namespace app;\nfn bad() = @intrinsic(\"\"\"ptx_00010000007800000000\"\"\");\n",
+    ] {
+        assert (try blood.parse(bad_intr)) is .Err(_)
+    }
+
     // Parameter metadata exceeding 2048 bytes is rejected at parse time.
     let long_name: str = "p"
     for _ in 0u64..2100u64 { long_name.push("a") }

@@ -390,18 +390,21 @@ priv fn nvptx_number_before(line: str, marker: str) -> Option<u64> {
     (try std.num.parse_u64(before[start..])).ok()
 }
 
-priv fn nvptx_stats_row(stats: [PtxasKernelStats], name: str) -> Option<u64> {
-    for i in 0..stats.len() { if stats[i].name == name { return .Some(i) } }
-    .None
+/// Ordered per-entry `ptxas -v` measurements, field-presence bitmasks
+/// (1 = regs, 2 = stack, 4 = spill stores, 8 = spill loads), and a name-to-row index.
+priv struct PtxasMeasurements {
+    priv stats: Vec<PtxasKernelStats>,
+    priv present: Vec<u8>,
+    priv by_name: Map<str, u64>,
 }
 
-/// Parse `ptxas -v` output into per-entry kernel stats and a presence bitmask
-/// (1 = regs, 2 = stack, 4 = spill stores, 8 = spill loads). Non-entry helper
-/// `Function properties for <name>` blocks are kept separate so they neither create
-/// synthetic kernel rows nor overwrite the preceding entry's measurements.
-priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<u8>) {
+/// Parse `ptxas -v` output into ordered per-entry kernel stats, presence bitmasks, and a
+/// name-to-row index. Non-entry helper `Function properties for <name>` blocks are kept separate
+/// so they neither create synthetic kernel rows nor overwrite the preceding entry's measurements.
+priv fn nvptx_parse_ptxas_measurements(log: str) -> PtxasMeasurements {
     let stats: Vec<PtxasKernelStats> = []
     let present: Vec<u8> = []
+    let by_name: Map<str, u64> = Map.new<str, u64>()
     let current: Option<u64> = .None
     for raw in log.split("\n") {
         let line = raw.trim()
@@ -409,12 +412,14 @@ priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<
         if line.contains(entry_marker) {
             let rest = line.split(entry_marker)[1]
             let name = rest.split("'")[0].clone()
-            current = match nvptx_stats_row(stats.view_of(), name) {
+            current = match by_name.get_cloned(name) {
                 .Some(idx) => .Some(idx),
                 .None => {
+                    let idx = stats.len()
+                    by_name.insert(name.clone(), idx)
                     stats.push(PtxasKernelStats { name })
                     present.push(0u8)
-                    .Some(stats.len() - 1u64)
+                    .Some(idx)
                 },
             }
             continue
@@ -422,7 +427,7 @@ priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<
         let property_marker = "Function properties for "
         if line.contains(property_marker) {
             let name = line.split(property_marker)[1].trim()
-            current = nvptx_stats_row(stats.view_of(), name)
+            current = by_name.get_cloned(name)
             continue
         }
         let .Some(index) = current else { continue }
@@ -452,12 +457,11 @@ priv fn nvptx_parse_ptxas_measurements(log: str) -> (Vec<PtxasKernelStats>, Vec<
             stats[index].cmem_bytes = value
         }
     }
-    (stats, present)
+    PtxasMeasurements { stats, present, by_name }
 }
 
 priv fn parse_ptxas_stats(log: str) -> Vec<PtxasKernelStats> {
-    let (stats, _) = nvptx_parse_ptxas_measurements(log)
-    stats
+    nvptx_parse_ptxas_measurements(log).stats
 }
 
 priv fn nvptx_ptx_counts(ptx_text: str) -> (u64, u64) {
@@ -473,16 +477,16 @@ priv fn nvptx_ptx_counts(ptx_text: str) -> (u64, u64) {
     (f64_count, func_call_count)
 }
 
-priv fn nvptx_check_budgets(kernel_specs: [compiler.BirKernel], stats: [PtxasKernelStats], present: [u8]) fails { EmitFault } {
+priv fn nvptx_check_budgets(kernel_specs: [compiler.BirKernel], measured: PtxasMeasurements) fails { EmitFault } {
     for k in kernel_specs {
         let has_budget = k.max_regs is .Some || k.max_spill_bytes is .Some || k.max_stack_bytes is .Some
         if !has_budget { continue }
-        let row = nvptx_stats_row(stats, k.sym) ?? fail EmitFault.BodyGap {
+        let row = measured.by_name.get_cloned(k.sym) ?? fail EmitFault.BodyGap {
             item: "nvptx",
             reason: "ptxas did not report resource statistics for budgeted kernel '${k.sym}'",
         }
-        let s = stats[row]
-        let seen = present[row]
+        let s = measured.stats[row]
+        let seen = measured.present[row]
         let spills = s.spill_stores + s.spill_loads
         if k.max_regs is .Some && (seen & 1u8) == 0u8 {
             fail EmitFault.BodyGap { item: "nvptx", reason: "ptxas did not report register usage for budgeted kernel '${k.sym}'" }
@@ -512,10 +516,11 @@ priv fn nvptx_finish_report(
     ptxas_log: str,
     ptx_text: str,
 ) -> NvptxReport fails { EmitFault } {
-    let (stats, present) = nvptx_parse_ptxas_measurements(ptxas_log)
+    let measured = nvptx_parse_ptxas_measurements(ptxas_log)
     if opts.kind is .Cubin {
-        nvptx_check_budgets(emitted.kernel_specs.view_of(), stats.view_of(), present.view_of())?
+        nvptx_check_budgets(emitted.kernel_specs.view_of(), measured)?
     }
+    let stats = move measured.stats
     let (f64_count, func_call_count) = nvptx_ptx_counts(ptx_text)
     let warnings: Vec<str> = []
     for s in stats {
