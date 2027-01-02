@@ -1018,10 +1018,8 @@ pub fn Device.copy_d2h<T: Copy + Elem>(d: Device, mut dst: [T], src: Buf<T>, str
 /// Allocates a device buffer on `d` and copies `src` into it, preserving copy errors on cleanup.
 pub fn Device.upload<T: Copy + Elem>(d: Device, src: [T]) -> Buf<T> needs { Sys } fails { Error } {
     let out: Buf<T> = d.alloc<T>(src.len())?;
-    d.copy_h2d(out, src) catch { e => {
-        let _ = try d.free(out);
-        fail e
-    } };
+    errdefer { let _ = try d.free(out); }
+    d.copy_h2d(out, src)?;
     out
 }
 
