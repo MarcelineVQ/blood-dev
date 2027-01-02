@@ -179,15 +179,29 @@ priv fn bench_external_ref_matches(
     }
 }
 
+/// Resolved identities of `gpu.cuda.{Bencher, Error, Sys}` for GPU benchmark signature checks.
+pub struct BenchGpuIds {
+    pub bencher_lin: blood.ingest.Lineage,
+    pub bencher_def: blood.Hash,
+    pub error_lin: blood.ingest.Lineage,
+    pub error_def: blood.Hash,
+    pub sys_lin: blood.ingest.Lineage,
+    pub sys_def: blood.Hash,
+}
+
 priv fn bench_check_fn_sig_impl(
     def: blood.Def,
     targets: [blood.ingest.Target],
     bencher_lin: blood.ingest.Lineage,
     bencher_def: blood.Hash,
-    gpu_ids: Option<(blood.ingest.Lineage, blood.Hash, blood.ingest.Lineage, blood.Hash, blood.ingest.Lineage, blood.Hash)>,
+    gpu_ids: Option<BenchGpuIds>,
 ) -> BenchSigCheck {
     let blood.DefKind.Fn { func } = def.kind else { return BenchSigCheck.NotFn }
-    let takes_bencher = bench_takes_bencher(def, targets, bencher_lin, bencher_def)
+    let takes_gpu = match gpu_ids {
+        .Some(g) => bench_takes_bencher(def, targets, g.bencher_lin, g.bencher_def),
+        .None => false,
+    }
+    let takes_bencher = bench_takes_bencher(def, targets, bencher_lin, bencher_def) || takes_gpu
     if func.type_params.len() > 0 { return BenchSigCheck.WrongSig { why: "benchmark function cannot be generic", takes_bencher } }
     if func.params.len() != 1 { return BenchSigCheck.WrongSig { why: "expected 1 benchmark cursor parameter, found ${func.params.len()}", takes_bencher } }
     let param_ty = match func.params[0].binder {
@@ -203,7 +217,7 @@ priv fn bench_check_fn_sig_impl(
             } else {
                 let cpu = bench_external_ref_matches(def, targets, dref, bencher_lin, bencher_def)
                 let gpu = match gpu_ids {
-                    .Some((gl, gd, _el, _ed, _sl, _sd)) => bench_external_ref_matches(def, targets, dref, gl, gd),
+                    .Some(g) => bench_external_ref_matches(def, targets, dref, g.bencher_lin, g.bencher_def),
                     .None => false,
                 }
                 (cpu, gpu)
@@ -220,8 +234,8 @@ priv fn bench_check_fn_sig_impl(
     if is_gpu {
         if func.errors.len() > 1 { return BenchSigCheck.WrongSig { why: "GPU benchmark may only declare `fails { gpu.cuda.Error }`", takes_bencher } }
         if func.errors.len() == 1 {
-            let .Some((_gl, _gd, error_lin, error_def, _sl, _sd)) = gpu_ids else { return BenchSigCheck.WrongSig { why: "GPU error identity is unavailable", takes_bencher } }
-            if !bench_external_ref_matches(def, targets, func.errors[0], error_lin, error_def) {
+            let .Some(g) = gpu_ids else { return BenchSigCheck.WrongSig { why: "GPU error identity is unavailable", takes_bencher } }
+            if !bench_external_ref_matches(def, targets, func.errors[0], g.error_lin, g.error_def) {
                 return BenchSigCheck.WrongSig { why: "GPU benchmark may only declare `fails { gpu.cuda.Error }`", takes_bencher }
             }
         }
@@ -231,16 +245,16 @@ priv fn bench_check_fn_sig_impl(
     if func.pre.len() > 0 { return BenchSigCheck.WrongSig { why: "benchmark function cannot declare `requires`", takes_bencher } }
     if func.services.len() > 0 {
         if !is_gpu { return .NeedsServices }
-        let .Some((_gl, _gd, _el, _ed, sys_lin, sys_def)) = gpu_ids else { return .NeedsServices }
+        let .Some(g) = gpu_ids else { return .NeedsServices }
         for sref in func.services.view_of() {
-            if !bench_external_ref_matches(def, targets, sref, sys_lin, sys_def) { return .NeedsServices }
+            if !bench_external_ref_matches(def, targets, sref, g.sys_lin, g.sys_def) { return .NeedsServices }
         }
     }
     if is_gpu { BenchSigCheck.Gpu { fallible: func.errors.len() == 1 } } else { BenchSigCheck.Ok }
 }
 
-/// Verify the original CPU-only signature. Kept unchanged for lint/discovery clients that only
-/// know about `std.perf.Bencher`; the K2 bench driver uses `bench_check_fn_sig_gpu` below.
+/// Verify the CPU-only signature `fn <name>(mut b: std.perf.Bencher) -> u64` for callers that do
+/// not have `gpu.cuda` loaded; use `bench_check_fn_sig_gpu` when `BenchGpuIds` are available.
 pub fn bench_check_fn_sig(def: blood.Def, targets: [blood.ingest.Target], bencher_lin: blood.ingest.Lineage, bencher_def: blood.Hash) -> BenchSigCheck {
     bench_check_fn_sig_impl(def, targets, bencher_lin, bencher_def, .None)
 }
@@ -253,15 +267,16 @@ pub fn bench_check_fn_sig_gpu(
     targets: [blood.ingest.Target],
     bencher_lin: blood.ingest.Lineage,
     bencher_def: blood.Hash,
-    gpu_lin: blood.ingest.Lineage,
-    gpu_def: blood.Hash,
-    error_lin: blood.ingest.Lineage,
-    error_def: blood.Hash,
-    sys_lin: blood.ingest.Lineage,
-    sys_def: blood.Hash,
+    gpu: BenchGpuIds,
 ) -> BenchSigCheck {
-    bench_check_fn_sig_impl(def, targets, bencher_lin, bencher_def, .Some((gpu_lin, gpu_def, error_lin, error_def, sys_lin, sys_def)))
+    bench_check_fn_sig_impl(def, targets, bencher_lin, bencher_def, .Some(gpu.clone()))
 }
+/// Typed error returned when generating a benchmark driver from selected picks.
+@derive(Eq)
+pub struct BenchDriverError {
+    pub message: str,
+}
+
 /// Escape `s` as a Blood double-quoted string literal (`\` / `"` / `$` / control bytes / UTF-8).
 priv fn bench_str_literal(s: str) -> str {
     blood.print.quoted_item(s)
@@ -336,24 +351,9 @@ priv fn bench_driver_prefix(names: [str]) -> str {
 /// runs record the checksum from a fixed 3-iteration post-`finish()` probe (odd so XOR
 /// accumulators do not cancel, and >= 3 to catch iteration-2+ reuse bugs; previously saved
 /// baselines for accumulating benchmarks must be re-saved).
-pub fn bench_driver_source(names: Vec<str>, cfg: std.perf.BenchConfig, hw: bool) -> std.Result<str, str> {
-    let picks: Vec<BenchPick> = [BenchPick {
-        name: name.clone(), path: "", row: 0u32, lineage: blood.ingest.zero_lineage(),
-    } for name in names]
-    match bench_driver_source_picks(picks, cfg, hw) {
-        .Ok(src) => .Ok(src),
-        .Err(err) => .Err(err.message),
-    }
-}
-
-/// Typed error returned when generating a benchmark driver from selected picks.
-@derive(Eq)
-pub struct BenchDriverError {
-    pub message: str,
-}
-
-/// Pick-aware generator used by K2. CPU entries retain the original adaptive checksum and PMU
-/// paths; GPU entries use the event cursor, their returned checksum, and no host-side probes.
+///
+/// CPU entries retain the adaptive checksum and PMU paths; GPU entries use the event cursor,
+/// their returned checksum, and no host-side probes.
 pub fn bench_driver_source_picks(picks: Vec<BenchPick>, cfg: std.perf.BenchConfig, hw: bool) -> std.Result<str, BenchDriverError> {
     let names: Vec<str> = [p.name.clone() for p in picks]
     let has_gpu = for p in picks { if p.is_gpu { break true } } else { false }
@@ -556,7 +556,7 @@ priv fn bench_gpu_detail(g: std.perf.GpuBenchMeta) -> str {
     let out = "gpu: "
     let have_rate = false
     if g.bytes_per_iter > 0u64 {
-        out.push("${bench_format_one(g.bw_gbs)} GB/s (${bench_format_one(g.bw_pct_peak)}% HBM)")
+        out.push("${bench_format_one(g.bw_gbs)} GB/s (${bench_format_one(g.bw_pct_peak)}% peak)")
         have_rate = true
     }
     if g.flops_per_iter > 0u64 {
@@ -1012,7 +1012,7 @@ priv fn bench_judge_pass(rows: Vec<BenchRow>, twin: Option<Map<str, BenchTwinSam
             notes.push("PARITY_FAIL $rname bitdiff=${g.parity_bitdiff} max_abs=${g.parity_max_abs}")
             integrity_bad = true
         }
-        if r.instr_per_iter is .Some(iv) && iv > 0.0 { insts_ok = insts_ok + 1u64 }
+        if r.gpu is .None && r.instr_per_iter is .Some(iv) && iv > 0.0 { insts_ok = insts_ok + 1u64 }
         let want_ck: Option<u64> = Option<u64>.None
         if cfg.sums is .Some(sm) {
             match bench_lookup_key<u64>(sm, rname) {

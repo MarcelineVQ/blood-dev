@@ -2,8 +2,8 @@
 ///
 /// This is deliberately encode-only: keeping the writer beside the driver preserves the small
 /// bootstrap closure instead of adding a general protobuf package to it. Full decoding, diffing,
-/// and reporting belong in `pkg/pprof`, outside that closure.
-namespace blood.drive_core;
+/// and reporting belong outside this package, in a standalone reader or external tool.
+namespace blood.drive_core
 
 /// One sample dimension and its unit.
 pub struct PprofValueType { pub kind: str, pub unit: str }
@@ -59,12 +59,21 @@ priv struct PprofMappingEnc {
     has_line_numbers: bool = false
 }
 
+/// Error returned when a `PprofProfile` violates pprof's structural wire invariants.
+@derive(Eq, Copy, Show)
+pub enum PprofError {
+    /// A sample's `values` length does not match `sample_types.len()`.
+    SampleValueCount { sample: u64, got: u64, want: u64 },
+}
+
 priv struct PprofEncoder {
     strings: Vec<str>
     string_ids: Map<str, u64>
     sample_types: Vec<(u64, u64)> = []
     samples: Vec<PprofSampleEnc> = []
     mappings: Vec<PprofMappingEnc> = []
+    mapping_ids: Map<str, u64>
+    mapping_by_file: Map<str, u64>
     functions: Vec<PprofFunctionEnc> = []
     function_ids: Map<str, u64>
     locations: Vec<PprofLocationEnc> = []
@@ -82,13 +91,15 @@ priv fn PprofEncoder.new() -> PprofEncoder {
     PprofEncoder {
         strings: [""],
         string_ids,
+        mapping_ids: Map.new<str, u64>(),
+        mapping_by_file: Map.new<str, u64>(),
         function_ids: Map.new<str, u64>(),
         location_ids: Map.new<str, u64>(),
     }
 }
 
 priv fn PprofEncoder.intern(mut e: PprofEncoder, s: str) -> u64 {
-    if e.string_ids.get_cloned(s.clone()) is Option.Some(id) { return id }
+    if e.string_ids.lookup(s) is Option.Some(id) { return id }
     let id = e.strings.len()
     e.strings.push(s.clone())
     e.string_ids.insert(s.clone(), id)
@@ -101,19 +112,20 @@ priv fn PprofEncoder.value_type(mut e: PprofEncoder, vt: PprofValueType) -> (u64
 
 priv fn PprofEncoder.add_mapping(mut e: PprofEncoder, m: PprofMapping) -> u64 {
     let filename = PprofEncoder.intern(mut e, m.filename)
-    for existing in e.mappings {
-        if existing.start == m.start && existing.limit == m.limit && existing.offset == m.offset && existing.filename == filename {
-            return existing.id
-        }
-    }
+    let key = "${m.start}/${m.limit}/${m.offset}/$filename"
+    if e.mapping_ids.lookup(key) is Option.Some(id) { return id }
     let id = e.mappings.len() + 1u64
     e.mappings.push(PprofMappingEnc { id, start: m.start, limit: m.limit, offset: m.offset, filename })
+    e.mapping_ids.insert(key, id)
+    if m.filename != "" && e.mapping_by_file.lookup(m.filename) is Option.None {
+        e.mapping_by_file.insert(m.filename.clone(), id)
+    }
     id
 }
 
 priv fn PprofEncoder.add_function(mut e: PprofEncoder, frame: PprofFrame) -> u64 {
     let key = "${frame.name.len()}:${frame.name}${frame.system_name.len()}:${frame.system_name}${frame.filename.len()}:${frame.filename}"
-    if e.function_ids.get_cloned(key.clone()) is Option.Some(id) { return id }
+    if e.function_ids.lookup(key) is Option.Some(id) { return id }
     let id = e.functions.len() + 1u64
     let name = PprofEncoder.intern(mut e, frame.name)
     let system_name = PprofEncoder.intern(mut e, frame.system_name)
@@ -130,9 +142,7 @@ priv fn PprofEncoder.frame_mapping(e: PprofEncoder, frame: PprofFrame) -> u64 {
         }
     }
     if frame.module != "" {
-        for m in e.mappings {
-            if e.strings[m.filename] == frame.module { return m.id }
-        }
+        if e.mapping_by_file.lookup(frame.module) is Option.Some(id) { return id }
     }
     0u64
 }
@@ -141,7 +151,7 @@ priv fn PprofEncoder.add_location(mut e: PprofEncoder, frame: PprofFrame) -> u64
     let function_id = PprofEncoder.add_function(mut e, frame)
     let mapping_id = PprofEncoder.frame_mapping(e, frame)
     let key = "$mapping_id/${frame.address}/$function_id/${frame.line}/${frame.column}"
-    if e.location_ids.get_cloned(key.clone()) is Option.Some(id) { return id }
+    if e.location_ids.lookup(key) is Option.Some(id) { return id }
     let id = e.locations.len() + 1u64
     e.locations.push(PprofLocationEnc {
         id,
@@ -175,11 +185,16 @@ priv fn PprofEncoder.add_sample(mut e: PprofEncoder, sample: PprofSample) {
     e.samples.push(PprofSampleEnc { location_ids, values: sample.values.clone(), labels })
 }
 
-priv fn PprofEncoder.add_profile(mut e: PprofEncoder, p: PprofProfile) {
+priv fn PprofEncoder.add_profile(mut e: PprofEncoder, p: PprofProfile) fails { PprofError } {
     for vt in p.sample_types { e.sample_types.push(PprofEncoder.value_type(mut e, vt)) }
     if p.period_type is Option.Some(vt) { e.period_type = Option.Some(PprofEncoder.value_type(mut e, vt)) }
     for m in p.mappings { let _ = PprofEncoder.add_mapping(mut e, m) }
-    for sample in p.samples { PprofEncoder.add_sample(mut e, sample) }
+    let want = p.sample_types.len()
+    for i in 0..p.samples.len() {
+        let got = p.samples[i].values.len()
+        if got != want { fail PprofError.SampleValueCount { sample: i, got, want } }
+        PprofEncoder.add_sample(mut e, p.samples[i])
+    }
     e.period = p.period
     e.duration_nanos = p.duration_nanos
     e.default_sample_type = PprofEncoder.intern(mut e, p.default_sample_type)
@@ -301,9 +316,9 @@ priv fn pprof_encode_function(f: PprofFunctionEnc) -> Vec<u8> {
 
 /// Encodes `p` as deterministic proto3 wire bytes. Signed `int64` values use ordinary
 /// two's-complement 64-bit varints (never zigzag); zero-valued singular fields are omitted.
-pub fn pprof_encode(p: PprofProfile) -> Vec<u8> {
+pub fn pprof_encode(p: PprofProfile) -> Vec<u8> fails { PprofError } {
     let encoder = PprofEncoder.new()
-    PprofEncoder.add_profile(mut encoder, p)
+    PprofEncoder.add_profile(mut encoder, p)?
     let out: Vec<u8> = []
     for vt in encoder.sample_types { pprof_push_message_field(mut out, 1u64, pprof_encode_value_type(vt)) }
     for sample in encoder.samples { pprof_push_message_field(mut out, 2u64, pprof_encode_sample(sample)) }
@@ -327,13 +342,13 @@ pub fn pprof_encode(p: PprofProfile) -> Vec<u8> {
 }
 
 /// Encodes `p` and compresses the proto3 bytes as one RFC 1952 gzip member.
-pub fn pprof_encode_gzip(p: PprofProfile) -> Vec<u8> {
-    let raw = pprof_encode(p)
+pub fn pprof_encode_gzip(p: PprofProfile) -> Vec<u8> fails { PprofError } {
+    let raw = pprof_encode(p)?
     std.compress.gzip.compress(raw.view_of())
 }
 
 /// Writes any pprof profile as `.pb.gz`, atomically replacing `path`.
-pub fn write_pprof_gzip(path: str, p: PprofProfile) needs { std.os.Libc } fails { std.os.Errno } {
-    let bytes = pprof_encode_gzip(p)
+pub fn write_pprof_gzip(path: str, p: PprofProfile) needs { std.os.Libc } fails { std.os.Errno, PprofError } {
+    let bytes = pprof_encode_gzip(p)?
     std.fs_ops.write_atomic(path, bytes.view_of())?
 }

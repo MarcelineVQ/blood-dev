@@ -1,5 +1,5 @@
-/// Tests for pprof wire encoding, gzip framing, and compiler self-profile conversion.
-namespace blood.drive_core;
+/// Tests for pprof wire encoding and gzip framing.
+namespace blood.drive_core
 
 @derive(Copy)
 priv enum PptBad { Truncated, Wire }
@@ -107,8 +107,8 @@ priv fn ppt_fixture() -> blood.drive_core.PprofProfile {
 
 test "pprof: deterministic deduplication, mandatory empty string, IDs, mapping links, and signed varints" {
     let profile = ppt_fixture()
-    let raw = blood.drive_core.pprof_encode(profile)
-    assert raw == blood.drive_core.pprof_encode(ppt_fixture())
+    let raw = blood.drive_core.pprof_encode(profile)?
+    assert raw == blood.drive_core.pprof_encode(ppt_fixture())?
 
     let string_fields = ppt_fields(raw.view_of(), 6u64)?
     let strings: Vec<str> = []
@@ -162,9 +162,43 @@ test "pprof: deterministic deduplication, mandatory empty string, IDs, mapping l
 
 test "pprof: gzip decompress round-trips the exact protobuf bytes" {
     let profile = ppt_fixture()
-    let raw = blood.drive_core.pprof_encode(profile)
-    let compressed = blood.drive_core.pprof_encode_gzip(ppt_fixture())
+    let raw = blood.drive_core.pprof_encode(profile)?
+    let compressed = blood.drive_core.pprof_encode_gzip(ppt_fixture())?
     assert compressed.len() > 18u64 && compressed[0u64] == 0x1fu8 && compressed[1u64] == 0x8bu8
     let decoded = std.compress.gzip.decompress(compressed.view_of(), std.u64.MAX)?
     assert decoded == raw
+}
+
+test "pprof: rejects mismatched sample value counts and deduplicates mappings" {
+    let bad = blood.drive_core.PprofProfile {
+        sample_types: [
+            blood.drive_core.PprofValueType { kind: "samples", unit: "count" },
+            blood.drive_core.PprofValueType { kind: "time", unit: "nanoseconds" },
+        ],
+        samples: [
+            blood.drive_core.PprofSample { frames_leaf_first: [], values: [1i64] },
+        ],
+    }
+    let res = try blood.drive_core.pprof_encode(bad)
+    assert res is .Err(PprofError.SampleValueCount { sample: 0u64, got: 1u64, want: 2u64 })
+
+    let dup = blood.drive_core.PprofProfile {
+        sample_types: [blood.drive_core.PprofValueType { kind: "samples", unit: "count" }],
+        samples: [
+            blood.drive_core.PprofSample {
+                frames_leaf_first: [blood.drive_core.PprofFrame { name: "f", module: "/bin/app" }],
+                values: [1i64],
+            },
+        ],
+        mappings: [
+            blood.drive_core.PprofMapping { start: 0x1000u64, limit: 0x2000u64, filename: "/bin/app" },
+            blood.drive_core.PprofMapping { start: 0x1000u64, limit: 0x2000u64, filename: "/bin/app" },
+        ],
+    }
+    let raw = blood.drive_core.pprof_encode(dup)?
+    assert ppt_fields(raw.view_of(), 3u64)?.len() == 1u64
+    let locs = ppt_fields(raw.view_of(), 4u64)?
+    assert locs.len() == 1u64
+    let loc = raw.view_of()[locs[0u64].start..locs[0u64].end]
+    assert ppt_fields(loc, 2u64)?[0u64].value == 1u64
 }

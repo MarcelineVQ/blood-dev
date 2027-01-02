@@ -1217,7 +1217,8 @@ test "bench_k2_opts enables hardware counters for --save and --compare" {
     let save_opts = bench_k2_opts(BenchRequest { save: .Some("base") })
     assert save_opts.hw
     let save_cfg = blood.runner.bench_config_from_opts(save_opts)
-    assert blood.runner.bench_driver_source(["app.bench_one"], save_cfg, save_opts.hw) is .Ok(src) && src.contains("HwCounters.open()")
+    let one_pick: Vec<blood.runner.BenchPick> = [blood.runner.BenchPick { name: "app.bench_one", path: "", row: 0u32, lineage: blood.ingest.zero_lineage() }]
+    assert blood.runner.bench_driver_source_picks(one_pick, save_cfg, save_opts.hw) is .Ok(src) && src.contains("HwCounters.open()")
     assert bench_k2_opts(BenchRequest { compare: .Some("base") }).hw
     assert !bench_k2_opts(BenchRequest { sums: .Some("sums.tsv") }).hw
     assert !bench_k2_opts(BenchRequest {}).hw

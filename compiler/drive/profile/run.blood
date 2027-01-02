@@ -768,37 +768,40 @@ fn exec_profile_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
         .Ok(value) => value
         .Err(error) => return error
     }
-    let gpu_embed: GpuEmbedResult = if read.cs.clone_owner() is Option.Some(gpu_owner) {
-        let entry_paths: Vec<str> = [root2.path.clone()]
-        let gpu_pkgs = try {
-            collect_gpu_kernel_pkgs(mut gpu_owner, read.decls.view_of(), read.program, entry_paths.view_of())?
-        } catch {
-            HostRefusal { text, .. } => return prof_k2_error("build_failed", text, fmt)
+    let .Some(gpu_owner) = read.cs.clone_owner() else {
+        return prof_k2_error("build_failed", "cannot clone the clean query owner for GPU image emission", fmt)
+    }
+    let entry_paths: Vec<str> = [root2.path.clone()]
+    let gpu_pkgs = try {
+        collect_gpu_kernel_pkgs(mut gpu_owner, read.decls.view_of(), read.program, entry_paths.view_of())?
+    } catch {
+        HostRefusal { text, .. } => return prof_k2_error("build_failed", text, fmt)
+    }
+    let gpu_embed: GpuEmbedResult = if gpu_pkgs.len() > 0u64 {
+        let gpu_env_disabled = req.gpu_arch == "" && blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_GPU_ARCH"))
+        if (target_triple.starts_with("wasm32") || target_triple.starts_with("wasm64")) && !gpu_env_disabled {
+            return prof_k2_error("build_failed", "wasm host binaries cannot embed NVPTX GPU images; set BLOOD_GPU_ARCH=0 or profile a native host", fmt)
         }
-        if gpu_pkgs.len() > 0u64 {
-            let gpu_opts = GpuEmbedOpts {
-                cli_gpu_arch: req.gpu_arch.clone(),
-                is_cross: target_triple != host_triple,
-                symbols: want_lines || is_asm,
-                opt_flag: "-O3",
-                keep_ptx: is_asm || (mode is ProfileBuildMode.Static),
-                cache_dir: if scratch_objs { .None } else { .Some(release_dir.clone()) },
-                cache_writable: !scratch_objs && !inv.read_only_store,
-                read_only_store: inv.read_only_store,
-            }
-            let built_gpu = match build_gpu_images(
-                gpu_owner, read.request, gpu_pkgs.view_of(), gpu_opts, read.sites,
-                Option<ScriptSourceOverride>.None, fmt, "profile",
-            ) {
-                .Ok(v) => v
-                .Err(.Rendered(r)) => return r
-                .Err(.Refused(why)) => return prof_k2_error("build_failed", why, fmt)
-            }
-            for w in built_gpu.warnings { std.os.eprint("GPU build warning: $w\n") ?? () }
-            built_gpu
-        } else {
-            GpuEmbedResult {}
+        let gpu_opts = GpuEmbedOptions {
+            cli_gpu_arch: req.gpu_arch.clone(),
+            is_cross: target_triple != host_triple,
+            symbols: want_lines || is_asm,
+            opt_flag: "-O3",
+            keep_ptx: is_asm || (mode is ProfileBuildMode.Static),
+            cache_dir: if scratch_objs { .None } else { .Some(release_dir.clone()) },
+            cache_writable: !scratch_objs && !inv.read_only_store,
+            read_only_store: inv.read_only_store,
         }
+        let built_gpu = match build_gpu_images(
+            gpu_owner, read.request, gpu_pkgs.view_of(), gpu_opts, read.sites,
+            Option<ScriptSourceOverride>.None, fmt, "profile",
+        ) {
+            .Ok(v) => v
+            .Err(.Rendered(r)) => return r
+            .Err(.Refused(why)) => return prof_k2_error("build_failed", why, fmt)
+        }
+        for w in built_gpu.warnings { std.os.eprint("GPU build warning: $w\n") ?? () }
+        built_gpu
     } else {
         GpuEmbedResult {}
     }
@@ -812,14 +815,14 @@ fn exec_profile_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: b
             emit_hash: prof_short_hex(identity.image),
             cc_ver: scan.cc.version.clone(),
         }
-        if gpu_embed.entries.len() > 0u64 {
+        if gpu_has_matching_kernel(gpu_embed, req.filter) {
+            if req.mode is ProfileMode.Asm { mca: true, .. } {
+                return prof_k2_error("invalid_request", "--mca models CPU pipelines and is not supported for GPU @kernel disassembly", fmt)
+            }
+            if req.mode is ProfileMode.Asm { diff_asm: Option.Some(_), .. } {
+                return prof_k2_error("invalid_request", "--diff-asm is not yet supported for embedded GPU @kernel disassembly", fmt)
+            }
             if gpu_render_asm_report(gpu_embed, scratch, req.filter, want_lines, report_target, req.entry, fmt, req.limit) is Option.Some(gpu_asm) {
-                if req.mode is ProfileMode.Asm { mca: true, .. } {
-                    return prof_k2_error("invalid_request", "--mca models CPU pipelines and is not supported for GPU @kernel disassembly", fmt)
-                }
-                if req.mode is ProfileMode.Asm { diff_asm: Option.Some(_), .. } {
-                    return prof_k2_error("invalid_request", "--diff-asm is not yet supported for embedded GPU @kernel disassembly", fmt)
-                }
                 return gpu_asm
             }
         }

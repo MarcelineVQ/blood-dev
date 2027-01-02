@@ -491,7 +491,7 @@ priv fn profile_validate_run_common(req: ProfileRequest) -> Option<(str, str)> {
 
 /// Whether `raw` names a GPU runtime profiling backend accepted by `--sampler`.
 pub fn prof_is_gpu_sampler(raw: str) -> bool {
-    raw == "events" || raw == "cupti" || raw == "nsys" || raw == "ncu"
+    raw == "events" || raw == "nsys" || raw == "ncu"
 }
 
 /// Returns the explicit GPU profiling backend requested via `--sampler`, if any.
@@ -528,6 +528,9 @@ priv fn profile_validate_with(req: ProfileRequest, exp: ProfileExplicit, host_os
         }
         if !(req.mode is ProfileMode.Run || req.mode is ProfileMode.Sample { .. }) {
             return .Some(("--gpu-trace", "--gpu-trace requires executing a binary and cannot be combined with --static/--asm/--prove/--profdata/--samply"))
+        }
+        if prof_req_gpu_sampler(req.mode) is .Some(.Nsys | .Ncu) {
+            return .Some(("--gpu-trace", "--gpu-trace requires timestamped events (--sampler events); nsys/ncu produce aggregate summaries only"))
         }
     }
     if req.gpu_arch != "" && (req.mode is ProfileMode.Profdata { .. } || req.mode is ProfileMode.Prove { .. }) {
@@ -623,7 +626,7 @@ priv fn profile_validate_with(req: ProfileRequest, exp: ProfileExplicit, host_os
             }
             if sampler is .Some(raw) {
                 if raw != "auto" && raw != "sample" && raw != "xctrace" && raw != "perf" && raw != "sigprof" && !prof_is_gpu_sampler(raw) {
-                    return .Some(("--sampler", "unknown --sampler '$raw' (expected auto, sample, xctrace, perf, sigprof, events, cupti, nsys, or ncu)"))
+                    return .Some(("--sampler", "unknown --sampler '$raw' (expected auto, sample, xctrace, perf, sigprof, events, nsys, or ncu)"))
                 }
                 if raw == "sigprof" && sigprof_unsupported(req.mode) is .Some(reason) {
                     return .Some(("--sampler", sigprof_refusal_message(reason)))

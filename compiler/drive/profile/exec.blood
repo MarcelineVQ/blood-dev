@@ -109,8 +109,9 @@ priv fn prof_k2_emit(move prog: blood.query.ClosedBundle, cc_path: str, dir: str
     }
 }
 
-/// Whether `req` names a `.blood` source file as its profile entry (outside `--prove`/`--profdata`/`--bin`/`--cdylib`).
-fn profile_is_script_entry(req: ProfileRequest) -> bool {
+/// Whether `req` names a `.blood` source file as its profile entry (outside `--prove`,
+/// `--profdata`, `--bin`, and `--cdylib`).
+priv fn profile_is_script_entry(req: ProfileRequest) -> bool {
     req.bin is Option.None
         && !req.cdylib
         && !(req.mode is ProfileMode.Prove { .. } | ProfileMode.Profdata { .. })
@@ -118,7 +119,8 @@ fn profile_is_script_entry(req: ProfileRequest) -> bool {
 }
 
 /// Stages a standalone `.blood` file into an ephemeral package (without implicit FFI or GPU
-/// authority; GPU code requires an explicit `package.blood`) and profiles it through `exec_profile_v2`.
+/// authority; GPU code requires an explicit `package.blood`) and profiles it via
+/// `exec_profile_v2`.
 priv fn profile_script_standalone(
     mut disk: blood.drive_core.Disk,
     inv: CliInvocation,
@@ -151,9 +153,12 @@ priv fn profile_script_standalone(
     }
     if stage_err is Option.Some(err) { return err }
     let staged_req = ProfileRequest { entry, ..req.clone() }
+    // Writable only for the ephemeral scratch db; exec_profile_v2 emits with host_cache: .None,
+    // and std loading preserves the caller's read_only_store so a frozen std store stays frozen.
+    let std_inv = CliInvocation { db: db_dir.clone(), cmd: Command.Profile { req: staged_req.clone() }, ..inv.clone() }
     let staged_inv = CliInvocation { db: db_dir, read_only_store: false, cmd: Command.Profile { req: staged_req }, ..inv.clone() }
     try {
-        let lib = qv2_load_std(mut disk, staged_inv, ws_dir, identity.image)?
+        let lib = qv2_load_std(mut disk, std_inv, ws_dir, identity.image)?
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
             exec_profile_v2(staged_inv, ws_dir, mut lib, identity, mut prof)?
         }

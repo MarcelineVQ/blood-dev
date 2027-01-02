@@ -33,7 +33,6 @@ priv struct BenchSelection {
     priv has_ffi: bool = false
 }
 
-@derive(Copy)
 priv struct BenchK2Types {
     priv bencher_lin: blood.ingest.Lineage
     priv bencher_def: blood.Hash
@@ -226,7 +225,10 @@ priv fn bench_k2_admit(
     let sig_check = match (types.gpu, types.error, types.sys) {
         (.Some((gpu_lin, gpu_def)), .Some((error_lin, error_def)), .Some((sys_lin, sys_def))) => blood.runner.bench_check_fn_sig_gpu(
             def, row.input.targets.view_of(), types.bencher_lin, types.bencher_def,
-            gpu_lin, gpu_def, error_lin, error_def, sys_lin, sys_def,
+            blood.runner.BenchGpuIds {
+                bencher_lin: gpu_lin, bencher_def: gpu_def,
+                error_lin, error_def, sys_lin, sys_def,
+            },
         ),
         _ => blood.runner.bench_check_fn_sig(def, row.input.targets.view_of(), types.bencher_lin, types.bencher_def),
     }
@@ -360,8 +362,10 @@ priv fn bench_k2_bencher_in(
     mounted_std: bool,
     durable: [str],
     wanted: str = "std.perf.Bencher",
+    wanted_pkg: str = "",
 ) -> Option<(blood.ingest.Lineage, blood.Hash)> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     for entry in entries {
+        if wanted_pkg != "" && entry.name.pkg != wanted_pkg { continue }
         let full = blood.declared_join(entry.name.ns, entry.name.label)
         if full != wanted { continue }
         if mounted_std && !(for pkg in durable { if pkg == entry.name.pkg { break true } } else { false }) { continue }
@@ -386,8 +390,9 @@ priv fn bench_k2_type(
     mut read: Qv2Read,
     wanted: str,
     in_std: bool = true,
+    wanted_pkg: str = "",
 ) -> Option<(blood.ingest.Lineage, blood.Hash)> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    bench_k2_bencher_in(mut read.cs, read.entries.view_of(), in_std && read.mounted_std, read.request.durable.view_of(), wanted)?
+    bench_k2_bencher_in(mut read.cs, read.entries.view_of(), in_std && read.mounted_std, read.request.durable.view_of(), wanted, wanted_pkg)?
 }
 
 /// Whether `name` and `vis` pass `blood bench`'s default discovery pre-filter before hydrating
@@ -535,7 +540,7 @@ priv fn bench_k2_discover(mut read: Qv2Read, req: BenchK2Ask, types: BenchK2Type
     let rows = bench_k2_rows(mut read, targets.view_of(), req.filter)?
     let selected = bench_k2_discover_rows(mut read.cs, rows, targets.view_of(), req, types)?
     for pkg in read.program.pkgs {
-        if !pkg.allow_ffi { continue }
+        if !pkg.allow_ffi || pkg.is_external { continue }
         for dep in selected.deps {
             if dep == pkg.name { selected.has_ffi = true }
         }
@@ -587,9 +592,9 @@ priv fn bench_k2_picks(inv: CliInvocation, root: str, mut lib: QueryStd, identit
             .Some(value) => value
             .None => return Result<BenchSelection, blood.diag.Rendered>.Err(render_bench_error("missing_std_perf", "`std.perf.Bencher` is not loaded on this branch", fmt))
         }
-        let gpu = bench_k2_type(mut read, "gpu.cuda.Bencher", false)?
-        let error = bench_k2_type(mut read, "gpu.cuda.Error", false)?
-        let sys = bench_k2_type(mut read, "gpu.cuda.Sys", false)?
+        let gpu = bench_k2_type(mut read, "gpu.cuda.Bencher", false, "gpu.cuda")?
+        let error = bench_k2_type(mut read, "gpu.cuda.Error", false, "gpu.cuda")?
+        let sys = bench_k2_type(mut read, "gpu.cuda.Sys", false, "gpu.cuda")?
         let types = BenchK2Types { bencher_lin, bencher_def, gpu, error, sys }
         bench_k2_discover(mut read, BenchK2Ask { targets: targets.clone(), filter: filter.clone(), fmt }, types, root)?
     } catch {
@@ -660,16 +665,18 @@ priv fn bench_native_push_unit(mut dst: Vec<blood.drive_core.NativeUnitGroup>, m
 }
 
 priv fn bench_native_merge(move dst: blood.emit.NativeLinkSpec, move src: blood.emit.NativeLinkSpec) -> blood.emit.NativeLinkSpec {
-    let blood.emit.NativeLinkSpec { inputs, c_sources, include_dirs, c_flags, units } = move src
+    let blood.emit.NativeLinkSpec { inputs, c_sources, include_dirs, c_flags, units, exports: _ } = move src
     let blood.drive_core.LinkInputs { native_objs, libs, lib_dirs, frameworks, ld_flags, win_res } = move inputs
     for x in move native_objs { bench_native_push_str(mut dst.inputs.native_objs, move x) }
-    for x in move libs { bench_native_push_str(mut dst.inputs.libs, move x) }
+    // Keep libs, ld_flags, and c_flags in order without per-token dedup so static-link order and
+    // paired flags (such as `-Xlinker a -Xlinker b`) stay intact.
+    for x in move libs { dst.inputs.libs.push(move x) }
     for x in move lib_dirs { bench_native_push_str(mut dst.inputs.lib_dirs, move x) }
     for x in move frameworks { bench_native_push_str(mut dst.inputs.frameworks, move x) }
-    for x in move ld_flags { bench_native_push_str(mut dst.inputs.ld_flags, move x) }
+    for x in move ld_flags { dst.inputs.ld_flags.push(move x) }
     for x in move c_sources { bench_native_push_str(mut dst.c_sources, move x) }
     for x in move include_dirs { bench_native_push_str(mut dst.include_dirs, move x) }
-    for x in move c_flags { bench_native_push_str(mut dst.c_flags, move x) }
+    for x in move c_flags { dst.c_flags.push(move x) }
     for x in move units { bench_native_push_unit(mut dst.units, move x) }
     if dst.inputs.win_res is .None { dst.inputs.win_res = win_res }
     dst
@@ -681,16 +688,16 @@ priv fn bench_native_for_picks(
     picks: [blood.runner.BenchPick],
     target: str,
     purpose: blood.drive_core.LoadPurpose,
-) -> Result<blood.emit.NativeLinkSpec, str> needs { std.os.Libc } {
+) -> blood.emit.NativeLinkSpec needs { std.os.Libc } fails { blood.drive_core.WorkspaceFault } {
     let root_key = checkout_dir_key(disk, root) ?? root.clone()
     let merged = blood.emit.NativeLinkSpec {}
+    let seen_paths = Set.new<str>()
     for pick in picks {
-        let link = try { blood.drive_core.pkg_native_link(mut disk, root_key, pick.path, target, purpose)? } catch {
-            err => return .Err(qv2_workspace_fault_text(err))
-        }
+        if !seen_paths.insert(pick.path.clone()) { continue }
+        let link = blood.drive_core.pkg_native_link(mut disk, root_key, pick.path, target, purpose)?
         merged = bench_native_merge(move merged, blood.emit.native_link_from_spec(move link))
     }
-    .Ok(merged)
+    merged
 }
 priv fn bench_print_gpu_telemetry() needs { std.os.Libc } {
     let rows = blood.emit.nvptx_query_gpu_telemetry()
@@ -788,31 +795,31 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
     }
     let root2 = built.roots[0].clone()
     if has_gpu_or_ffi {
-        root2.native = match bench_native_for_picks(mut disk, root, picks, built.target, built.program.purpose) {
-            .Ok(native) => native
-            .Err(why) => return render_bench_error("build_failed", why, fmt)
+        root2.native = try { bench_native_for_picks(mut disk, root, picks, built.target, built.program.purpose)? } catch {
+            err => return render_bench_error("build_failed", qv2_workspace_fault_text(err), fmt)
         }
     }
     let gpu_record: Vec<u8> = []
     if has_gpu {
         let .Some(owner) = built.cs.clone_owner() else {
-            return render_bench_error("build_failed", "cannot clone the K2 owner for GPU kernel embedding", fmt)
+            return render_bench_error("build_failed", "cannot clone the query owner for GPU kernel embedding", fmt)
         }
         let entry_paths: Vec<str> = [p.path.clone() for p in picks if p.is_gpu]
         let kernel_pkgs = try { collect_gpu_kernel_pkgs(mut owner, built.decls, built.program, entry_paths)? } catch {
             HostRefusal { text, .. } => return render_bench_error("build_failed", text, fmt)
         }
         if kernel_pkgs.len() > 0u64 {
-            let opts = GpuEmbedOpts {
+            let gpu_cache = qv2_artifacts_cache(inv.read_only_store, built.request.mode)
+            let gpu_opts = GpuEmbedOptions {
                 cli_gpu_arch: req.gpu_arch.clone(),
                 is_cross: built.target != blood.drive_core.host_target_triple(),
                 opt_flag: "-O3",
-                cache_dir: if inv.read_only_store { .None } else { .Some("${inv.db}/k2-objects") },
-                cache_writable: !inv.read_only_store,
+                cache_dir: if gpu_cache is .Shared { .Some(blood.drive_core.path_join_sep(built.db, "k2-objects")) } else { .None },
+                cache_writable: !inv.read_only_store && gpu_cache is .Shared,
                 read_only_store: inv.read_only_store,
             }
             let embedded = match build_gpu_images(
-                owner, built.request, kernel_pkgs, opts, built.sites,
+                owner, built.request, kernel_pkgs, gpu_opts, built.sites,
                 Option<ScriptSourceOverride>.None, fmt, "bench",
             ) {
                 .Ok(value) => value

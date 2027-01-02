@@ -3249,8 +3249,8 @@ test "parse: profile GPU flags and samplers" {
         }
         _ => { assert false }
     }
-    if std.os.target_os() == 0u8 {
-        for mode in ["events", "cupti", "nsys", "ncu"] {
+    if std.os.linux() {
+        for mode in ["events", "nsys", "ncu"] {
             match pa(["profile", "--sampler", mode.clone(), "app.main"])?.cmd {
                 Command.Profile { req } => {
                     assert req.mode is ProfileMode.Sample { sampler: Option.Some(s), .. } && s == mode
@@ -3266,6 +3266,9 @@ test "parse: profile GPU flags and samplers" {
         ["profile", "--prove", "--gpu-arch", "sm_89", "app.main"],
         ["profile", "--pprof", "", "app.main"],
         ["profile", "--gpu-trace", "   ", "app.main"],
+        ["profile", "--sampler", "cupti", "app.main"],
+        ["profile", "--sampler", "nsys", "--gpu-trace", "t.json", "app.main"],
+        ["profile", "--sampler", "ncu", "--gpu-trace", "t.json", "app.main"],
     ]
     for argv in bad {
         assert try { let _ = pa(argv)?; false } catch { CliError.BadOperand { .. } => true, other => fail other }
