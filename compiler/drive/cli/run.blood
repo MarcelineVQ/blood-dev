@@ -254,10 +254,14 @@ priv fn run_script_cache_key(input: RunScriptKeyInput, file_bytes: [u8]) -> str 
     run_hash_bytes(mut h, env_bytes.view_of())
     run_hash_str(mut h, input.source_file)
     if input.gpu is .Some(gpu) {
+        run_hash_str(mut h, "1")
         run_hash_str(mut h, gpu.cli_arch)
         run_hash_str(mut h, gpu.env_arch)
+        run_hash_str(mut h, "${gpu.arches.len()}")
         for arch in gpu.arches { run_hash_str(mut h, arch) }
         run_hash_str(mut h, gpu.tool_stamp)
+    } else {
+        run_hash_str(mut h, "0")
     }
     run_hash_bytes(mut h, file_bytes)
     blood.Hash.hex(blood.hash_from_bytes(h.finish()))
@@ -416,65 +420,30 @@ pub fn run_script_namespace(raw: [u8]) -> str {
     blood.parse_leading_namespace(src) ?? RUN_SCRIPT_DEFAULT_NS
 }
 
-priv fn run_gpu_ident_byte(b: u8) -> bool {
-    b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
-priv fn run_gpu_token_at(raw: [u8], at: u64, token: [u8]) -> bool {
-    if at > raw.len() || token.len() > raw.len() - at { return false }
-    for i in 0..token.len() {
-        if raw[at + i] != token[i] { return false }
-    }
-    let end = at + token.len()
-    (at == 0 || !run_gpu_ident_byte(raw[at - 1]))
-        && (end == raw.len() || !run_gpu_ident_byte(raw[end]))
-}
-
-/// True when `raw` declares a top-level `fn main(` (outside comments and string literals), so a
+/// True when `raw` declares a top-level `fn main(` according to Blood's canonical lexer, so a
 /// sibling helper file sharing the package's namespace is not misrouted to the package entry.
 priv fn run_script_defines_main(raw: [u8]) -> bool {
-    let i: u64 = 0
+    let src = try { std.bytes.to_str(raw)? } catch { std.Malformed { .. } => return false }
+    let tokens: Vec<blood.LexToken> = []
+    let docs: Vec<blood.SurfaceDoc> = []
+    let lexed = try blood.lex_for_parse_docs_into(src, false, mut docs, mut tokens)
+    if lexed is .Err(_) && tokens.len() == 0 {
+        return false
+    }
     let depth: u64 = 0
-    while i < raw.len() {
-        let b = raw[i]
-        if b == '/' && i + 1 < raw.len() && raw[i + 1] == '/' {
-            i += 2
-            while i < raw.len() && raw[i] != '\n' { i += 1 }
-            continue
-        }
-        if b == '"' {
-            let triple = i + 2 < raw.len() && raw[i + 1] == '"' && raw[i + 2] == '"'
-            if triple {
-                i += 3
-                while i + 2 < raw.len() {
-                    if raw[i] == '"' && raw[i + 1] == '"' && raw[i + 2] == '"' { i += 3; break }
-                    i += 1
-                }
-            } else {
-                i += 1
-                while i < raw.len() {
-                    if raw[i] == '\\' { i += if i + 1 < raw.len() { 2 } else { 1 }; continue }
-                    let done = raw[i] == '"'
-                    i += 1
-                    if done { break }
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            .Punct { p: .LBrace } => depth += 1
+            .Punct { p: .RBrace } => if depth > 0 { depth -= 1 }
+            .Keyword { k: .Fn } if depth == 0 && i + 2 < tokens.len() => {
+                if tokens[i + 1].kind is .Word && tokens[i + 1].text == "main"
+                    && tokens[i + 2].kind is .Punct { p: .LParen }
+                {
+                    return true
                 }
             }
-            continue
+            _ => ()
         }
-        if b == '{' { depth += 1; i += 1; continue }
-        if b == '}' { if depth > 0 { depth -= 1 }; i += 1; continue }
-        if depth == 0 && run_gpu_token_at(raw, i, b"fn") {
-            let prev_ok = i == 0 || !((raw[i - 1] >= 'a' && raw[i - 1] <= 'z') || (raw[i - 1] >= 'A' && raw[i - 1] <= 'Z') || (raw[i - 1] >= '0' && raw[i - 1] <= '9') || raw[i - 1] == '_')
-            let j = i + 2
-            let saw_ws = false
-            while j < raw.len() && (raw[j] == ' ' || raw[j] == '\t' || raw[j] == '\r' || raw[j] == '\n') { saw_ws = true; j += 1 }
-            if prev_ok && saw_ws && run_gpu_token_at(raw, j, b"main") {
-                let k = j + 4
-                while k < raw.len() && (raw[k] == ' ' || raw[k] == '\t' || raw[k] == '\r' || raw[k] == '\n') { k += 1 }
-                if k < raw.len() && raw[k] == '(' { return true }
-            }
-        }
-        i += 1
     }
     false
 }

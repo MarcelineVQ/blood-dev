@@ -1,15 +1,15 @@
-/// `gpu.cuda`: Linux CUDA Driver API host runtime, embedded-cubin loader, and event-timed
-/// benchmark cursor (`namespace gpu.cuda`), backed by a minimal C11 shim (`cuda_shim.c`).
+/// `gpu.cuda`: Linux CUDA Driver API host runtime and embedded-cubin loader (`namespace gpu.cuda`),
+/// backed by a minimal C11 shim (`cuda_shim.c`).
 ///
 /// Device-only NVPTX intrinsics and `Ptr<T>`/`Smem<T>` live in `std.nvptx`. `pkg/gpu` stays
 /// pure (`caps: []`, zero FFI).
 ///
 /// Trust boundary: `ffi` compiles `cuda_shim.c` and dynamically loads `libcuda.so.1` on Linux.
-/// Native code executes with full host process privileges; Blood does not sandbox foreign
-/// libraries. Blood code in this package uses zero raw-pointer capabilities and zero `@indirect`
-/// ops, and restricts `ffi.symbols` to the exact `blood_cuda_*` entry points below. Consumers must
-/// opt in with `Dep { name: "gpu.cuda", allow_ffi: true }` and wire `provide { gpu.cuda.Sys }` at
-/// an authorized root.
+/// `allow_ffi: true` grants access to trusted native code running with full host process
+/// privileges; Blood does not sandbox `cuda_shim.c` or foreign libraries. `ffi.symbols` restricts
+/// bindings to the exact `blood_cuda_*` entry points below (no `@indirect` ops). Consumers must opt
+/// in with `Dep { name: "gpu.cuda", allow_ffi: true }` and wire `provide { gpu.cuda.Sys }` at an
+/// authorized root.
 Package {
     name: "gpu.cuda"
     src: "."
@@ -29,6 +29,7 @@ Package {
             "blood_cuda_copy_from_addr",
             "blood_cuda_cstr_len",
             "blood_cuda_write_fd",
+            "blood_cuda_close_fd",
             "blood_cuda_getenv",
             "blood_cuda_dlopen",
             "blood_cuda_dlsym",
@@ -77,7 +78,9 @@ Package {
             "blood_cuda_cu_event_sync",
             "blood_cuda_cu_event_elapsed",
             "blood_cuda_htod_u8",
+            "blood_cuda_htod_u8_async",
             "blood_cuda_dtoh_u8",
+            "blood_cuda_dtoh_u8_async",
             "blood_cuda_launch",
         ]
         common: Link {
@@ -85,7 +88,7 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
         }
         linux: Link {
-            libs: ["dl"]
+            libs: ["dl", "pthread"]
         }
     }
 }

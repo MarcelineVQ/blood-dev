@@ -1,13 +1,15 @@
 /* Minimal C11 shim for pkg/gpu/cuda (process-wide CUDA state, weak embedded-image lookup,
- * and direct CUDA Driver API function-pointer dispatch so Blood code uses no raw-pointer
- * capabilities and zero @indirect extern operations).
+ * and direct CUDA Driver API function-pointer dispatch). Linked via `allow_ffi: true` as
+ * trusted native code running with full host process privileges.
  */
 #if defined(__linux__)
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
 #endif
 
+#include <errno.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,34 +17,29 @@
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #endif
 
-static atomic_uint g_blood_cuda_lock = 0u;
 static _Atomic uint64_t g_blood_cuda_state = 0u;
 
-static inline void blood_cuda_pause(void) {
-#if defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
-#endif
-}
+#if defined(__linux__)
+static pthread_mutex_t g_blood_cuda_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void blood_cuda_lock(void) {
-    unsigned expected = 0u;
-    while (!atomic_compare_exchange_weak_explicit(
-        &g_blood_cuda_lock, &expected, 1u, memory_order_acquire, memory_order_relaxed)) {
-        expected = 0u;
-        blood_cuda_pause();
-    }
+    (void)pthread_mutex_lock(&g_blood_cuda_lock);
 }
 
 void blood_cuda_unlock(void) {
-    atomic_store_explicit(&g_blood_cuda_lock, 0u, memory_order_release);
+    (void)pthread_mutex_unlock(&g_blood_cuda_lock);
 }
+#else
+void blood_cuda_lock(void) {}
+
+void blood_cuda_unlock(void) {}
+#endif
 
 uint64_t blood_cuda_state_get(void) {
     return atomic_load_explicit(&g_blood_cuda_state, memory_order_acquire);
@@ -68,22 +65,26 @@ uint64_t blood_cuda_images_ptr(void) {
 }
 
 uint8_t blood_cuda_load_u8(uint64_t base, uint64_t off) {
+    if (base == 0u || off > UINT64_MAX - base) return 0u;
     uint8_t v = 0u;
     memcpy(&v, (const uint8_t *)(uintptr_t)(base + off), 1u);
     return v;
 }
 
 uint64_t blood_cuda_load_u64(uint64_t base, uint64_t off) {
+    if (base == 0u || off > UINT64_MAX - base) return 0u;
     uint64_t v = 0u;
     memcpy(&v, (const uint8_t *)(uintptr_t)(base + off), 8u);
     return v;
 }
 
 void blood_cuda_store_u8(uint64_t base, uint64_t off, uint8_t v) {
+    if (base == 0u || off > UINT64_MAX - base) return;
     memcpy((uint8_t *)(uintptr_t)(base + off), &v, 1u);
 }
 
 void blood_cuda_store_u64(uint64_t base, uint64_t off, uint64_t v) {
+    if (base == 0u || off > UINT64_MAX - base) return;
     memcpy((uint8_t *)(uintptr_t)(base + off), &v, 8u);
 }
 
@@ -102,11 +103,26 @@ uint64_t blood_cuda_cstr_len(uint64_t addr, uint64_t max_len) {
 
 int64_t blood_cuda_write_fd(int32_t fd, const uint8_t *buf, uint64_t n) {
 #if defined(__linux__)
+    if (fd < 0) return -1;
     if (n == 0u) return 0;
-    ssize_t r = write((int)fd, buf, (size_t)n);
+    if (buf == NULL) return -1;
+    ssize_t r;
+    do {
+        r = write((int)fd, buf, (size_t)n);
+    } while (r < 0 && errno == EINTR);
     return (int64_t)r;
 #else
     (void)fd; (void)buf; (void)n;
+    return -1;
+#endif
+}
+
+int32_t blood_cuda_close_fd(int32_t fd) {
+#if defined(__linux__)
+    if (fd < 0) return -1;
+    return (int32_t)close((int)fd);
+#else
+    (void)fd;
     return -1;
 #endif
 }
@@ -115,6 +131,7 @@ int64_t blood_cuda_write_fd(int32_t fd, const uint8_t *buf, uint64_t n) {
  * Callers serialize with blood_cuda_lock(). */
 int64_t blood_cuda_getenv(const char *name, uint8_t *out, uint64_t cap) {
 #if defined(__linux__)
+    if (name == NULL) return -1;
     const char *v = getenv(name);
     if (v == NULL) return -1;
     size_t len = strlen(v);
@@ -144,22 +161,34 @@ typedef struct {
     uint32_t gx, gy, gz;
     uint32_t bx, by, bz;
     uint32_t smem;
+    uint32_t smem_pad;
     uint64_t stream;
     const BloodCudaLaunchAttribute *attrs;
     uint32_t attr_count;
     uint32_t pad;
 } BloodCudaLaunchConfig;
 
-uint64_t blood_cuda_dlopen(const char *path, int32_t flags) {
+_Static_assert(sizeof(BloodCudaLaunchAttribute) == 72u, "CUlaunchAttribute ABI size");
+_Static_assert(offsetof(BloodCudaLaunchAttribute, value) == 8u, "CUlaunchAttribute.value offset");
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(BloodCudaLaunchConfig) == 56u, "CUlaunchConfig ABI size");
+_Static_assert(offsetof(BloodCudaLaunchConfig, stream) == 32u, "CUlaunchConfig.hStream offset");
+_Static_assert(offsetof(BloodCudaLaunchConfig, attrs) == 40u, "CUlaunchConfig.attrs offset");
+_Static_assert(offsetof(BloodCudaLaunchConfig, attr_count) == 48u, "CUlaunchConfig.numAttrs offset");
+#endif
+
+uint64_t blood_cuda_dlopen(const char *path) {
 #if defined(__linux__)
-    return (uint64_t)(uintptr_t)dlopen(path, (int)flags);
+    if (path == NULL) return 0u;
+    return (uint64_t)(uintptr_t)dlopen(path, RTLD_NOW | RTLD_LOCAL);
 #else
-    (void)path; (void)flags; return 0u;
+    (void)path; return 0u;
 #endif
 }
 
 uint64_t blood_cuda_dlsym(uint64_t handle, const char *name) {
 #if defined(__linux__)
+    if (handle == 0u || name == NULL) return 0u;
     return (uint64_t)(uintptr_t)dlsym((void *)(uintptr_t)handle, name);
 #else
     (void)handle; (void)name; return 0u;
@@ -176,6 +205,7 @@ uint64_t blood_cuda_dlerror(void) {
 
 uint64_t blood_cuda_mmap(uint64_t bytes) {
 #if defined(__linux__)
+    if (bytes == 0u) return 0u;
     void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? 0u : (uint64_t)(uintptr_t)p;
 #else
@@ -185,31 +215,38 @@ uint64_t blood_cuda_mmap(uint64_t bytes) {
 
 int32_t blood_cuda_munmap(uint64_t addr, uint64_t bytes) {
 #if defined(__linux__)
+    if (addr == 0u || bytes == 0u) return -1;
     return (int32_t)munmap((void *)(uintptr_t)addr, (size_t)bytes);
 #else
     (void)addr; (void)bytes; return -1;
 #endif
 }
 
-int32_t blood_cuda_open_path(const char *path, int32_t flags, uint32_t mode) {
+/* Opens a trace output file for append without following symlinks, mode 0600, close-on-exec. */
+int32_t blood_cuda_open_path(const char *path) {
 #if defined(__linux__)
-    return (int32_t)open(path, (int)flags, (mode_t)mode);
+    if (path == NULL) return -1;
+    int fd;
+    do {
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, (mode_t)0600);
+    } while (fd < 0 && errno == EINTR);
+    return (int32_t)fd;
 #else
-    (void)path; (void)flags; (void)mode; return -1;
+    (void)path; return -1;
 #endif
 }
 
-int32_t blood_cuda_clock_gettime(int32_t clock_id, BloodCudaTimespec *out) {
+int32_t blood_cuda_clock_gettime(BloodCudaTimespec *out) {
 #if defined(__linux__)
     struct timespec ts;
-    int rc = clock_gettime((clockid_t)clock_id, &ts);
+    int rc = clock_gettime(CLOCK_MONOTONIC, &ts);
     if (rc == 0 && out != NULL) {
         out->sec = (int64_t)ts.tv_sec;
         out->nsec = (int64_t)ts.tv_nsec;
     }
     return (int32_t)rc;
 #else
-    (void)clock_id; (void)out; return -1;
+    (void)out; return -1;
 #endif
 }
 
@@ -333,27 +370,29 @@ int32_t blood_cuda_cu_event_elapsed(uint64_t fp, float *out, uint64_t start, uin
     return fp ? BC_FN(int32_t, (float *, uint64_t, uint64_t), fp)(out, start, end) : -1;
 }
 
-static int32_t bc_htod(uint64_t fp, uint64_t dst, const void *src, uint64_t bytes, uint64_t stream) {
+int32_t blood_cuda_htod_u8(uint64_t fp, uint64_t dst, const void *src, uint64_t bytes) {
     if (!fp) return -1;
-    if (stream == 0u) return BC_FN(int32_t, (uint64_t, const void *, uint64_t), fp)(dst, src, bytes);
+    if (bytes > 0u && src == NULL) return 1;
+    return BC_FN(int32_t, (uint64_t, const void *, uint64_t), fp)(dst, src, bytes);
+}
+
+int32_t blood_cuda_htod_u8_async(uint64_t fp, uint64_t dst, const void *src, uint64_t bytes, uint64_t stream) {
+    if (!fp) return -1;
+    if (bytes > 0u && src == NULL) return 1;
     return BC_FN(int32_t, (uint64_t, const void *, uint64_t, uint64_t), fp)(dst, src, bytes, stream);
 }
 
-static int32_t bc_dtoh(uint64_t fp, void *dst, uint64_t src, uint64_t bytes, uint64_t stream) {
+int32_t blood_cuda_dtoh_u8(uint64_t fp, void *dst, uint64_t src, uint64_t bytes) {
     if (!fp) return -1;
-    if (stream == 0u) return BC_FN(int32_t, (void *, uint64_t, uint64_t), fp)(dst, src, bytes);
-    return BC_FN(int32_t, (void *, uint64_t, uint64_t, uint64_t), fp)(dst, src, bytes, stream);
+    if (bytes > 0u && dst == NULL) return 1;
+    return BC_FN(int32_t, (void *, uint64_t, uint64_t), fp)(dst, src, bytes);
 }
 
-#define BC_COPY_PAIR(TAG) \
-    int32_t blood_cuda_htod_##TAG(uint64_t fp, uint64_t dst, const void *src, uint64_t bytes, uint64_t stream) { \
-        return bc_htod(fp, dst, src, bytes, stream); \
-    } \
-    int32_t blood_cuda_dtoh_##TAG(uint64_t fp, void *dst, uint64_t src, uint64_t bytes, uint64_t stream) { \
-        return bc_dtoh(fp, dst, src, bytes, stream); \
-    }
-
-BC_COPY_PAIR(u8)
+int32_t blood_cuda_dtoh_u8_async(uint64_t fp, void *dst, uint64_t src, uint64_t bytes, uint64_t stream) {
+    if (!fp) return -1;
+    if (bytes > 0u && dst == NULL) return 1;
+    return BC_FN(int32_t, (void *, uint64_t, uint64_t, uint64_t), fp)(dst, src, bytes, stream);
+}
 
 int32_t blood_cuda_launch(
     uint64_t fp,
@@ -363,6 +402,7 @@ int32_t blood_cuda_launch(
     uint32_t smem,
     uint64_t stream,
     const uint8_t *data,
+    uint64_t data_len,
     const uint64_t *offsets,
     uint64_t n_args,
     const BloodCudaLaunchAttribute *attrs,
@@ -370,6 +410,8 @@ int32_t blood_cuda_launch(
     int32_t use_ex
 ) {
     if (!fp) return -1;
+    if (n_args > 0u && (data == NULL || offsets == NULL)) return 1;
+    if (n_attrs > 0u && attrs == NULL) return 1;
     void *stack_params[64];
     void **params = NULL;
     void **heap_params = NULL;
@@ -383,19 +425,23 @@ int32_t blood_cuda_launch(
             params = heap_params;
         }
         for (uint64_t i = 0u; i < n_args; i++) {
+            if (offsets[i] > data_len) {
+                free(heap_params);
+                return 1;
+            }
             params[i] = (void *)(uintptr_t)(data + offsets[i]);
         }
     }
     int32_t rc;
     if (use_ex) {
         BloodCudaLaunchConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
         cfg.gx = gx; cfg.gy = gy; cfg.gz = gz;
         cfg.bx = bx; cfg.by = by; cfg.bz = bz;
         cfg.smem = smem;
         cfg.stream = stream;
         cfg.attrs = n_attrs > 0u ? attrs : NULL;
         cfg.attr_count = n_attrs;
-        cfg.pad = 0u;
         rc = BC_FN(int32_t, (const BloodCudaLaunchConfig *, uint64_t, void **, void **), fp)(
             &cfg, func, params, NULL);
     } else {

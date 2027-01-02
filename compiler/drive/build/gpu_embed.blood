@@ -1,4 +1,4 @@
-namespace blood.drive;
+namespace blood.drive
 
 pub struct GpuKernelRef {
     pub id: blood_core.DefId,
@@ -12,7 +12,7 @@ pub struct GpuPkgKernels {
     pub kernels: Vec<GpuKernelRef>,
 }
 
-pub struct GpuEmbedOpts {
+pub struct GpuEmbedOptions {
     pub cli_gpu_arch: str = "",
     pub is_cross: bool = false,
     pub allow_empty_arch: bool = false,
@@ -52,11 +52,13 @@ pub fn collect_gpu_kernel_pkgs(
 
     let reachable = Set.new<blood.PackageId>()
     let wanted = Set.new<str>()
+    let entry_set = Set.new<str>()
     for ep in entry_paths {
-        for d in decls {
-            if d.path == ep { let _ = wanted.insert(d.name.pkg.clone()) }
-        }
+        let _ = entry_set.insert(ep.clone())
         let _ = reachable.insert(blood.ingest.pkg_id_of_path(program.pkgs, ep))
+    }
+    for d in decls {
+        if entry_set.contains(d.path) { let _ = wanted.insert(d.name.pkg.clone()) }
     }
     loop {
         let before = reachable.len()
@@ -118,7 +120,7 @@ pub fn build_gpu_images(
     owner: blood.store_v2.Session,
     base_request: blood.query.QueryRequest,
     pkgs: [GpuPkgKernels],
-    opts: GpuEmbedOpts,
+    opts: GpuEmbedOptions,
     sites: ImportSites,
     script_source: Option<ScriptSourceOverride>,
     fmt: blood.diag.RenderFormat,
@@ -150,7 +152,7 @@ pub fn build_gpu_images(
             kreq.scope = .Roots([product])
             kreq.copy_answers = false
             if opts.cache_dir is .Some(dir) {
-                kreq.cache_dir = "$dir/gpu-query"
+                kreq.cache_dir = blood.drive_core.path_join_sep(dir, "gpu-query")
             }
             if opts.read_only_store {
                 kreq.backing_access = .ReadOnly
@@ -228,7 +230,7 @@ pub fn build_gpu_images(
     }
     result.record = blood.emit.pack_gpu_images_record(result.entries.view_of())
     if result.entries.len() != 0 && result.record.len() == 0 {
-        return .Err(.Refused("embedded GPU image table exceeds the BLDGPU01 size limit"))
+        return .Err(.Refused("embedded GPU image table exceeds the BLDGPU01 size limit or contains an invalid package/arch entry"))
     }
     .Ok(result)
 }

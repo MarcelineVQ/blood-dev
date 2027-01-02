@@ -48,7 +48,6 @@ pub const STD_NVPTX_SMEM_ORIGIN: NominalOrigin = NominalOrigin { a: 0xa7be85f9e5
 pub const GPU_CUDA_BUF_ORIGIN: NominalOrigin = NominalOrigin { a: 0x8339391bc7af71f7, b: 0x185a12cca5003ef2 }
 pub const GPU_CUDA_LAUNCH_ORIGIN: NominalOrigin = NominalOrigin { a: 0x86c377d4a5b0038c, b: 0xcf540d86294a1a41 }
 pub const GPU_CUDA_ARGS_ORIGIN: NominalOrigin = NominalOrigin { a: 0xa91fdb25ff6af5e3, b: 0xc2db5bcaeed67d14 }
-pub const GPU_CUDA_ERROR_ORIGIN: NominalOrigin = NominalOrigin { a: 0xfda129802cf58012, b: 0xce3fa29019e2f4de }
 
 /// A flat column with a nominal index domain I, independent of the element type V.
 pub struct Column<I,V> { priv rows: Vec<V> }

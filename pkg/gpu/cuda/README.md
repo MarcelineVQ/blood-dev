@@ -21,5 +21,5 @@ Wire `provide { gpu.cuda.Sys }` at an authorized root (`main` or `test`).
 
 `cuda_shim.c` holds process-wide driver lock/state and dispatches `dlopen`/`dlsym`-resolved
 `libcuda.so.1` entry points directly on Linux (returning unavailable/error on other OSes). Native
-code executes with full host process privileges; Blood does not sandbox foreign libraries. Blood
-code in `pkg/gpu/cuda` stays strictly safe with zero `@indirect` operations.
+code executes with full host process privileges; Blood does not sandbox foreign libraries. Opting in
+with `allow_ffi: true` treats `cuda_shim.c` and `libcuda.so.1` as trusted native code.
