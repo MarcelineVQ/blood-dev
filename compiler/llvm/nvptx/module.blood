@@ -306,8 +306,8 @@ priv fn nvptx_validate_kernel(k: BirKernel, gpu_arch: str) fails { BodyGap } {
     if !nvptx_arch_matches(k.arch_mask, gpu_arch) {
         fail BodyGap { reason: "NVPTX kernel '${k.sym}' does not target $gpu_arch" }
     }
-    if gpu_arch == "sm_89" && (k.cluster ?? 0u32) > 1u32 {
-        fail BodyGap { reason: "sm_89 does not support thread-block clusters" }
+    if (gpu_arch == "sm_86" || gpu_arch == "sm_89") && (k.cluster ?? 0u32) > 1u32 {
+        fail BodyGap { reason: "$gpu_arch does not support thread-block clusters" }
     }
 }
 

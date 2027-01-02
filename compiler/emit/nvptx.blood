@@ -105,7 +105,7 @@ priv fn nvptx_version_lt(a: (u64, u64), b: (u64, u64)) -> bool {
 
 priv fn nvptx_min_ptx_version(arch: str) -> (u64, u64) {
     match arch {
-        "sm_89" | "sm_90a" => (8u64, 0u64),
+        "sm_86" | "sm_89" | "sm_90a" => (8u64, 0u64),
         "sm_100a" => (8u64, 6u64),
         "sm_120a" => (8u64, 7u64),
         "sm_103a" => (8u64, 8u64),
@@ -328,7 +328,7 @@ pub fn nvptx_resolve_gpu_arches(
     }
     let detected = nvptx_detect_gpu_arches()
     if detected.len() == 0u64 && !options.allow_empty {
-        return nvptx_arch_err("cannot auto-detect GPU architecture (no supported NVIDIA GPU found via nvidia-smi); pass --gpu-arch=sm_89|sm_90a|sm_100a|sm_103a|sm_120a or set BLOOD_GPU_ARCH")
+        return nvptx_arch_err("cannot auto-detect GPU architecture (no supported NVIDIA GPU found via nvidia-smi); pass --gpu-arch=sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120a or set BLOOD_GPU_ARCH")
     }
     .Ok(detected)
 }

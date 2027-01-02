@@ -216,7 +216,8 @@ pub fn Args.bytes(move a: Args, v: [u8]) -> Args {
 
 /// Maps a supported CUDA compute capability `(major, minor)` to its exact `sm_*` architecture tag.
 pub fn arch_from_compute_cap(major: i32, minor: i32) -> Option<str> {
-    if major == 8i32 && minor == 9i32 { .Some("sm_89") }
+    if major == 8i32 && minor == 6i32 { .Some("sm_86") }
+    else if major == 8i32 && minor == 9i32 { .Some("sm_89") }
     else if major == 9i32 && minor == 0i32 { .Some("sm_90a") }
     else if major == 10i32 && minor == 0i32 { .Some("sm_100a") }
     else if major == 10i32 && minor == 3i32 { .Some("sm_103a") }

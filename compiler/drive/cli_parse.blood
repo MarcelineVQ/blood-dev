@@ -792,7 +792,7 @@ priv fn parse_verb_operands(kind: CommandVerb, verb: str, split: SplitFlags) -> 
                             }
                             gpu_arch = parse_gpu_arch_csv(verb, raw)?
                         } else if raw == "" || !blood.emit.nvptx_arch_ok(raw) {
-                            fail CliError.BadOperand { verb: verb.clone(), arg: raw.clone(), want: "--gpu-arch=sm_89, sm_90a, sm_100a, sm_103a or sm_120a with --emit=ptx|cubin (one architecture only)", refusal: true }
+                            fail CliError.BadOperand { verb: verb.clone(), arg: raw.clone(), want: "--gpu-arch=sm_86, sm_89, sm_90a, sm_100a, sm_103a or sm_120a with --emit=ptx|cubin (one architecture only)", refusal: true }
                         }
                     }
                     if !(gpu_emit is .Off) {

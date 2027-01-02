@@ -1801,7 +1801,7 @@ fn qv2_artifacts(
                     .Err(err) => fail HostRefusal { text: err.message },
                 }
                 if arches.len() != 1 {
-                    fail HostRefusal { text: "--emit=ptx|cubin requires exactly one GPU architecture; pass --gpu-arch=sm_89|sm_90a|sm_100a|sm_103a|sm_120a" }
+                    fail HostRefusal { text: "--emit=ptx|cubin requires exactly one GPU architecture; pass --gpu-arch=sm_86|sm_89|sm_90a|sm_100a|sm_103a|sm_120a" }
                 }
                 arches[0].clone()
             } else {
