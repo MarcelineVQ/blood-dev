@@ -12,6 +12,13 @@
 > There is also one addition to the standard library:
 >
 > - **Socket information** (`std.os`, `std.sys.Net` and `pkg/http`). `send_queue_len` tells a program how much of what it sent the other side hasn't confirmed receiving yet (Linux only). `option_value` reads detailed socket information such as `TCP_INFO` (not on Windows).
+>
+> **The `gpu-try` branch: programs for NVIDIA graphics cards, including the GeForce RTX 30 series.** It is separate from `personal` and newer: upstream's development version of 1 January 2027 (Blood 2027.1.1) with two additions:
+>
+> - Upstream's open proposals for writing graphics card programs in Blood ([#14772](https://github.com/anomalyco/blood/pull/14772), [#14773](https://github.com/anomalyco/blood/pull/14773), [#14774](https://github.com/anomalyco/blood/pull/14774)). That is their work, not ours.
+> - Our change that makes it accept `sm_86`, the RTX 30 series. Only an RTX 3060 has been tried.
+>
+> The next version of our inference engine [qwen4-marrow](https://github.com/MarcelineVQ/qwen4-marrow), after v0.4.0, needs this branch until an official release can do the same. The command-line tool changes above aren't in it.
 
 <div align="center">
 
